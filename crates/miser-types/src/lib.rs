@@ -1398,7 +1398,10 @@ mod tests {
             on_detect: SecurityAction::Escalate,
             ..Default::default()
         };
-        assert_eq!(serde_json::to_value(escalate).unwrap()["on_detect"], "escalate");
+        assert_eq!(
+            serde_json::to_value(escalate).unwrap()["on_detect"],
+            "escalate"
+        );
 
         let default = serde_json::to_value(ClassifierCascadeConfig::default()).unwrap();
         assert!(
@@ -1409,6 +1412,9 @@ mod tests {
             on_unverified: CascadeAction::Accept,
             ..Default::default()
         };
-        assert_eq!(serde_json::to_value(accept).unwrap()["on_unverified"], "accept");
+        assert_eq!(
+            serde_json::to_value(accept).unwrap()["on_unverified"],
+            "accept"
+        );
     }
 }
