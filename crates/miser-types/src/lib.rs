@@ -1368,4 +1368,47 @@ mod tests {
             snapshot
         );
     }
+
+    #[test]
+    fn security_and_cascade_defaults_are_exact() {
+        // The nightly mutation shards survived by replacing each of these
+        // defaults with -1.0 / 0.0 / 1.0: nothing asserted the real value, so
+        // a zeroed threshold was indistinguishable from the documented one.
+        let security: ClassifierSecurityConfig = toml::from_str("").unwrap();
+        assert_eq!(security.threshold, 0.5);
+        assert_eq!(security.on_detect, SecurityAction::Tag);
+
+        let cascade: ClassifierCascadeConfig = toml::from_str("").unwrap();
+        assert_eq!(cascade.verify_below, 0.70);
+        assert_eq!(cascade.verify_confidence, 0.80);
+        assert_eq!(cascade.on_unverified, CascadeAction::Escalate);
+    }
+
+    #[test]
+    fn default_actions_are_omitted_but_real_ones_are_kept() {
+        // `is_default_action` / `is_default_cascade` gate skip_serializing_if;
+        // inverting the comparison (or forcing true/false) either drops a
+        // configured action from the wire or bloats every default config.
+        let default = serde_json::to_value(ClassifierSecurityConfig::default()).unwrap();
+        assert!(
+            default.get("on_detect").is_none(),
+            "default action must be skipped: {default}"
+        );
+        let escalate = ClassifierSecurityConfig {
+            on_detect: SecurityAction::Escalate,
+            ..Default::default()
+        };
+        assert_eq!(serde_json::to_value(escalate).unwrap()["on_detect"], "escalate");
+
+        let default = serde_json::to_value(ClassifierCascadeConfig::default()).unwrap();
+        assert!(
+            default.get("on_unverified").is_none(),
+            "default cascade action must be skipped: {default}"
+        );
+        let accept = ClassifierCascadeConfig {
+            on_unverified: CascadeAction::Accept,
+            ..Default::default()
+        };
+        assert_eq!(serde_json::to_value(accept).unwrap()["on_unverified"], "accept");
+    }
 }
