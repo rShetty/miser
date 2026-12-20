@@ -2558,11 +2558,20 @@ mod tests {
         endpoint.path = Some("http://other.example.com/evaluate".into());
         assert_eq!(endpoint_url(&endpoint), "http://other.example.com/evaluate");
         endpoint.path = Some("https://other.example.com/evaluate".into());
-        assert_eq!(endpoint_url(&endpoint), "https://other.example.com/evaluate");
+        assert_eq!(
+            endpoint_url(&endpoint),
+            "https://other.example.com/evaluate"
+        );
         endpoint.path = Some("systemone".into());
-        assert_eq!(endpoint_url(&endpoint), "https://api.example.com/v1/systemone");
+        assert_eq!(
+            endpoint_url(&endpoint),
+            "https://api.example.com/v1/systemone"
+        );
         endpoint.path = None;
-        assert_eq!(endpoint_url(&endpoint), "https://api.example.com/v1/evaluate");
+        assert_eq!(
+            endpoint_url(&endpoint),
+            "https://api.example.com/v1/evaluate"
+        );
     }
 
     #[test]
