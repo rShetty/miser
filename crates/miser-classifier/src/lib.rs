@@ -2527,4 +2527,88 @@ mod tests {
         assert_eq!(result.classifier, "local_llm");
         assert_eq!(result.tier, ComplexityTier::Hard);
     }
+
+    #[test]
+    fn tier_keys_are_the_wire_names() {
+        // Jev criteria are keyed by these strings; an empty or placeholder
+        // key silently unkeys a tier.
+        assert_eq!(tier_key(ComplexityTier::Trivial), "trivial");
+        assert_eq!(tier_key(ComplexityTier::Simple), "simple");
+        assert_eq!(tier_key(ComplexityTier::Standard), "standard");
+        assert_eq!(tier_key(ComplexityTier::Hard), "hard");
+        assert_eq!(tier_key(ComplexityTier::Reasoning), "reasoning");
+    }
+
+    #[test]
+    fn llm_result_defaults_confidence_to_point_seven() {
+        // A provider that omits confidence gets 0.7, not 0.0 (which would
+        // fail every confidence gate) or 1.0 (which would pass them all).
+        let result: LlmResult = serde_json::from_str(r#"{"tier":"simple"}"#).unwrap();
+        assert_eq!(result.confidence, 0.7);
+    }
+
+    #[test]
+    fn endpoint_url_passes_absolute_paths_through() {
+        // An absolute http(s) path is the whole URL; re-joining it onto
+        // base_url would produce a URL that reaches nothing.
+        let mut endpoint = miser_types::ClassifierEndpointConfig {
+            base_url: "https://api.example.com/v1".into(),
+            ..Default::default()
+        };
+        endpoint.path = Some("http://other.example.com/evaluate".into());
+        assert_eq!(endpoint_url(&endpoint), "http://other.example.com/evaluate");
+        endpoint.path = Some("https://other.example.com/evaluate".into());
+        assert_eq!(endpoint_url(&endpoint), "https://other.example.com/evaluate");
+        endpoint.path = Some("systemone".into());
+        assert_eq!(endpoint_url(&endpoint), "https://api.example.com/v1/systemone");
+        endpoint.path = None;
+        assert_eq!(endpoint_url(&endpoint), "https://api.example.com/v1/evaluate");
+    }
+
+    #[test]
+    fn third_person_modal_boundaries() {
+        assert!(is_third_person_modal_question(
+            "yes or no: can a primary key be null?"
+        ));
+        assert!(!is_third_person_modal_question(
+            "yes or no: can you add retries?"
+        ));
+        assert!(!is_third_person_modal_question("yes or no: can you?"));
+        // No question mark: not closed-form, however short.
+        assert!(!is_third_person_modal_question(
+            "yes or no: can a primary key be null"
+        ));
+        // after_modal exactly 60 chars is allowed; 61 is not.
+        let sixty = format!("yes or no: can {}?", "a".repeat(59));
+        assert!(is_third_person_modal_question(&sixty));
+        let sixty_one = format!("yes or no: can {}?", "a".repeat(60));
+        assert!(!is_third_person_modal_question(&sixty_one));
+    }
+
+    #[test]
+    fn strip_code_fence_skips_a_preamble_and_language_tag() {
+        assert_eq!(
+            strip_code_fence("Here you go:\n```json\n{\"a\":1}\n```\ntrailing"),
+            "{\"a\":1}"
+        );
+    }
+
+    #[tokio::test]
+    async fn jev_refuses_a_disabled_endpoint_even_when_fully_configured() {
+        // Disabled means disabled even with base_url, model and key all set:
+        // the guard is a disjunction, so a fully configured but disabled
+        // endpoint must return Config without touching the network (port 9
+        // would refuse instantly if it did).
+        let mut config: ClassifierConfig = serde_json::from_str("{}").unwrap();
+        config.jev.enabled = false;
+        config.jev.base_url = "http://127.0.0.1:9".into();
+        config.jev.model = "m".into();
+        config.jev.api_key = Some("k".into());
+        let classifier = Classifier::new(config).unwrap();
+        let err = classifier
+            .jev(&request("hello"), Instant::now())
+            .await
+            .expect_err("disabled endpoint must not be called");
+        assert!(matches!(err, ClassifierError::Config), "got {err:?}");
+    }
 }

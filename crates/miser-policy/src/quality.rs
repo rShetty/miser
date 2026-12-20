@@ -281,4 +281,19 @@ mod tests {
         assert_eq!(long.score, 0.85);
         assert!(long.passed);
     }
+
+    #[test]
+    fn a_short_agentic_answer_without_code_is_insufficient() {
+        // The Coding arm of this check is covered above; the Agentic arm was
+        // not. With the task check weakened, a short agentic answer with no
+        // code fence would pass on length alone.
+        let score = deterministic_quality(
+            &chat_request(None),
+            &response("short answer"),
+            &classification(Some(TaskType::Agentic)),
+            &config(0.65),
+        );
+        assert!(!score.passed);
+        assert_eq!(score.reason, "insufficient-output");
+    }
 }

@@ -349,4 +349,18 @@ mod parse_tests {
             "a malformed 2xx body is a parse failure, not an upstream status failure: {err:?}"
         );
     }
+
+    #[test]
+    fn list_models_actually_calls_the_upstream() {
+        // Port 9 refuses instantly, so a real call errors; a stubbed
+        // Ok(Default::default()) would return Ok(Null) without any call.
+        let provider = Provider::with_client(
+            ProviderConfig {
+                base_url: "http://127.0.0.1:9".into(),
+                ..Default::default()
+            },
+            Client::new(),
+        );
+        assert!(block_on(provider.list_models()).is_err());
+    }
 }
