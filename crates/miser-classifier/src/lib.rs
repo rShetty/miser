@@ -2620,4 +2620,140 @@ mod tests {
             .expect_err("disabled endpoint must not be called");
         assert!(matches!(err, ClassifierError::Config), "got {err:?}");
     }
+
+    #[test]
+    fn mode_name_is_the_wire_name_for_every_mode() {
+        // Eval tooling attributes per-case results by this string; an
+        // empty/placeholder name silently merges every mode's results.
+        for (mode, expected) in [
+            (ClassifierMode::Heuristic, "heuristic"),
+            (ClassifierMode::LocalLlm, "local_llm"),
+            (ClassifierMode::CloudLlm, "cloud_llm"),
+            (ClassifierMode::Jev, "jev"),
+            (ClassifierMode::Hybrid, "hybrid"),
+        ] {
+            let mut config: ClassifierConfig = serde_json::from_str("{}").unwrap();
+            config.mode = mode;
+            let classifier = Classifier::new(config).unwrap();
+            assert_eq!(classifier.mode_name(), expected);
+        }
+    }
+
+    #[test]
+    fn heuristic_context_bonuses_are_exact() {
+        // Pin the reason strings and the score each context signal adds.
+        // The 21 Dec nightly survived by inverting the tools check,
+        // flipping `+=` to `-=`/`*=` on the bonuses, making the
+        // deep-conversation boundary inclusive, and recording a pattern
+        // reason for tiers that matched nothing.
+        let classifier = Classifier::new(classifier_config("heuristic")).unwrap();
+        let neutral = "zqxjkvb";
+        let run = |req: &ChatCompletionRequest| classifier.heuristic(neutral, req, Instant::now());
+
+        // No pattern matches anywhere: no pattern reasons at all, and the
+        // Simple prior (score 1) wins at the 0.5 confidence floor.
+        let plain = run(&request(neutral));
+        assert_eq!(plain.reasons, Vec::<String>::new());
+        assert_eq!(plain.tier, ComplexityTier::Simple);
+        assert_eq!(plain.confidence, 0.5);
+
+        // A matched tier records exactly its own pattern reason.
+        let matched = classifier.heuristic("hello", &request("hello"), Instant::now());
+        assert!(
+            matched.reasons.iter().any(|r| r == "pattern:0:1"),
+            "reasons: {:?}",
+            matched.reasons
+        );
+        assert!(
+            !matched.reasons.iter().any(|r| r.ends_with(":0")),
+            "zero-match tiers must not record a reason: {:?}",
+            matched.reasons
+        );
+
+        let with_tools = |tools: serde_json::Value| -> ChatCompletionRequest {
+            serde_json::from_value(json!({
+                "model": "auto",
+                "messages": [{"role": "user", "content": neutral}],
+                "tools": tools
+            }))
+            .unwrap()
+        };
+
+        // Non-empty tools: +4 to Standard.
+        let tools = run(&with_tools(json!([{
+            "type": "function",
+            "function": {"name": "calculator", "description": "arithmetic"}
+        }])));
+        assert_eq!(tools.reasons, vec!["tools-present".to_string()]);
+        assert_eq!(tools.tier, ComplexityTier::Standard);
+        assert!((tools.confidence - (0.55 + 4.0 / 30.0)).abs() < 1e-6);
+
+        // An empty tools array is not tool context.
+        let empty_tools = run(&with_tools(json!([])));
+        assert_eq!(empty_tools.reasons, Vec::<String>::new());
+        assert_eq!(empty_tools.tier, ComplexityTier::Simple);
+
+        // Deep conversation is strictly more than 10 messages: +3.
+        let conversation = |count: usize| -> ChatCompletionRequest {
+            let messages: Vec<_> = (0..count)
+                .map(|_| json!({"role": "user", "content": neutral}))
+                .collect();
+            serde_json::from_value(json!({"model": "auto", "messages": messages})).unwrap()
+        };
+        let ten = run(&conversation(10));
+        assert_eq!(ten.reasons, Vec::<String>::new());
+        assert_eq!(ten.tier, ComplexityTier::Simple);
+        let eleven = run(&conversation(11));
+        assert_eq!(eleven.reasons, vec!["deep-conversation".to_string()]);
+        assert_eq!(eleven.tier, ComplexityTier::Standard);
+        assert!((eleven.confidence - (0.55 + 3.0 / 30.0)).abs() < 1e-6);
+
+        // Structured output: +2 to Standard.
+        let structured: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "auto",
+            "messages": [{"role": "user", "content": neutral}],
+            "response_format": {"type": "json_object"}
+        }))
+        .unwrap();
+        let structured = run(&structured);
+        assert_eq!(structured.reasons, vec!["structured-output".to_string()]);
+        assert_eq!(structured.tier, ComplexityTier::Standard);
+        assert!((structured.confidence - (0.55 + 2.0 / 30.0)).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn hybrid_only_calls_the_llm_below_the_confidence_threshold() {
+        // Inverting `>=` here sends confident heuristic answers to the
+        // LLM (paying for a decision already made) and keeps the
+        // unconfident ones local (the exact traffic Hybrid exists to
+        // escalate). Both directions are observable through the mock.
+        let (base_url, seen, server) = spawn_mock(vec![MockHttpResponse {
+            status: 200,
+            body: json!({"choices": [{"message": {"content":
+                "{\"tier\":\"hard\",\"confidence\":0.9,\"reason\":\"mock\"}"}}]}),
+            delay_ms: 0,
+        }])
+        .await;
+        let mut config = llm_config(&base_url);
+        config.mode = ClassifierMode::Hybrid;
+        config.confidence_threshold = 0.65;
+        let classifier = Classifier::new(config).unwrap();
+
+        // Confident heuristic (Hard pattern, confidence above 0.65):
+        // answered locally, mock untouched.
+        let confident = classifier
+            .classify(&request("Architect a distributed cache"))
+            .await
+            .unwrap();
+        assert_eq!(confident.classifier, "heuristic");
+        assert_eq!(seen.lock().await.len(), 0);
+
+        // Unconfident heuristic (no pattern match, confidence 0.5):
+        // escalated to the local LLM.
+        let unconfident = classifier.classify(&request("zqxjkvb")).await.unwrap();
+        assert_eq!(unconfident.classifier, "local_llm");
+        assert_eq!(unconfident.tier, ComplexityTier::Hard);
+        assert_eq!(seen.lock().await.len(), 1);
+        server.await.unwrap();
+    }
 }
