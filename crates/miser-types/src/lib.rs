@@ -1417,4 +1417,59 @@ mod tests {
             "accept"
         );
     }
+
+    #[test]
+    fn every_config_default_is_exact() {
+        // The 21 Dec nightly survived by replacing these defaults with
+        // 0 / 1 / -1.0: nothing asserted the real values, so a zeroed
+        // confidence threshold or a 1.0 switch-saving ratio was
+        // indistinguishable from the documented one. Pin every
+        // `default_*` fn through the serde path an omitted key takes.
+        let classifier: ClassifierConfig = toml::from_str("").unwrap();
+        assert_eq!(classifier.mode, ClassifierMode::Jev);
+        assert_eq!(classifier.confidence_threshold, 0.55);
+        let endpoint: ClassifierEndpointConfig = toml::from_str("").unwrap();
+        assert_eq!(endpoint.timeout_ms, 30_000);
+
+        let routing: RoutingConfig = toml::from_str("").unwrap();
+        assert_eq!(routing.mode, RoutingMode::Fixed);
+        assert!(routing.seed_from_config);
+        assert_eq!(routing.switch_saving_ratio, 0.25);
+        assert_eq!(routing.failover_threshold, 3);
+        assert_eq!(routing, RoutingConfig::default());
+
+        let bands: RoutingBands = toml::from_str("").unwrap();
+        assert_eq!(bands.trivial_max, 0.035);
+        assert_eq!(bands.simple_max, 0.09);
+        assert_eq!(bands.standard_max, 0.36);
+        assert_eq!(bands.hard_max, 1.4);
+        assert_eq!(bands.reasoning_max, 3.0);
+        assert_eq!(bands, RoutingBands::default());
+
+        let filters: RoutingFilters = toml::from_str("").unwrap();
+        assert!(filters.require_tools);
+        assert_eq!(filters.min_context, 65_536);
+        assert!(!filters.allow_free);
+        assert!(filters.prefer_reasoning_pin);
+        assert_eq!(filters, RoutingFilters::default());
+
+        let provider: ProviderConfig = toml::from_str("api_key = \"k\"").unwrap();
+        assert_eq!(provider.base_url, "https://openrouter.ai/api/v1");
+
+        let quality: QualityConfig = toml::from_str("").unwrap();
+        assert_eq!(quality.minimum_score, 0.7);
+        assert_eq!(quality, QualityConfig::default());
+
+        let cache: CacheConfig = toml::from_str("").unwrap();
+        assert!(cache.enabled);
+        assert_eq!(cache.max_entries, 10_000);
+        assert_eq!(cache.similarity_threshold, 0.92);
+        assert_eq!(cache.semantic_candidate_threshold, 0.65);
+
+        let session: SessionConfig = toml::from_str("").unwrap();
+        assert!(session.enabled);
+        assert_eq!(session.ttl_seconds, 1800);
+        assert_eq!(session.max_entries, 10_000);
+        assert_eq!(session, SessionConfig::default());
+    }
 }
