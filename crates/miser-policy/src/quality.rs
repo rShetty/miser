@@ -56,13 +56,15 @@ pub fn deterministic_quality(
         || classification.task == Some(TaskType::Agentic)
         || content.contains("```")
     {
+        // No separate ```shell / ```bash arms: both are subsumed by the
+        // bare fence check, and keeping them only minted an equivalent
+        // mutant (`||` -> `&&` on the last arm changed nothing, since
+        // `&&` binds tighter and ```bash implies ```).
         let has_code = content.contains("```")
             || content.contains("fn ")
             || content.contains("function ")
             || content.contains("def ")
-            || content.contains("tool_call")
-            || content.contains("```shell")
-            || content.contains("```bash");
+            || content.contains("tool_call");
         if !has_code && content.len() < 80 {
             return QualityScore {
                 score: 0.3,
@@ -295,5 +297,21 @@ mod tests {
         );
         assert!(!score.passed);
         assert_eq!(score.reason, "insufficient-output");
+    }
+
+    #[test]
+    fn a_bash_fence_counts_as_code() {
+        // Short coding answers pass the code check on the fence alone,
+        // whatever language tag it carries.
+        for content in ["```bash\nls -la\n```", "```shell\nls -la\n```"] {
+            let score = deterministic_quality(
+                &chat_request(None),
+                &response(content),
+                &classification(Some(TaskType::Coding)),
+                &config(0.65),
+            );
+            assert_eq!(score.reason, "deterministic-content-check", "{content:?}");
+            assert!(score.passed, "{content:?}");
+        }
     }
 }
