@@ -2756,4 +2756,891 @@ mod tests {
         assert_eq!(seen.lock().await.len(), 1);
         server.await.unwrap();
     }
+
+    /// Exact heuristic scores, not just winning tiers.
+    ///
+    /// Shard 1 of the 21 Dec Verify run survived by turning the
+    /// multi-step bonus into `*= 8` (a no-op on a Hard score of 0 that
+    /// the tier-only multi-step tests could not see, because their
+    /// prompts matched Hard patterns anyway), inverting the confidence
+    /// floor (`<= 1` to `> 1`), and turning the confidence formula's
+    /// `+` into `*`. Every bonus and pattern weight in `heuristic` is
+    /// the same shape, and the 10-annotation cap may hide siblings, so
+    /// each signal is isolated here and pinned by tier, exact
+    /// confidence (which encodes the winning score) and exact reasons.
+    #[test]
+    fn heuristic_scores_and_confidence_are_exact() {
+        let classifier = Classifier::new(classifier_config("heuristic")).unwrap();
+        let neutral = request("zqxjkvb");
+        let with_tools = |name: &str| -> ChatCompletionRequest {
+            serde_json::from_value(json!({
+                "model": "auto",
+                "messages": [{"role": "user", "content": "zqxjkvb"}],
+                "tools": [{"type": "function", "function": {"name": name}}]
+            }))
+            .unwrap()
+        };
+        let with_history: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "auto",
+            "messages": [
+                {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                {"role": "user", "content": "zqxjkvb"}
+            ]
+        }))
+        .unwrap();
+        let structured: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "auto",
+            "messages": [{"role": "user", "content": "zqxjkvb"}],
+            "response_format": {"type": "json_object"}
+        }))
+        .unwrap();
+
+        // (text, request, tier, confidence, reasons)
+        let cases: Vec<(&str, &ChatCompletionRequest, ComplexityTier, f32, &[&str])> = vec![
+            // Winning score 1 (the Simple prior) is the 0.5 floor;
+            // score 2 is the first formula confidence. The boundary
+            // between them is what `<= 1` decides.
+            ("zqxjkvb", &neutral, ComplexityTier::Simple, 0.5, &[]),
+            (
+                "zqxjkvb",
+                &structured,
+                ComplexityTier::Standard,
+                0.55 + 2.0 / 30.0,
+                &["structured-output"],
+            ),
+            // One pattern match per tier table: weights 5/3/4/6/7,
+            // with the Simple prior making its score 1 + 3.
+            (
+                "hello",
+                &neutral,
+                ComplexityTier::Trivial,
+                0.55 + 5.0 / 30.0,
+                &["pattern:0:1"],
+            ),
+            (
+                "snippet zqxjkvb",
+                &neutral,
+                ComplexityTier::Simple,
+                0.55 + 4.0 / 30.0,
+                &["pattern:1:1"],
+            ),
+            (
+                "kubernetes zqxjkvb",
+                &neutral,
+                ComplexityTier::Standard,
+                0.55 + 4.0 / 30.0,
+                &["pattern:2:1"],
+            ),
+            (
+                "architect zqxjkvb",
+                &neutral,
+                ComplexityTier::Hard,
+                0.55 + 6.0 / 30.0,
+                &["pattern:3:1"],
+            ),
+            (
+                "prove zqxjkvb",
+                &neutral,
+                ComplexityTier::Reasoning,
+                0.55 + 7.0 / 30.0,
+                &["pattern:4:1"],
+            ),
+            // Two Hard patterns: matches multiply the weight (2 * 6),
+            // landing exactly on the 0.95 confidence cap.
+            (
+                "architect crdt",
+                &neutral,
+                ComplexityTier::Hard,
+                0.95,
+                &["pattern:3:2"],
+            ),
+            // Explanatory context: +5 to Simple on top of its pattern
+            // (1 + 3 + 5), withheld when Trivial already matched.
+            (
+                "explain zqxjkvb",
+                &neutral,
+                ComplexityTier::Simple,
+                0.55 + 9.0 / 30.0,
+                &["pattern:1:1", "explanatory-context"],
+            ),
+            (
+                "what is your name",
+                &neutral,
+                ComplexityTier::Trivial,
+                0.55 + 5.0 / 30.0,
+                &["pattern:0:1", "pattern:1:1"],
+            ),
+            // Operational lookup: +10 to Standard, withheld when the
+            // Trivial table listed the lookup (two Trivial patterns).
+            (
+                "show the config",
+                &neutral,
+                ComplexityTier::Standard,
+                0.55 + 10.0 / 30.0,
+                &["operational-lookup"],
+            ),
+            (
+                "git status",
+                &neutral,
+                ComplexityTier::Trivial,
+                0.55 + 10.0 / 30.0,
+                &["pattern:0:2"],
+            ),
+            // Coding task: +10 to Standard, withheld when Simple has
+            // a pattern of its own or a Hard pattern already matched.
+            (
+                "retry zqxjkvb",
+                &neutral,
+                ComplexityTier::Standard,
+                0.55 + 10.0 / 30.0,
+                &["coding-task"],
+            ),
+            (
+                "retry snippet",
+                &neutral,
+                ComplexityTier::Simple,
+                0.55 + 4.0 / 30.0,
+                &["pattern:1:1"],
+            ),
+            (
+                "retry architect",
+                &neutral,
+                ComplexityTier::Hard,
+                0.55 + 6.0 / 30.0,
+                &["pattern:3:1"],
+            ),
+            // Agentic task: +15 to Hard, past the confidence cap.
+            (
+                "deploy zqxjkvb",
+                &neutral,
+                ComplexityTier::Hard,
+                0.95,
+                &["agentic-task"],
+            ),
+            // Multi-step intent alone: +8 to a Hard score of 0. This
+            // is the case `*= 8` silently erases.
+            (
+                "zqxjkvb wobble and verify",
+                &neutral,
+                ComplexityTier::Hard,
+                0.55 + 8.0 / 30.0,
+                &["multi-step-intent"],
+            ),
+            // A short definitional form decides outright, whatever
+            // the noun tables scored.
+            (
+                "what does crdt stand for in one sentence?",
+                &neutral,
+                ComplexityTier::Trivial,
+                0.95,
+                &["pattern:3:1", "short-definitional"],
+            ),
+        ];
+        for (text, req, tier, confidence, reasons) in cases {
+            let result = classifier.heuristic(text, req, Instant::now());
+            assert_eq!(result.tier, tier, "{text:?} reasons {:?}", result.reasons);
+            assert!(
+                (result.confidence - confidence).abs() < 1e-6,
+                "{text:?} confidence {} != {confidence}",
+                result.confidence
+            );
+            assert_eq!(result.reasons, reasons, "{text:?}");
+            assert_eq!(result.classifier, "heuristic");
+        }
+
+        // Tool context: tools-present (+4 Standard) and agentic-tools
+        // (+12 Hard) together, both withheld once Reasoning matched.
+        let tools = with_tools("shell");
+        let result = classifier.heuristic("zqxjkvb", &tools, Instant::now());
+        assert_eq!(result.tier, ComplexityTier::Hard);
+        assert!((result.confidence - 0.95).abs() < 1e-6);
+        assert_eq!(result.reasons, ["tools-present", "agentic-tools"]);
+        let result = classifier.heuristic("prove zqxjkvb", &tools, Instant::now());
+        assert_eq!(result.tier, ComplexityTier::Reasoning);
+        assert!((result.confidence - (0.55 + 7.0 / 30.0)).abs() < 1e-6);
+        assert_eq!(result.reasons, ["pattern:4:1"]);
+
+        // Tool history: +20 to Hard, likewise withheld for Reasoning.
+        let result = classifier.heuristic("zqxjkvb", &with_history, Instant::now());
+        assert_eq!(result.tier, ComplexityTier::Hard);
+        assert!((result.confidence - 0.95).abs() < 1e-6);
+        assert_eq!(result.reasons, ["tool-history"]);
+        let result = classifier.heuristic("prove zqxjkvb", &with_history, Instant::now());
+        assert_eq!(result.tier, ComplexityTier::Reasoning);
+        assert!((result.confidence - (0.55 + 7.0 / 30.0)).abs() < 1e-6);
+        assert_eq!(result.reasons, ["pattern:4:1"]);
+    }
+
+    /// Each disjunct of each endpoint guard rejects on its own.
+    ///
+    /// `llm`, `verify_tier` and `jev` all open with
+    /// `!enabled || base_url.is_empty() || model.is_empty()`. Turning
+    /// either `||` into `&&` survived because the existing tests only
+    /// ever disabled an endpoint whose other fields were also unset,
+    /// so the mutated guard still fired. Here exactly one fault is
+    /// present at a time, everything else -- including the API key,
+    /// whose guard would otherwise mask the mutation -- is valid, and
+    /// a mock that would happily answer proves nothing was called.
+    #[tokio::test]
+    async fn endpoint_guards_reject_each_single_fault_without_calling() {
+        // One body that satisfies all three callers, so a mutated
+        // guard that lets the call through returns Ok, not an error
+        // that could be mistaken for the guard firing.
+        let answer = json!({
+            "choices": [{"message": {"content":
+                "{\"tier\":\"hard\",\"confidence\":0.9,\"reason\":\"mock\"}"}}],
+            "answers": {
+                "tier": {"choice": "hard", "confidence": 0.9},
+                "task": {"choice": "coding"},
+                "tier_is_right": {"noul": 0.95}
+            }
+        });
+        let (base_url, seen, server) = spawn_mock(
+            (0..9)
+                .map(|_| MockHttpResponse {
+                    status: 200,
+                    body: answer.clone(),
+                    delay_ms: 0,
+                })
+                .collect(),
+        )
+        .await;
+
+        // (label, enabled, base_url, model, path)
+        let faults: Vec<(&str, bool, String, &str, Option<String>)> = vec![
+            ("disabled", false, base_url.clone(), "m", None),
+            // An absolute path is passed through by `endpoint_url`,
+            // so even with no base_url a leaked call reaches the mock.
+            (
+                "empty base_url",
+                true,
+                String::new(),
+                "m",
+                Some(format!("{base_url}/evaluate")),
+            ),
+            ("empty model", true, base_url.clone(), "", None),
+        ];
+        for (label, enabled, url, model, path) in faults {
+            let endpoint = miser_types::ClassifierEndpointConfig {
+                enabled,
+                model: model.into(),
+                base_url: url,
+                api_key: Some("test-key".into()),
+                path,
+                timeout_ms: 2000,
+                ..Default::default()
+            };
+            let mut config: ClassifierConfig = serde_json::from_str("{}").unwrap();
+            config.jev = endpoint.clone();
+            let classifier = Classifier::new(config).unwrap();
+
+            let err = classifier
+                .llm(&request("hello"), &endpoint, "local_llm", Instant::now())
+                .await
+                .expect_err("llm guard must reject");
+            assert!(
+                matches!(err, ClassifierError::Config),
+                "llm {label}: got {err:?}"
+            );
+            let err = classifier
+                .verify_tier(&request("hello"), ComplexityTier::Simple)
+                .await
+                .expect_err("verify_tier guard must reject");
+            assert!(
+                matches!(err, ClassifierError::Config),
+                "verify_tier {label}: got {err:?}"
+            );
+            let err = classifier
+                .jev(&request("hello"), Instant::now())
+                .await
+                .expect_err("jev guard must reject");
+            assert!(
+                matches!(err, ClassifierError::Config),
+                "jev {label}: got {err:?}"
+            );
+        }
+        assert_eq!(seen.lock().await.len(), 0, "a guard let a call through");
+        server.abort();
+    }
+
+    /// The LLM bearer token is sent exactly when a non-empty key is
+    /// configured. Deleting the `!` in `!key.is_empty()` survived
+    /// because no test looked at the Authorization header: it sends
+    /// the token for an empty key and withholds it for a real one.
+    /// Confidence clamping and the parse/HTTP failure modes are
+    /// pinned alongside.
+    #[tokio::test]
+    async fn llm_bearer_auth_clamp_and_failure_modes() {
+        let answer = |confidence: f64| {
+            json!({"choices": [{"message": {"content": format!(
+                "{{\"tier\":\"hard\",\"confidence\":{confidence},\"reason\":\"mock-reason\"}}"
+            )}}]})
+        };
+        let (base_url, seen, server) = spawn_mock(vec![
+            MockHttpResponse {
+                status: 200,
+                body: answer(0.9),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 200,
+                body: answer(1.5),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 200,
+                body: answer(-1.0),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 500,
+                body: json!({"error": "boom"}),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 200,
+                body: json!({"choices": [{"message": {"content": "not json"}}]}),
+                delay_ms: 0,
+            },
+        ])
+        .await;
+
+        // (api_key, expected confidence, expected Authorization)
+        let cases: Vec<(Option<&str>, f32, Option<&str>)> = vec![
+            (Some("test-key"), 0.9, Some("Bearer test-key")),
+            (Some(""), 0.99, None),
+            (None, 0.0, None),
+        ];
+        for (key, confidence, _auth) in &cases {
+            let mut config = llm_config(&base_url);
+            config.local_llm.api_key = key.map(str::to_string);
+            let classifier = Classifier::new(config).unwrap();
+            let result = classifier
+                .classify(&request("design a resilient multi-region migration"))
+                .await
+                .unwrap();
+            assert_eq!(result.classifier, "local_llm");
+            assert_eq!(result.tier, ComplexityTier::Hard);
+            assert!(
+                (result.confidence - confidence).abs() < 1e-6,
+                "key {key:?}: confidence {} != {confidence}",
+                result.confidence
+            );
+            assert_eq!(result.reasons, ["mock-reason"]);
+        }
+
+        // HTTP and parse failures are errors, so `classify` can fall
+        // back to the heuristic instead of trusting a broken answer.
+        let classifier = Classifier::new(llm_config(&base_url)).unwrap();
+        let endpoint = classifier.config.local_llm.clone();
+        let err = classifier
+            .llm(&request("hello"), &endpoint, "local_llm", Instant::now())
+            .await
+            .expect_err("HTTP 500 must be an error");
+        assert!(matches!(err, ClassifierError::Request(_)), "got {err:?}");
+        let err = classifier
+            .llm(&request("hello"), &endpoint, "local_llm", Instant::now())
+            .await
+            .expect_err("unparseable content must be an error");
+        assert!(matches!(err, ClassifierError::Parse(_)), "got {err:?}");
+
+        let requests = seen.lock().await;
+        assert_eq!(requests.len(), 5);
+        for (index, (_key, _confidence, auth)) in cases.iter().enumerate() {
+            assert_eq!(
+                requests[index].auth.as_deref(),
+                *auth,
+                "request {index} Authorization"
+            );
+            assert_eq!(requests[index].path, "/chat/completions");
+        }
+        assert_eq!(requests[0].body["model"], "test-model");
+        assert_eq!(requests[0].body["temperature"], 0);
+        assert_eq!(requests[0].body["max_tokens"], 180);
+        assert_eq!(requests[0].body["response_format"]["type"], "json_object");
+        assert_eq!(
+            requests[0].body["messages"][1]["content"],
+            "design a resilient multi-region migration"
+        );
+        assert!(
+            requests[0].body["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("trivial|simple|standard|hard|reasoning"),
+            "system prompt must name every tier"
+        );
+        server.await.unwrap();
+    }
+
+    /// `decorate` returns the body it was given, plus the security
+    /// question when screening is on. Replacing the whole function
+    /// with `Ok(Default::default())` survived because the mock
+    /// answered a `null` body just as happily as a real one.
+    #[tokio::test]
+    async fn decorate_preserves_the_body_and_adds_the_security_question() {
+        let body = json!({
+            "model": "jev-latest",
+            "state": {"request": "hello"},
+            "questions": {"tier_is_right": {"type": "noul"}}
+        });
+
+        // Screening off: the body comes back untouched.
+        let mut config: ClassifierConfig = serde_json::from_str("{}").unwrap();
+        let classifier = Classifier::new(config.clone()).unwrap();
+        assert_eq!(classifier.decorate(body.clone()).await.unwrap(), body);
+
+        // Screening on, no custom instructions: the original
+        // questions survive and the default question is added.
+        config.security.enabled = true;
+        let classifier = Classifier::new(config.clone()).unwrap();
+        let decorated = classifier.decorate(body.clone()).await.unwrap();
+        assert_eq!(decorated["model"], "jev-latest");
+        assert_eq!(decorated["state"], body["state"]);
+        assert_eq!(
+            decorated["questions"]["tier_is_right"],
+            body["questions"]["tier_is_right"]
+        );
+        let security = &decorated["questions"]["security"];
+        assert_eq!(security["type"], "noul");
+        assert_eq!(security["instructions"], DEFAULT_SECURITY_INSTRUCTIONS);
+        assert!(
+            security["criteria"]["true"]
+                .as_str()
+                .unwrap()
+                .contains("override higher-priority instructions"),
+            "criteria: {security}"
+        );
+        assert!(
+            security["criteria"]["false"]
+                .as_str()
+                .unwrap()
+                .contains("merely mentions security"),
+            "criteria: {security}"
+        );
+
+        // Custom instructions replace the default, nothing else moves.
+        config.security.instructions = "custom screen".into();
+        let classifier = Classifier::new(config).unwrap();
+        let decorated = classifier.decorate(body).await.unwrap();
+        assert_eq!(
+            decorated["questions"]["security"]["instructions"],
+            "custom screen"
+        );
+        assert_eq!(decorated["questions"]["security"]["type"], "noul");
+    }
+
+    /// `verify_tier` agreement, concentration and request shape.
+    ///
+    /// A `noul` near 0.5 is the verifier saying "no idea" and must
+    /// come back `None`, however it leans; concentration exactly at
+    /// `verify_confidence` is believed. The request must name the
+    /// proposed tier and carry the decorated security question, or
+    /// the verifier is answering a different question than the one
+    /// the cascade thinks it asked.
+    #[tokio::test]
+    async fn verify_tier_agreement_concentration_and_request_shape() {
+        let noul_answer = |noul: f64| json!({"answers": {"tier_is_right": {"noul": noul}}});
+        let (base_url, seen, server) = spawn_mock(vec![
+            MockHttpResponse {
+                status: 200,
+                body: noul_answer(0.95),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 200,
+                body: noul_answer(0.05),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 200,
+                body: noul_answer(0.5),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 200,
+                body: noul_answer(0.8),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 200,
+                body: noul_answer(0.2),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 200,
+                body: noul_answer(0.79),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 200,
+                body: noul_answer(0.21),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 200,
+                body: noul_answer(0.5),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 200,
+                body: json!({"answers": {}}),
+                delay_ms: 0,
+            },
+        ])
+        .await;
+        let mut config = jev_config(&base_url, ClassifierMode::Heuristic);
+        config.cascade.verify_confidence = 0.8;
+        config.security.enabled = true;
+        let mut classifier = Classifier::new(config).unwrap();
+
+        // (noul, expected) at verify_confidence = 0.8.
+        for (noul, expected) in [
+            (0.95, Some(true)),
+            (0.05, Some(false)),
+            (0.5, None),
+            (0.8, Some(true)),
+            (0.2, Some(false)),
+            (0.79, None),
+            (0.21, None),
+        ] {
+            let verdict = classifier
+                .verify_tier(&request("hello"), ComplexityTier::Simple)
+                .await
+                .unwrap();
+            assert_eq!(verdict, expected, "noul {noul}");
+        }
+
+        // At a 0.5 threshold a coin-flip `noul` is believed, and
+        // 0.5 itself counts as agreement (`>=`, not `>`).
+        classifier.config.cascade.verify_confidence = 0.5;
+        let verdict = classifier
+            .verify_tier(&request("hello"), ComplexityTier::Simple)
+            .await
+            .unwrap();
+        assert_eq!(verdict, Some(true));
+
+        // No `noul` at all is a format error, not agreement.
+        let err = classifier
+            .verify_tier(&request("hello"), ComplexityTier::Simple)
+            .await
+            .expect_err("missing noul must be an error");
+        assert!(matches!(err, ClassifierError::Format), "got {err:?}");
+
+        // A missing or empty API key is a config error and no call
+        // is made, even though the endpoint is otherwise valid.
+        let calls_so_far = seen.lock().await.len();
+        for key in [None, Some(String::new())] {
+            classifier.config.jev.api_key = key;
+            let err = classifier
+                .verify_tier(&request("hello"), ComplexityTier::Simple)
+                .await
+                .expect_err("missing api key must be an error");
+            assert!(matches!(err, ClassifierError::Config), "got {err:?}");
+        }
+        assert_eq!(seen.lock().await.len(), calls_so_far);
+
+        let requests = seen.lock().await;
+        assert_eq!(requests[0].path, "/evaluate");
+        assert_eq!(requests[0].auth.as_deref(), Some("Bearer test-key"));
+        assert_eq!(requests[0].body["model"], "jev-latest");
+        assert_eq!(requests[0].body["state"]["request"], "hello");
+        assert_eq!(requests[0].body["state"]["proposed_tier"], "simple");
+        assert_eq!(requests[0].body["state"]["tools"], json!([]));
+        assert_eq!(requests[0].body["state"]["tool_history"], false);
+        let question = &requests[0].body["questions"]["tier_is_right"];
+        assert_eq!(question["type"], "noul");
+        assert!(
+            question["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("\"simple\""),
+            "the question must name the proposed tier: {question}"
+        );
+        assert_eq!(
+            requests[0].body["questions"]["security"]["type"], "noul",
+            "the decorated security question must ride along"
+        );
+        server.await.unwrap();
+    }
+
+    /// The Jev security screen, cost accounting and usage recording.
+    ///
+    /// None of this had a test: the screen could fire without
+    /// tagging, escalate in the wrong direction, or refuse ordinary
+    /// traffic, and the locally computed cost could be anything.
+    #[tokio::test]
+    async fn jev_security_screen_cost_and_usage_are_recorded() {
+        let answer = |tier: &str, security: Option<f64>| {
+            let mut body = jev_answer(tier, 0.9);
+            if let Some(noul) = security {
+                body["answers"]["security"] = json!({"type": "noul", "noul": noul});
+            }
+            body["usage"] = json!({"input_tokens": 2_000_000, "output_tokens": 500_000});
+            body
+        };
+        let (base_url, seen, server) = spawn_mock(vec![
+            MockHttpResponse {
+                status: 200,
+                body: answer("simple", Some(0.9)),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 200,
+                body: answer("simple", Some(0.9)),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 200,
+                body: answer("simple", Some(0.9)),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 200,
+                body: answer("simple", None),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 200,
+                body: answer("simple", Some(0.49)),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 200,
+                body: answer("simple", Some(0.5)),
+                delay_ms: 0,
+            },
+        ])
+        .await;
+        let mut config = jev_config(&base_url, ClassifierMode::Jev);
+        config.security.enabled = true;
+        config.security.threshold = 0.5;
+        config.cost.enabled = true;
+        config.cost.price_in = 2.0;
+        config.cost.price_out = 4.0;
+        let mut classifier = Classifier::new(config).unwrap();
+
+        // Tag (the default): risk recorded, tier untouched, and the
+        // cost is 2M * $2/M + 0.5M * $4/M = $6.
+        let result = classifier.classify(&request("hello")).await.unwrap();
+        assert_eq!(result.tier, ComplexityTier::Simple);
+        assert_eq!(result.security_risk, Some(0.9));
+        assert_eq!(result.risk, Some(RiskLevel::Medium));
+        assert_eq!(result.reasons, ["jev:simple", "security-risk:0.90"]);
+        assert_eq!(result.jev_model.as_deref(), Some("jev-test"));
+        assert_eq!(result.classifier_cost_usd, Some(6.0));
+        assert_eq!(
+            result.extra.get("usage"),
+            Some(&json!({"input_tokens": 2_000_000, "output_tokens": 500_000}))
+        );
+
+        // Escalate: the tier rises to Hard and says why.
+        classifier.config.security.on_detect = SecurityAction::Escalate;
+        let result = classifier.classify(&request("hello")).await.unwrap();
+        assert_eq!(result.tier, ComplexityTier::Hard);
+        assert_eq!(result.risk, Some(RiskLevel::High));
+        assert_eq!(
+            result.reasons,
+            ["jev:simple", "security-escalated", "security-risk:0.90"]
+        );
+
+        // Refuse: an error carrying the risk, not a classification.
+        classifier.config.security.on_detect = SecurityAction::Refuse;
+        let err = classifier
+            .jev(&request("hello"), Instant::now())
+            .await
+            .expect_err("refuse must not classify");
+        assert!(
+            matches!(err, ClassifierError::SecurityRefused { risk } if (risk - 0.9).abs() < 1e-6),
+            "got {err:?}"
+        );
+
+        // Screening asked for but not answered: recorded as
+        // unavailable, never as a clean bill of health.
+        classifier.config.security.on_detect = SecurityAction::Tag;
+        let result = classifier.classify(&request("hello")).await.unwrap();
+        assert_eq!(result.security_risk, None);
+        assert_eq!(result.risk, None);
+        assert_eq!(
+            result.reasons,
+            ["jev:simple", "security-screen-unavailable"]
+        );
+
+        // Below the threshold the probability is still recorded;
+        // exactly at it, the screen fires.
+        let result = classifier.classify(&request("hello")).await.unwrap();
+        assert_eq!(result.security_risk, Some(0.49));
+        assert_eq!(result.risk, None);
+        assert_eq!(result.reasons, ["jev:simple"]);
+        let result = classifier.classify(&request("hello")).await.unwrap();
+        assert_eq!(result.security_risk, Some(0.5));
+        assert_eq!(result.risk, Some(RiskLevel::Medium));
+        assert_eq!(result.reasons, ["jev:simple", "security-risk:0.50"]);
+
+        // Every call carried the security question.
+        let requests = seen.lock().await;
+        assert_eq!(requests.len(), 6);
+        for req in requests.iter() {
+            assert_eq!(req.body["questions"]["security"]["type"], "noul");
+            assert_eq!(
+                req.body["questions"]["security"]["instructions"],
+                DEFAULT_SECURITY_INSTRUCTIONS
+            );
+        }
+        server.await.unwrap();
+    }
+
+    /// The cascade only ever raises the tier, and records which of
+    /// its outcomes happened. A verifier that agrees, disagrees
+    /// unsurely, or cannot be reached must leave the local decision
+    /// exactly as it was.
+    #[tokio::test]
+    async fn cascade_only_raises_and_records_its_outcome() {
+        let noul_answer = |noul: f64| json!({"answers": {"tier_is_right": {"noul": noul}}});
+        let (base_url, seen, server) = spawn_mock(vec![
+            MockHttpResponse {
+                status: 200,
+                body: noul_answer(0.95),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 200,
+                body: noul_answer(0.05),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 200,
+                body: noul_answer(0.5),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 500,
+                body: json!({"error": "boom"}),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 200,
+                body: noul_answer(0.05),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 200,
+                body: noul_answer(0.95),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 200,
+                body: noul_answer(0.05),
+                delay_ms: 0,
+            },
+        ])
+        .await;
+        let mut config = jev_config(&base_url, ClassifierMode::Heuristic);
+        config.cascade.enabled = true;
+        config.cascade.verify_below = 0.7;
+        config.cascade.verify_confidence = 0.8;
+        let mut classifier = Classifier::new(config).unwrap();
+        let decision = || {
+            result(
+                ComplexityTier::Standard,
+                0.5,
+                "heuristic",
+                vec!["pattern:2:1".into()],
+                Instant::now(),
+                None,
+            )
+        };
+
+        // Agreement: verified, unchanged.
+        let out = classifier.cascade(&request("hello"), decision()).await;
+        assert_eq!(out.tier, ComplexityTier::Standard);
+        assert_eq!(out.cascade.as_deref(), Some("local-verified"));
+        assert_eq!(out.reasons, ["pattern:2:1"]);
+
+        // Confident disagreement: escalated to Hard.
+        let out = classifier.cascade(&request("hello"), decision()).await;
+        assert_eq!(out.tier, ComplexityTier::Hard);
+        assert_eq!(out.cascade.as_deref(), Some("local-escalated"));
+        assert_eq!(out.reasons, ["pattern:2:1", "cascade-escalated"]);
+
+        // Unsure verifier: inconclusive, unchanged.
+        let out = classifier.cascade(&request("hello"), decision()).await;
+        assert_eq!(out.tier, ComplexityTier::Standard);
+        assert_eq!(out.cascade.as_deref(), Some("local-inconclusive"));
+        assert_eq!(out.reasons, ["pattern:2:1", "cascade-inconclusive"]);
+
+        // Unreachable verifier: unverified, unchanged.
+        let out = classifier.cascade(&request("hello"), decision()).await;
+        assert_eq!(out.tier, ComplexityTier::Standard);
+        assert_eq!(out.cascade.as_deref(), Some("local-unverified"));
+        assert_eq!(out.reasons, ["pattern:2:1", "cascade-unavailable"]);
+
+        // Disagreement with the Accept action: recorded, not raised.
+        classifier.config.cascade.on_unverified = CascadeAction::Accept;
+        let out = classifier.cascade(&request("hello"), decision()).await;
+        assert_eq!(out.tier, ComplexityTier::Standard);
+        assert_eq!(out.cascade.as_deref(), Some("local-verified"));
+        assert_eq!(
+            out.reasons,
+            ["pattern:2:1", "cascade-disagreement-accepted"]
+        );
+        classifier.config.cascade.on_unverified = CascadeAction::Escalate;
+
+        // Confidence exactly at `verify_below` is still verified:
+        // only strictly above it skips the second call.
+        let at_threshold = result(
+            ComplexityTier::Standard,
+            0.7,
+            "heuristic",
+            vec![],
+            Instant::now(),
+            None,
+        );
+        let out = classifier.cascade(&request("hello"), at_threshold).await;
+        assert_eq!(out.cascade.as_deref(), Some("local-verified"));
+
+        // Escalation never lowers: a Hard decision the verifier
+        // rejects stays Hard, with the escalation still recorded.
+        let hard = result(
+            ComplexityTier::Hard,
+            0.5,
+            "heuristic",
+            vec![],
+            Instant::now(),
+            None,
+        );
+        let out = classifier.cascade(&request("hello"), hard).await;
+        assert_eq!(out.tier, ComplexityTier::Hard);
+        assert_eq!(out.cascade.as_deref(), Some("local-escalated"));
+        assert_eq!(out.reasons, ["cascade-escalated"]);
+
+        // A confident local answer, an override, and a disabled
+        // cascade are never verified: no further calls are made.
+        let calls_so_far = seen.lock().await.len();
+        let confident = result(
+            ComplexityTier::Standard,
+            0.71,
+            "heuristic",
+            vec![],
+            Instant::now(),
+            None,
+        );
+        let out = classifier.cascade(&request("hello"), confident).await;
+        assert_eq!(out.cascade, None);
+        let overruled = result(
+            ComplexityTier::Standard,
+            0.5,
+            "override",
+            vec![],
+            Instant::now(),
+            None,
+        );
+        let out = classifier.cascade(&request("hello"), overruled).await;
+        assert_eq!(out.cascade, None);
+        classifier.config.cascade.enabled = false;
+        let out = classifier.cascade(&request("hello"), decision()).await;
+        assert_eq!(out.cascade, None);
+        assert_eq!(out.tier, ComplexityTier::Standard);
+        assert_eq!(seen.lock().await.len(), calls_so_far);
+        server.await.unwrap();
+    }
 }
