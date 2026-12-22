@@ -187,15 +187,18 @@ fn tool_names_of(request: &ChatCompletionRequest) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Tier order, for the monotonic comparisons the scoring rules rely on.
-fn rank_of(tier: ComplexityTier) -> u8 {
-    match tier {
-        ComplexityTier::Trivial => 0,
-        ComplexityTier::Simple => 1,
-        ComplexityTier::Standard => 2,
-        ComplexityTier::Hard => 3,
-        ComplexityTier::Reasoning => 4,
-    }
+/// Raise a tier to Hard, never lower one already at or above it.
+///
+/// `max` on the derived `Ord` rather than the hand-rolled rank
+/// comparison this replaced: that comparison has an equivalent
+/// mutant -- `<` -> `<=` only changes the Hard case, where it
+/// assigns Hard to a tier that is already Hard, so no test can
+/// observe the difference. The 22 Dec scheduled Verify left
+/// exactly that mutant alive at both call sites. There is no
+/// boundary left to mutate here, and Reasoning staying Reasoning
+/// pins that escalation is a floor, not a ceiling.
+fn escalate_to_hard(tier: ComplexityTier) -> ComplexityTier {
+    tier.max(ComplexityTier::Hard)
 }
 
 #[derive(Clone)]
@@ -950,9 +953,7 @@ impl Classifier {
                                 // Hard is already the practical ceiling for a
                                 // model we will actually route to, so anything
                                 // at or above it stays put.
-                                if rank_of(classification.tier) < rank_of(ComplexityTier::Hard) {
-                                    classification.tier = ComplexityTier::Hard;
-                                }
+                                classification.tier = escalate_to_hard(classification.tier);
                                 classification.reasons.push("security-escalated".into());
                                 RiskLevel::High
                             }
@@ -1033,9 +1034,7 @@ impl Classifier {
             Ok(Some(false)) => {
                 match self.config.cascade.on_unverified {
                     CascadeAction::Escalate => {
-                        if rank_of(decision.tier) < rank_of(ComplexityTier::Hard) {
-                            decision.tier = ComplexityTier::Hard;
-                        }
+                        decision.tier = escalate_to_hard(decision.tier);
                         decision.reasons.push("cascade-escalated".into());
                         decision.cascade = Some("local-escalated".into());
                     }
@@ -1098,9 +1097,13 @@ fn strip_code_fence(content: &str) -> &str {
         return trimmed;
     };
     // Skip past the opening fence and any language tag on the same line.
-    let after_open = match trimmed[open..].find('\n') {
-        Some(offset) => &trimmed[open + offset + 1..],
-        None => return "",
+    // `split_once` rather than offset arithmetic: the `+ 1` in
+    // `open + offset + 1` has an equivalent mutant (`+` -> `*` leaves
+    // the slice starting on the newline, which the trims below then
+    // erase), so no test could kill it -- the 22 Dec scheduled
+    // Verify left it alive. There is no arithmetic left to mutate.
+    let Some((_, after_open)) = trimmed[open..].split_once('\n') else {
+        return "";
     };
     match after_open.find("```") {
         Some(end) => after_open[..end].trim(),
@@ -1354,24 +1357,21 @@ mod tests {
     use super::*;
     use miser_types::ChatCompletionRequest;
 
-    /// P17: `rank_of` is a total order over the tiers, and it agrees with the
-    /// `Ord` derived on `ComplexityTier`.
+    /// P17: the `Ord` derived on `ComplexityTier` is the canonical total
+    /// order over the tiers.
     ///
     /// This is the property the whole "the floor is monotone" claim rests on.
-    /// `rank_of` is a hand-written `match` that duplicates an ordering
-    /// `ComplexityTier` already derives, so the two can drift: a new tier added
-    /// to the enum, or a reordering, would leave `rank_of` returning a stale
-    /// number and the tier floors silently comparing wrongly. Nothing else
-    /// checks that they agree -- the tier tests below assert individual
-    /// classifications, which is consistent with *both* orderings being wrong in
-    /// the same direction.
+    /// The derived `Ord` follows declaration order, so a reordering of the
+    /// enum variants would silently change what every tier floor compares.
+    /// Nothing else checks the order itself -- the tier tests below assert
+    /// individual classifications, which is consistent with the ordering
+    /// being wrong in a direction none of them crosses.
     ///
     /// Previously this was a Kani harness (`tier_rank_is_strictly_increasing`).
     /// Kani could not be executed at all (its 0.68.0 compiler ICEs on this
-    /// crate), so the property was documented but not checked. `rank_of` is
-    /// private, so this has to be a unit test rather than an integration one.
+    /// crate), so the property was documented but not checked.
     #[test]
-    fn rank_of_is_a_strictly_increasing_total_order() {
+    fn tier_order_is_a_strictly_increasing_total_order() {
         // The canonical order, weakest to strongest. Asserting it as a literal
         // list is deliberate: a test that derived the expectation from the
         // implementation would agree with any ordering, including a wrong one.
@@ -1383,22 +1383,11 @@ mod tests {
             ComplexityTier::Reasoning,
         ];
 
-        for (index, tier) in ladder.iter().enumerate() {
-            assert_eq!(rank_of(*tier), index as u8, "{tier:?} should rank {index}");
-        }
-
-        // Every pair is strictly ordered, and the derived `Ord` agrees. If
-        // `rank_of` and `Ord` ever disagree this is where it shows up.
+        // Every pair is strictly ordered by the derived `Ord`, which
+        // is now the only ordering the tier floors consult.
         for (i, weaker) in ladder.iter().enumerate() {
             for stronger in ladder.iter().skip(i + 1) {
-                assert!(
-                    rank_of(*weaker) < rank_of(*stronger),
-                    "{weaker:?} must rank below {stronger:?}"
-                );
-                assert!(
-                    weaker < stronger,
-                    "derived Ord disagrees with rank_of: {weaker:?} !< {stronger:?}"
-                );
+                assert!(weaker < stronger, "{weaker:?} must rank below {stronger:?}");
             }
         }
     }
@@ -1456,14 +1445,10 @@ mod tests {
         }
     }
 
-    /// P17: no tier is omitted from `rank_of`, and every tier the classifier can
-    /// produce is one of the five in the ladder.
-    ///
-    /// Guards the other half of the previous test: a sixth tier added to the enum
-    /// without a `rank_of` arm would panic at runtime, on a request, in
-    /// production.
+    /// P17: every tier the classifier can produce is one of the five
+    /// in the ladder, bounded by Trivial below and Reasoning above.
     #[test]
-    fn rank_of_covers_every_tier() {
+    fn tier_ladder_is_bounded_by_trivial_and_reasoning() {
         for tier in [
             ComplexityTier::Trivial,
             ComplexityTier::Simple,
@@ -1471,8 +1456,10 @@ mod tests {
             ComplexityTier::Hard,
             ComplexityTier::Reasoning,
         ] {
-            let r = rank_of(tier);
-            assert!(r <= 4, "{tier:?} ranked {r}, above the top of the ladder");
+            assert!(
+                (ComplexityTier::Trivial..=ComplexityTier::Reasoning).contains(&tier),
+                "{tier:?} is outside the ladder"
+            );
         }
     }
 
@@ -3409,6 +3396,11 @@ mod tests {
                 body: answer("simple", Some(0.5)),
                 delay_ms: 0,
             },
+            MockHttpResponse {
+                status: 200,
+                body: answer("reasoning", Some(0.9)),
+                delay_ms: 0,
+            },
         ])
         .await;
         let mut config = jev_config(&base_url, ClassifierMode::Jev);
@@ -3476,9 +3468,20 @@ mod tests {
         assert_eq!(result.risk, Some(RiskLevel::Medium));
         assert_eq!(result.reasons, ["jev:simple", "security-risk:0.50"]);
 
+        // Escalate never lowers: a Reasoning decision the screen
+        // fires on stays Reasoning, with the escalation recorded.
+        classifier.config.security.on_detect = SecurityAction::Escalate;
+        let result = classifier.classify(&request("hello")).await.unwrap();
+        assert_eq!(result.tier, ComplexityTier::Reasoning);
+        assert_eq!(result.risk, Some(RiskLevel::High));
+        assert_eq!(
+            result.reasons,
+            ["jev:reasoning", "security-escalated", "security-risk:0.90"]
+        );
+
         // Every call carried the security question.
         let requests = seen.lock().await;
-        assert_eq!(requests.len(), 6);
+        assert_eq!(requests.len(), 7);
         for req in requests.iter() {
             assert_eq!(req.body["questions"]["security"]["type"], "noul");
             assert_eq!(
@@ -3525,6 +3528,11 @@ mod tests {
             MockHttpResponse {
                 status: 200,
                 body: noul_answer(0.95),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 200,
+                body: noul_answer(0.05),
                 delay_ms: 0,
             },
             MockHttpResponse {
@@ -3613,6 +3621,21 @@ mod tests {
         assert_eq!(out.cascade.as_deref(), Some("local-escalated"));
         assert_eq!(out.reasons, ["cascade-escalated"]);
 
+        // Escalation never lowers above Hard either: a Reasoning
+        // decision the verifier rejects stays Reasoning.
+        let reasoning = result(
+            ComplexityTier::Reasoning,
+            0.5,
+            "heuristic",
+            vec![],
+            Instant::now(),
+            None,
+        );
+        let out = classifier.cascade(&request("hello"), reasoning).await;
+        assert_eq!(out.tier, ComplexityTier::Reasoning);
+        assert_eq!(out.cascade.as_deref(), Some("local-escalated"));
+        assert_eq!(out.reasons, ["cascade-escalated"]);
+
         // A confident local answer, an override, and a disabled
         // cascade are never verified: no further calls are made.
         let calls_so_far = seen.lock().await.len();
@@ -3642,5 +3665,71 @@ mod tests {
         assert_eq!(out.tier, ComplexityTier::Standard);
         assert_eq!(seen.lock().await.len(), calls_so_far);
         server.await.unwrap();
+    }
+
+    /// Escalation is a floor at Hard, not a ceiling: tiers below it
+    /// rise, Hard stays, and Reasoning -- the one tier above the
+    /// floor -- must not be lowered to it. The 22 Dec scheduled
+    /// Verify left `<` -> `<=` alive at both escalation call sites
+    /// because that mutant is equivalent (it only re-assigns Hard
+    /// to Hard); these cases pin every tier against the
+    /// `max` that replaced the comparison.
+    #[test]
+    fn escalate_to_hard_raises_below_and_never_lowers_above() {
+        for tier in [
+            ComplexityTier::Trivial,
+            ComplexityTier::Simple,
+            ComplexityTier::Standard,
+        ] {
+            assert_eq!(
+                escalate_to_hard(tier),
+                ComplexityTier::Hard,
+                "{tier:?} should rise to Hard"
+            );
+        }
+        assert_eq!(escalate_to_hard(ComplexityTier::Hard), ComplexityTier::Hard);
+        assert_eq!(
+            escalate_to_hard(ComplexityTier::Reasoning),
+            ComplexityTier::Reasoning,
+            "escalation must never lower a Reasoning decision"
+        );
+    }
+
+    /// Text carried in content parts reaches the classifier, in
+    /// order, alongside plain-text messages; non-text parts
+    /// contribute nothing. Deleting the Known(Text) arm of
+    /// `request_text` survived the 22 Dec scheduled Verify because
+    /// no test fed it a parts message.
+    #[test]
+    fn request_text_includes_text_parts_and_skips_the_rest() {
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "auto",
+            "messages": [
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "alpha"},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/x.png"}},
+                    {"type": "text", "text": "beta"}
+                ]}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(request_text(&req), "be brief\nalpha  beta");
+    }
+
+    /// The fence offset is exact: content starts on the line after
+    /// the opening fence, whether the fence is at the very start,
+    /// after a preamble, or carries a language tag, and a fence
+    /// with no following line is empty rather than the tag itself.
+    #[test]
+    fn strip_code_fence_offsets_are_exact() {
+        assert_eq!(strip_code_fence("```\nbody\n```"), "body");
+        assert_eq!(strip_code_fence("```json\n{\"a\":1}\n```"), "{\"a\":1}");
+        assert_eq!(
+            strip_code_fence("preamble\n```rust\ncode\n```\nafter"),
+            "code"
+        );
+        assert_eq!(strip_code_fence("```json"), "");
+        assert_eq!(strip_code_fence("no fence at all"), "no fence at all");
     }
 }
