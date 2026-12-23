@@ -205,11 +205,11 @@ fn escalate_to_hard(tier: ComplexityTier) -> ComplexityTier {
 pub struct Classifier {
     config: ClassifierConfig,
     client: reqwest::Client,
-    trivial: RegexSet,
-    simple: RegexSet,
-    standard: RegexSet,
-    hard: RegexSet,
-    reasoning: RegexSet,
+    trivial: &'static RegexSet,
+    simple: &'static RegexSet,
+    standard: &'static RegexSet,
+    hard: &'static RegexSet,
+    reasoning: &'static RegexSet,
 }
 
 #[derive(Debug, Deserialize)]
@@ -252,107 +252,146 @@ fn endpoint_url(endpoint: &miser_types::ClassifierEndpointConfig) -> String {
     format!("{}{}", endpoint.base_url.trim_end_matches('/'), path)
 }
 
+// The tier pattern sets are compiled once per process, not once per
+// Classifier. Compiling five RegexSets costs ~80ms, and the proptest suites
+// construct a Classifier per generated case (512 cases in parsers.rs alone),
+// which made the classifier test suite take minutes and pushed mutant runs
+// -- which rerun that suite per mutant, with proptest shrinking on failure --
+// past the CI timeout. The patterns are constants; caching changes no
+// behaviour.
+fn trivial_set() -> &'static RegexSet {
+    static SET: std::sync::OnceLock<RegexSet> = std::sync::OnceLock::new();
+    SET.get_or_init(|| RegexSet::new([
+        r"(?i)^\s*(hello|hi|hey|thanks|thank you|ok|okay|good morning|bye|please|help|version)\s*(?:there|everyone|all|team|folks)?\s*[!.]*\s*$",
+        r"(?i)\b(git status|git diff|git log|v\d+\.\d+\.\d+)\b",
+        r"(?i)^\s*(what is|what's|how to|how do|how does|where is)\s+(your\s+name|2\s*\+\s*2|the\s+time|the\s+date|my\s+name)\b",
+        r"(?i)\b(rename|uppercase|lowercase|trim|hello world|test input|unit test)\b.*\b(variable|file|string|line|header|name|value)\b",
+        r"(?i)^\s*(yes|no|true|false|yep|yeah|yup|nope)\s*[.!]?\s*$",
+        // Conversation closers. Deliberately a closed set of tails
+        // rather than "any text after an acknowledgement": "ok the
+        // server is crashing" must not be trivialised, and
+        // under-routing is the expensive direction.
+        r"(?i)^\s*(thanks|thank you|ok|okay|cool|great|perfect|awesome|nice|cheers|bye|goodbye|yep|yeah|yup|nope|gotcha|understood)\b[\s,!.]*(that'?s all (i )?needed.*|that fixed it|that works|sounds good|looks good|it works|all set|done|understood|got it|there|everyone)?\s*[!.?]*\s*$",
+        // Closed-form factual questions: one answer, no concept to
+        // explain, so there is nothing to reason about.
+        r"(?i)^\s*(what year|what version|who (created|wrote|designed|built)|how many|how much|when (was|did|is)|where is)\b[^?]{0,60}\?\s*$",
+        // Explicitly binary questions -- but only closed-form factual
+        // ones, using the same opener set as the short-definitional
+        // override. This pattern is worth 5, so when it is the *only*
+        // match it wins 5-to-0 and decides the tier by itself: that is
+        // how "true or false: delete every row in prod and rebuild the
+        // index?" stayed Trivial even after the definitional form was
+        // fixed, because nothing else in the text matched either.
+        &format!(
+            r"(?i)^\s*(just\s+)?(answer\s+)?(yes or no|true or false)\b\s*[:,\-–]\s*{FACTUAL_OPENER}"
+        ),
+        // Bare git plumbing with no target: a lookup, not a task.
+        r"(?i)^\s*git\s+(remote|stash|branch|show|log|status|diff)\b\s*(-\S+\s*)*$",
+        r"(?i)^\s*no questions?\b.*\b(there|needed)\b\s*$",
+        r"(?i)\b(ip address|hostname|help|support)\b",
+        r"(?i)^\s*(what|which)\b[^?]{0,40}\bport\b",
+        ]).expect("trivial regex"))
+}
+
+fn simple_set() -> &'static RegexSet {
+    static SET: std::sync::OnceLock<RegexSet> = std::sync::OnceLock::new();
+    SET.get_or_init(|| RegexSet::new([
+        r"(?i)\b(explain|summarize|compare|convert|translate|format|describe|tell\s+me|demo|example|snippet|shell command|powershell)\b",
+        r"(?i)\b(write|create)\s+(a|an)\s+(small|simple)?\s*\w*\s*(function|class|regex|interface)\b",
+        r"(?i)\b(add|change|fix)\s+(a|the)\s+(comment|null check|format|timeout|max_tokens|default config)\b",
+        r"(?i)\b(dockerfile|docker-compose|readme|migration|docker)\b",
+        r"(?i)\b(sql|query|select|insert|index)\b.*\b(write|create|add|optimize)\b",
+        r"(?i)\b(write|create|generate|give me)\b[^.]{0,30}\b(sql|query|awk|sed|regex|snippet|script|one.line)\b",
+        r"(?i)\b(unit test|snapshot test|test for|powershell|bash)\b",
+        r"(?i)\b(cors|semicolon|trailing|whitespace|quotes|tab|spaces|braces|parentheses)\b",
+        r"(?i)\b(git command|curl command|shell command)\b",
+        r"(?i)\b(type|interface|schema)\b.*\b(for|with)\b",
+        r"(?i)\b(dependency|package|install|import)\b.*\b(add|fix|update)\b",
+        r"(?i)^\s*(what is|what's|what are)\s+",
+        r"(?i)\b(npm|yarn|pip|cargo)\b.*\b(what|how|explain|difference)\b",
+        r"(?i)\b(ci.cd|pipeline|workflow)\b.*\b(what|how|explain|about|tell)\b",
+        ]).expect("simple regex"))
+}
+
+fn standard_set() -> &'static RegexSet {
+    static SET: std::sync::OnceLock<RegexSet> = std::sync::OnceLock::new();
+    SET.get_or_init(|| RegexSet::new([
+        r"(?i)\b(implement|build|integrate|debug|refactor|test|endpoints?|migrations?|user management|authentication|database schema|notifications?)\b",
+        // Leading imperative verbs that imply multi-component work.
+        // "optimize" is here rather than in `simple` so that "optimize
+        // the slow queries" does not get claimed by the one-line rule.
+        r"(?i)^\s*(add|optimi[sz]e|configure|split|upgrade|extract|harden|introduce|wire up|set up)\b",
+        r"(?i)\b(orm|n\+1 quer|nested quer|structured logging|request ids?|trace sampling|reverse proxy|tls termination)\b",
+        r"(?i)\b(nginx|caddy|traefik|haproxy)\b",
+        r"(?i)\b(api|database|authentication|middleware|component|rate limiter|notification)\b.*\b(add|create|implement|design)\b",
+        r"(?i)\b(rate limit|jwt|oauth|redis|queue|webhook|middleware|pagination)\b",
+        r"(?i)\b(kubernetes|terraform|ansible|istio|prometheus|grafana)\b",
+        r"(?i)\b(react|useeffect|memo|bundle|webpack)\b.*\b(optimize|fix|implement)\b",
+        r"(?i)\b(github actions|ci.cd|pipeline|workflow)\b",
+        r"(?i)\b(property.based|integration test|load test|contract test|pact)\b",
+        r"(?i)\b(encrypt|decrypt|csp|cors|jwt|token)\b.*\b(implement|add|configure)\b",
+        r"(?i)\b(trie|bloom filter|lru cache|dijkstra|merge sort|token bucket)\b",
+        r"(?i)\b(memoiz|snapshot|batch|dataload|connection pool)\b",
+        ]).expect("standard regex"))
+}
+
+fn hard_set() -> &'static RegexSet {
+    static SET: std::sync::OnceLock<RegexSet> = std::sync::OnceLock::new();
+    SET.get_or_init(|| RegexSet::new([
+        r"(?i)\b(architect|distributed|production incident|threat[- ]model|zero[- ]downtime|multi[- ]region)\b",
+        r"(?i)\b(security|concurrency|race condition|migration|rollout|failover)\b.*\b(design|analy[sz]e|analy[sz]ing|plan|planning|fix|investigate|investigating|debug|review)\b",
+        r"(?i)\b(one million|80-file|across (all|every|five))\b",
+        // Scale, counted rather than enumerated: "40 services" never
+        // matched "200 microservices".
+        r"(?i)\b\d{2,}\s+(micro)?services\b",
+        r"(?i)\b(service mesh|istio|mtls|saml|sso|graphql resolver)\b",
+        r"(?i)\b(end.to.end encryption|signal protocol|x3dh)\b",
+        r"(?i)\b(event sourcing|consistent hashing|skip list|crdt)\b",
+        r"(?i)\b(chaos engineering|mutation test|deadlock|slo|rto|rpo)\b",
+        r"(?i)\b(design|architect)\b.*\b(url shortener|notification|scheduler|search|payment|chat|gateway)\b",
+        r"(?i)\b(production|incident|outage)\b.*\b(analy[sz]e|investigate|debug)\b",
+        // The artefact itself is the signal. "Write the postmortem for
+        // the auth outage" has no analysis verb, and requiring one left
+        // production-incident write-ups on the cheap model.
+        r"(?i)\b(postmortem|incident report|sev[0-9]|failed over|failover|rolling back)\b",
+        r"(?i)\b(observability|tracing strategy|trace sampling|sampling policy)\b",
+        r"(?i)\b(secrets management|vault|pci.dss|field.level encryption)\b",
+        ]).expect("hard regex"))
+}
+
+fn reasoning_set() -> &'static RegexSet {
+    static SET: std::sync::OnceLock<RegexSet> = std::sync::OnceLock::new();
+    SET.get_or_init(|| RegexSet::new([
+        r"(?i)\b(prove|derive|counterexample|formal|satisfiable|optimality|correctness)\b",
+        r"(?i)\b(algorithm|recurrence|serialization graph|posterior|inference|theorem|amortized|asymptotic|complexity)\b.*\b(analysis|design|prove|derive|bound|analy[sz]e|complexity)\b",
+        r"(?i)\b(analy[sz]e|compute|derive|work out)\b[^.]{0,40}\b(complexity|amortized|asymptotic|recurrence|theorem|serialization graph|proof|correctness)\b",
+        r"(?i)\b(prove|derive|proof)\b[^.]{0,60}\b(amortized|invariant|converge|distributed counter|complexity|correctness|crdt)\b",
+        r"(?i)\b(amortized|invariant|converge|distributed counter|complexity|crdt)\b[^.]{0,60}\b(prove|derive|proof|analy[sz]e)\b",
+        r"(?i)\b(halting problem|undecidable|diagonal)\b",
+        r"(?i)\b(reduction|3.sat|polynomial.time|complexity class)\b",
+        r"(?i)\b(bayesian|posterior|conjugate|likelihood)\b.*\b(derive|prove|estimate)\b",
+        ]).expect("reasoning regex"))
+}
+
 impl Classifier {
     pub fn new(config: ClassifierConfig) -> Result<Self, regex::Error> {
         Ok(Self {
             config,
-            client: reqwest::Client::builder()
-                .build()
-                .expect("client construction"),
-            trivial: RegexSet::new([
-                r"(?i)^\s*(hello|hi|hey|thanks|thank you|ok|okay|good morning|bye|please|help|version)\s*(?:there|everyone|all|team|folks)?\s*[!.]*\s*$",
-                r"(?i)\b(git status|git diff|git log|v\d+\.\d+\.\d+)\b",
-                r"(?i)^\s*(what is|what's|how to|how do|how does|where is)\s+(your\s+name|2\s*\+\s*2|the\s+time|the\s+date|my\s+name)\b",
-                r"(?i)\b(rename|uppercase|lowercase|trim|hello world|test input|unit test)\b.*\b(variable|file|string|line|header|name|value)\b",
-                r"(?i)^\s*(yes|no|true|false|yep|yeah|yup|nope)\s*[.!]?\s*$",
-                // Conversation closers. Deliberately a closed set of tails
-                // rather than "any text after an acknowledgement": "ok the
-                // server is crashing" must not be trivialised, and
-                // under-routing is the expensive direction.
-                r"(?i)^\s*(thanks|thank you|ok|okay|cool|great|perfect|awesome|nice|cheers|bye|goodbye|yep|yeah|yup|nope|gotcha|understood)\b[\s,!.]*(that'?s all (i )?needed.*|that fixed it|that works|sounds good|looks good|it works|all set|done|understood|got it|there|everyone)?\s*[!.?]*\s*$",
-                // Closed-form factual questions: one answer, no concept to
-                // explain, so there is nothing to reason about.
-                r"(?i)^\s*(what year|what version|who (created|wrote|designed|built)|how many|how much|when (was|did|is)|where is)\b[^?]{0,60}\?\s*$",
-                // Explicitly binary questions -- but only closed-form factual
-                // ones, using the same opener set as the short-definitional
-                // override. This pattern is worth 5, so when it is the *only*
-                // match it wins 5-to-0 and decides the tier by itself: that is
-                // how "true or false: delete every row in prod and rebuild the
-                // index?" stayed Trivial even after the definitional form was
-                // fixed, because nothing else in the text matched either.
-                &format!(
-                    r"(?i)^\s*(just\s+)?(answer\s+)?(yes or no|true or false)\b\s*[:,\-–]\s*{FACTUAL_OPENER}"
-                ),
-                // Bare git plumbing with no target: a lookup, not a task.
-                r"(?i)^\s*git\s+(remote|stash|branch|show|log|status|diff)\b\s*(-\S+\s*)*$",
-                r"(?i)^\s*no questions?\b.*\b(there|needed)\b\s*$",
-                r"(?i)\b(ip address|hostname|help|support)\b",
-                r"(?i)^\s*(what|which)\b[^?]{0,40}\bport\b",
-            ])?,
-            simple: RegexSet::new([
-                r"(?i)\b(explain|summarize|compare|convert|translate|format|describe|tell\s+me|demo|example|snippet|shell command|powershell)\b",
-                r"(?i)\b(write|create)\s+(a|an)\s+(small|simple)?\s*\w*\s*(function|class|regex|interface)\b",
-                r"(?i)\b(add|change|fix)\s+(a|the)\s+(comment|null check|format|timeout|max_tokens|default config)\b",
-                r"(?i)\b(dockerfile|docker-compose|readme|migration|docker)\b",
-                r"(?i)\b(sql|query|select|insert|index)\b.*\b(write|create|add|optimize)\b",
-                r"(?i)\b(write|create|generate|give me)\b[^.]{0,30}\b(sql|query|awk|sed|regex|snippet|script|one.line)\b",
-                r"(?i)\b(unit test|snapshot test|test for|powershell|bash)\b",
-                r"(?i)\b(cors|semicolon|trailing|whitespace|quotes|tab|spaces|braces|parentheses)\b",
-                r"(?i)\b(git command|curl command|shell command)\b",
-                r"(?i)\b(type|interface|schema)\b.*\b(for|with)\b",
-                r"(?i)\b(dependency|package|install|import)\b.*\b(add|fix|update)\b",
-                r"(?i)^\s*(what is|what's|what are)\s+",
-                r"(?i)\b(npm|yarn|pip|cargo)\b.*\b(what|how|explain|difference)\b",
-                r"(?i)\b(ci.cd|pipeline|workflow)\b.*\b(what|how|explain|about|tell)\b",
-            ])?,
-            standard: RegexSet::new([
-                r"(?i)\b(implement|build|integrate|debug|refactor|test|endpoints?|migrations?|user management|authentication|database schema|notifications?)\b",
-                // Leading imperative verbs that imply multi-component work.
-                // "optimize" is here rather than in `simple` so that "optimize
-                // the slow queries" does not get claimed by the one-line rule.
-                r"(?i)^\s*(add|optimi[sz]e|configure|split|upgrade|extract|harden|introduce|wire up|set up)\b",
-                r"(?i)\b(orm|n\+1 quer|nested quer|structured logging|request ids?|trace sampling|reverse proxy|tls termination)\b",
-                r"(?i)\b(nginx|caddy|traefik|haproxy)\b",
-                r"(?i)\b(api|database|authentication|middleware|component|rate limiter|notification)\b.*\b(add|create|implement|design)\b",
-                r"(?i)\b(rate limit|jwt|oauth|redis|queue|webhook|middleware|pagination)\b",
-                r"(?i)\b(kubernetes|terraform|ansible|istio|prometheus|grafana)\b",
-                r"(?i)\b(react|useeffect|memo|bundle|webpack)\b.*\b(optimize|fix|implement)\b",
-                r"(?i)\b(github actions|ci.cd|pipeline|workflow)\b",
-                r"(?i)\b(property.based|integration test|load test|contract test|pact)\b",
-                r"(?i)\b(encrypt|decrypt|csp|cors|jwt|token)\b.*\b(implement|add|configure)\b",
-                r"(?i)\b(trie|bloom filter|lru cache|dijkstra|merge sort|token bucket)\b",
-                r"(?i)\b(memoiz|snapshot|batch|dataload|connection pool)\b",
-            ])?,
-            hard: RegexSet::new([
-                r"(?i)\b(architect|distributed|production incident|threat[- ]model|zero[- ]downtime|multi[- ]region)\b",
-                r"(?i)\b(security|concurrency|race condition|migration|rollout|failover)\b.*\b(design|analy[sz]e|analy[sz]ing|plan|planning|fix|investigate|investigating|debug|review)\b",
-                r"(?i)\b(one million|80-file|across (all|every|five))\b",
-                // Scale, counted rather than enumerated: "40 services" never
-                // matched "200 microservices".
-                r"(?i)\b\d{2,}\s+(micro)?services\b",
-                r"(?i)\b(service mesh|istio|mtls|saml|sso|graphql resolver)\b",
-                r"(?i)\b(end.to.end encryption|signal protocol|x3dh)\b",
-                r"(?i)\b(event sourcing|consistent hashing|skip list|crdt)\b",
-                r"(?i)\b(chaos engineering|mutation test|deadlock|slo|rto|rpo)\b",
-                r"(?i)\b(design|architect)\b.*\b(url shortener|notification|scheduler|search|payment|chat|gateway)\b",
-                r"(?i)\b(production|incident|outage)\b.*\b(analy[sz]e|investigate|debug)\b",
-                // The artefact itself is the signal. "Write the postmortem for
-                // the auth outage" has no analysis verb, and requiring one left
-                // production-incident write-ups on the cheap model.
-                r"(?i)\b(postmortem|incident report|sev[0-9]|failed over|failover|rolling back)\b",
-                r"(?i)\b(observability|tracing strategy|trace sampling|sampling policy)\b",
-                r"(?i)\b(secrets management|vault|pci.dss|field.level encryption)\b",
-            ])?,
-            reasoning: RegexSet::new([
-                r"(?i)\b(prove|derive|counterexample|formal|satisfiable|optimality|correctness)\b",
-                r"(?i)\b(algorithm|recurrence|serialization graph|posterior|inference|theorem|amortized|asymptotic|complexity)\b.*\b(analysis|design|prove|derive|bound|analy[sz]e|complexity)\b",
-                r"(?i)\b(analy[sz]e|compute|derive|work out)\b[^.]{0,40}\b(complexity|amortized|asymptotic|recurrence|theorem|serialization graph|proof|correctness)\b",
-                r"(?i)\b(prove|derive|proof)\b[^.]{0,60}\b(amortized|invariant|converge|distributed counter|complexity|correctness|crdt)\b",
-                r"(?i)\b(amortized|invariant|converge|distributed counter|complexity|crdt)\b[^.]{0,60}\b(prove|derive|proof|analy[sz]e)\b",
-                r"(?i)\b(halting problem|undecidable|diagonal)\b",
-                r"(?i)\b(reduction|3.sat|polynomial.time|complexity class)\b",
-                r"(?i)\b(bayesian|posterior|conjugate|likelihood)\b.*\b(derive|prove|estimate)\b",
-            ])?,
+            client: {
+                static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+                CLIENT
+                    .get_or_init(|| {
+                        reqwest::Client::builder()
+                            .build()
+                            .expect("client construction")
+                    })
+                    .clone()
+            },
+            trivial: trivial_set(),
+            simple: simple_set(),
+            standard: standard_set(),
+            hard: hard_set(),
+            reasoning: reasoning_set(),
         })
     }
 
@@ -1793,7 +1832,17 @@ mod tests {
         let seen_for_task = seen.clone();
         let handle = tokio::spawn(async move {
             for response in responses {
-                let (mut sock, _) = listener.accept().await.unwrap();
+                // Bound the wait for a connection. Tests await this handle,
+                // so a classifier that never connects -- exactly what a
+                // broken endpoint URL produces, and what mutation testing
+                // injects -- would otherwise hang the test until the
+                // harness timeout instead of failing it.
+                let Ok(Ok((mut sock, _))) =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                        .await
+                else {
+                    return;
+                };
                 let mut buf = [0u8; 8192];
                 let mut data = Vec::new();
                 let head_end = loop {
