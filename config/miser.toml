@@ -121,7 +121,9 @@ allow_free = false
 
 [cache]
 enabled = true
-semantic_enabled = true
+# Off by default: semantic hits require judge validation and can serve a
+# mismatched answer; enable after validating on your traffic.
+semantic_enabled = false
 # Candidates are loose (recall-first); the Jev equivalence judge decides
 # what actually gets served.
 semantic_candidate_threshold = 0.65
