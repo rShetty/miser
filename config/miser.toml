@@ -21,6 +21,10 @@ api_key = ""
 # price_per_1k_usd = 0.002
 
 [classifier]
+# Which implementation runs classification: "rust" (default) or "blood"
+# (experiments/blood-classifier). Both use the same settings and result
+# contract; "blood" also accepts an explicit `blood_lib = "/path/to/lib"`.
+# engine = "rust"
 mode = "jev"
 stages = ["override", "structural", "heuristic", "jev", "local_llm", "cloud_llm"]
 confidence_threshold = 0.65

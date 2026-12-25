@@ -21,7 +21,7 @@ use axum::{
     routing::{delete, get, patch, post},
 };
 use clap::Parser;
-use miser_classifier::Classifier;
+use miser_classifier::{ClassifierBackend, create_classifier};
 use miser_policy::PolicyEngine;
 use miser_policy::quality::{QualityScore, deterministic_quality};
 use miser_provider::{Provider, ProviderConfig, safe_response_headers};
@@ -62,7 +62,7 @@ struct Args {
 #[derive(Clone)]
 struct AppState {
     config: GatewayConfig,
-    classifier: Arc<Classifier>,
+    classifier: Arc<dyn ClassifierBackend>,
     policy: PolicyEngine,
     provider: Provider,
     cache: Arc<cache::ResponseCache>,
@@ -202,7 +202,7 @@ async fn main() -> anyhow::Result<()> {
             judge::QualityJudge::new(judge, api_key)
         });
     let state = AppState {
-        classifier: Arc::new(Classifier::new(classifier_config)?),
+        classifier: create_classifier(classifier_config)?,
         policy: PolicyEngine::new(config.clone()),
         provider: Provider::new(provider_config)?,
         cache: Arc::new(cache::ResponseCache::new(10000, 300)),
@@ -2072,7 +2072,7 @@ mod integration_tests {
         let usage_file = unique_temp_path("miser_test_usage", "jsonl");
         let audit_file = unique_temp_path("miser_test_audit", "jsonl");
         AppState {
-            classifier: Arc::new(Classifier::new(config.classifier.clone()).unwrap()),
+            classifier: create_classifier(config.classifier.clone()).unwrap(),
             policy: PolicyEngine::new(config.clone()),
             provider: Provider::new(ProviderConfig {
                 base_url,
