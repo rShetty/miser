@@ -794,6 +794,7 @@ impl Classifier {
         let payload = self.post_and_parse(&body, endpoint).await?;
         let noul = payload["answers"]["tier_is_right"]["noul"]
             .as_f64()
+            .filter(|probability| (0.0..=1.0).contains(probability))
             .ok_or(ClassifierError::Format)?;
         let agreed = noul >= 0.5;
         // A `noul` carries no separate confidence or probabilities -- only the
@@ -806,7 +807,7 @@ impl Classifier {
         // made a documented ">= 0.80" boundary silently exclusive. One
         // precision on both sides is what makes the documented threshold mean
         // what it says.
-        let concentration = noul.clamp(0.0, 1.0).max(1.0 - noul) as f32;
+        let concentration = noul.max(1.0 - noul) as f32;
         if concentration < self.config.cascade.verify_confidence {
             return Ok(None);
         }

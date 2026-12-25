@@ -374,16 +374,18 @@ async fn an_unreachable_verifier_keeps_the_local_decision() {
     assert!(result.reasons.iter().any(|r| r == "cascade-unavailable"));
 }
 
-/// A malformed verification answer is inconclusive, not a disagreement.
+/// An invalid answer must neither verify the local decision nor escalate it.
 #[tokio::test]
-async fn a_malformed_verification_is_inconclusive() {
+async fn a_malformed_verification_keeps_the_local_decision_unverified() {
     for body in [
-        "{}",
-        r#"{"answers":{}}"#,
-        r#"{"answers":{"tier_is_right":{"type":"noul"}}}"#,
-        "not json at all",
+        "{}".to_string(),
+        r#"{"answers":{}}"#.to_string(),
+        r#"{"answers":{"tier_is_right":{"type":"noul"}}}"#.to_string(),
+        "not json at all".to_string(),
+        verify(-0.01),
+        verify(1.01),
     ] {
-        let base = serve(vec![body.to_string()]).await;
+        let base = serve(vec![body]).await;
         let mut c = config(&base);
         c.cascade.enabled = true;
         c.cascade.verify_below = 1.0;
@@ -392,12 +394,49 @@ async fn a_malformed_verification_is_inconclusive() {
             .classify(&req("hello"))
             .await
             .unwrap();
-        assert_ne!(
-            result.tier,
-            ComplexityTier::Hard,
-            "{body:?} was treated as a disagreement"
-        );
+        assert_eq!(result.tier, ComplexityTier::Trivial);
+        assert_eq!(result.cascade.as_deref(), Some("local-unverified"));
     }
+}
+
+#[tokio::test]
+async fn accepts_both_inclusive_probability_endpoints() {
+    for (value, expected) in [(0.0, "local-escalated"), (1.0, "local-verified")] {
+        let base = serve(vec![verify(value)]).await;
+        let mut config = config(&base);
+        config.cascade.enabled = true;
+        config.cascade.verify_below = 1.0;
+        let result = Classifier::new(config)
+            .unwrap()
+            .classify(&req("hello"))
+            .await
+            .unwrap();
+        assert_eq!(result.cascade.as_deref(), Some(expected));
+    }
+}
+
+/// The scheduled live-contract job runs this through the real classifier, so
+/// changing the verifier payload, URL, or parser also changes what is tested.
+#[tokio::test]
+#[ignore = "requires JEV_API_KEY and network"]
+async fn live_cascade_accepts_an_obvious_trivial_request() {
+    let mut config = config("https://api.typesafe.ai/v1");
+    config.jev.path = Some("/systemone".into());
+    config.jev.api_key = Some(std::env::var("JEV_API_KEY").expect("JEV_API_KEY not set"));
+    config.cascade.enabled = true;
+    config.cascade.verify_below = 1.0;
+    let result = Classifier::new(config)
+        .unwrap()
+        .classify(&req("hello"))
+        .await
+        .unwrap();
+    assert_eq!(result.tier, ComplexityTier::Trivial);
+    assert_eq!(
+        result.cascade.as_deref(),
+        Some("local-verified"),
+        "{:?}",
+        result.reasons
+    );
 }
 
 /// An explicit directive is the caller's decision; a model must not re-litigate
