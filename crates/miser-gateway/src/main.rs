@@ -440,14 +440,18 @@ fn dlp_error_response(error: DlpError) -> (StatusCode, Json<Value>) {
                 "code": "dlp_scan_limit_exceeded"
             }})),
         ),
-        DlpError::MalformedStream => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({"error": {
-                "message": "dlp_scan_failed: upstream output could not be parsed for DLP inspection",
-                "code": "dlp_scan_failed"
-            }})),
-        ),
+        DlpError::MalformedStream => dlp_uninspectable_output(),
     }
+}
+
+fn dlp_uninspectable_output() -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({"error": {
+            "message": "dlp_scan_failed: upstream output could not be parsed for DLP inspection",
+            "code": "dlp_scan_failed"
+        }})),
+    )
 }
 
 fn dlp_blocked_response() -> Response {
@@ -464,12 +468,7 @@ fn dlp_blocked_output_response() -> Response {
     )
 }
 
-fn record_dlp_outcome_metrics(
-    state: &AppState,
-    policy: &str,
-    direction: &str,
-    outcome: &Outcome,
-) {
+fn record_dlp_outcome_metrics(state: &AppState, policy: &str, direction: &str, outcome: &Outcome) {
     if !outcome.is_clean() {
         state
             .metrics
@@ -533,9 +532,12 @@ fn scan_response_payload(
             blocked: false,
         });
     }
-    let mut value: Value = match serde_json::from_slice(payload) {
-        Ok(value) => value,
-        Err(_) => {
+    let mut value = match serde_json::from_slice::<Value>(payload) {
+        Ok(value) if value.is_object() => value,
+        _ if engine.mode() == DlpMode::Enforce && engine.has_output_rules(policy) => {
+            return Err(dlp_uninspectable_output());
+        }
+        _ => {
             return Ok(DlpScan {
                 payload: payload.to_vec(),
                 blocked: false,
@@ -6786,6 +6788,63 @@ mod integration_tests {
         assert_eq!(response_header(&headers, "x-miser-dlp"), Some("tagged"));
         assert_eq!(bytes, sse.as_bytes());
         assert_eq!(upstream.requests().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dlp_non_json_object_output_fails_closed_only_when_enforced() {
+        for (mode, direction, payload, expected) in [
+            (
+                "enforce",
+                "both",
+                "upstream diagnostic",
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                "enforce",
+                "output",
+                "\"upstream diagnostic\"",
+                StatusCode::BAD_GATEWAY,
+            ),
+            ("enforce", "input", "upstream diagnostic", StatusCode::OK),
+            ("monitor", "both", "upstream diagnostic", StatusCode::OK),
+            ("off", "both", "upstream diagnostic", StatusCode::OK),
+        ] {
+            let upstream = spawn_mock_upstream(
+                Duration::ZERO,
+                StatusCode::OK,
+                "application/json",
+                Some(payload.into()),
+            )
+            .await;
+            let state = test_state_with("", upstream.base_url.clone(), |config| {
+                config.dlp = dlp_config(
+                    mode,
+                    "standard",
+                    json!({
+                        "standard": {
+                            "direction": direction,
+                            "rules": {"email": {"action": "redact"}}
+                        }
+                    }),
+                );
+            });
+            let (status, _, body) = send_raw(
+                build_router(state),
+                "POST",
+                "/v1/chat/completions",
+                None,
+                Some(user_prompt("hello")),
+            )
+            .await;
+            assert_eq!(status, expected, "{mode}/{direction}: {payload}");
+            if expected == StatusCode::BAD_GATEWAY {
+                let error: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(error["error"]["code"], "dlp_scan_failed");
+                assert!(!String::from_utf8_lossy(&body).contains("upstream diagnostic"));
+            } else {
+                assert_eq!(body, payload.as_bytes());
+            }
+        }
     }
 
     #[tokio::test]
