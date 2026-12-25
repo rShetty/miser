@@ -486,8 +486,27 @@ fn default_timeout_ms() -> u64 {
     30_000
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ClassifierEngine {
+    #[default]
+    Rust,
+    Blood,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ClassifierConfig {
+    /// Which classifier implementation the gateway uses: the native Rust
+    /// classifier or the Blood port (`experiments/blood-classifier`). The two
+    /// have identical config and result contracts, so switching engines is a
+    /// config change only.
+    #[serde(default)]
+    pub engine: ClassifierEngine,
+    /// Path to the Blood classifier shared library. Falls back to
+    /// `MISER_BLOOD_CLASSIFIER_LIB`, then the repository's
+    /// `experiments/blood-classifier/` directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blood_lib: Option<String>,
     #[serde(default = "default_classifier_mode")]
     pub mode: ClassifierMode,
     #[serde(default)]

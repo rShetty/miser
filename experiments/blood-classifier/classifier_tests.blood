@@ -75,3 +75,71 @@ test "confidence is bounded" {
         assert r.confidence >= 0.5 && r.confidence <= 0.95
     }
 }
+
+test "full envelope heuristic classifies through the FFI core" {
+    provide { http.Client.Stub(.empty()) } {
+        let env = "{\"config\":{\"mode\":\"heuristic\"},\"request\":{\"model\":\"x\",\"messages\":[{\"role\":\"user\",\"content\":\"Design a distributed payment gateway with failover\"}]}}"
+        let r = classify_core(std.bytes.of_str(env))
+        assert r.code == 0
+        let c = std.json.Cursor.new(std.bytes.of_str(r.body))
+        assert (c.str_or("tier", "") catch { _ => "" }) == "hard"
+        assert (c.str_or("classifier", "") catch { _ => "" }) == "heuristic"
+    }
+}
+
+test "request envelope reads parts, tools and tool history" {
+    let env = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]},{\"role\":\"assistant\",\"tool_calls\":[{}]},{\"role\":\"tool\",\"content\":\"ok\"}],\"tools\":[{\"function\":{\"name\":\"run_shell\"}}],\"response_format\":{\"type\":\"json_object\"}}"
+    let root = std.json.Cursor.new(std.bytes.of_str(env))
+    let req = parse_request(root)?
+    assert req.text.starts_with("hello")
+    assert req.message_count == 3
+    assert req.tool_history
+    assert req.tools_present
+    assert req.agentic_tools
+    assert req.structured_output
+}
+
+test "override through the envelope beats heuristic" {
+    provide { http.Client.Stub(.empty()) } {
+        let env = "{\"config\":{\"mode\":\"heuristic\"},\"request\":{\"model\":\"x\",\"messages\":[{\"role\":\"user\",\"content\":\"@route:Trivial\\nprove the invariant\"}]}}"
+        let r = classify_core(std.bytes.of_str(env))
+        assert r.code == 0
+        let c = std.json.Cursor.new(std.bytes.of_str(r.body))
+        assert (c.str_or("tier", "") catch { _ => "" }) == "trivial"
+        assert (c.str_or("classifier", "") catch { _ => "" }) == "override"
+    }
+}
+
+test "local_llm mode parses the model answer over a stubbed endpoint" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"content":"```json\n{\"tier\":\"hard\",\"confidence\":0.88,\"reason\":\"x\"}\n```"}}]}"#)
+        let env = "{\"config\":{\"mode\":\"local_llm\",\"local_llm\":{\"enabled\":true,\"model\":\"m\",\"base_url\":\"https://stub.local/v1\",\"timeout_ms\":2000}},\"request\":{\"model\":\"x\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}}"
+        let r = classify_core(std.bytes.of_str(env))
+        assert r.code == 0
+        let c = std.json.Cursor.new(std.bytes.of_str(r.body))
+        assert (c.str_or("tier", "") catch { _ => "" }) == "hard"
+        assert (c.str_or("classifier", "") catch { _ => "" }) == "local_llm"
+    }
+}
+
+test "jev mode uses confidence and escalates on the security screen" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/systemone", 200, r#"{"answers":{"tier":{"choice":"simple","confidence":0.8},"task":{"choice":"coding"},"security":{"noul":0.9}},"model":"jev-1.13.0"}"#)
+        let env = "{\"config\":{\"mode\":\"jev\",\"jev\":{\"enabled\":true,\"model\":\"jev-latest\",\"base_url\":\"https://stub.local\",\"path\":\"/systemone\",\"api_key\":\"k\"},\"security\":{\"enabled\":true,\"threshold\":0.5,\"on_detect\":\"escalate\"}},\"request\":{\"model\":\"x\",\"messages\":[{\"role\":\"user\",\"content\":\"prove it\"}]}}"
+        let r = classify_core(std.bytes.of_str(env))
+        assert r.code == 0
+        let c = std.json.Cursor.new(std.bytes.of_str(r.body))
+        assert (c.str_or("tier", "") catch { _ => "" }) == "hard"
+        assert (c.str_or("risk", "") catch { _ => "" }) == "high"
+        assert (c.str_or("jev_model", "") catch { _ => "" }) == "jev-1.13.0"
+    }
+}
+
+test "jev confidence falls back to probabilities and refuses when configured" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/evaluate", 200, r#"{"answers":{"tier":{"choice":"simple","probabilities":{"simple":0.77}},"security":{"noul":0.95}},"model":"jev-1"}"#)
+        let env = "{\"config\":{\"mode\":\"jev\",\"jev\":{\"enabled\":true,\"model\":\"jev-latest\",\"base_url\":\"https://stub.local\",\"api_key\":\"k\"},\"security\":{\"enabled\":true,\"threshold\":0.5,\"on_detect\":\"refuse\"}},\"request\":{\"model\":\"x\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}}"
+        let r = classify_core(std.bytes.of_str(env))
+        assert r.code == -2
+    }
+}

@@ -6,6 +6,10 @@ use regex::RegexSet;
 use serde::Deserialize;
 
 use serde_json::{Value, json};
+use async_trait::async_trait;
+
+pub mod blood;
+pub use blood::BloodClassifier;
 use std::time::Instant;
 use thiserror::Error;
 
@@ -19,6 +23,10 @@ pub enum ClassifierError {
     Config,
     #[error("classifier response had an unexpected format")]
     Format,
+    #[error("invalid classifier pattern: {0}")]
+    Pattern(#[from] regex::Error),
+    #[error("classifier backend error: {0}")]
+    Backend(String),
     /// The security screen fired and the configured action is `Refuse`.
     ///
     /// Carries the probability so the caller can log or surface *why* the
@@ -1388,6 +1396,57 @@ fn result(
         classifier_cost_usd: None,
         cascade: None,
         extra: Default::default(),
+    }
+}
+
+/// Engine-agnostic classifier interface. Both the Rust classifier and the
+/// Blood classifier implement it with the same config and result contract.
+#[async_trait]
+pub trait ClassifierBackend: Send + Sync {
+    async fn classify(
+        &self,
+        request: &ChatCompletionRequest,
+    ) -> Result<ClassificationResult, ClassifierError>;
+
+    /// Stable wire name of the configured classification mode.
+    fn mode_name(&self) -> &'static str;
+
+    /// Which implementation is serving classification: "rust" or "blood".
+    fn engine_name(&self) -> &'static str;
+}
+
+#[async_trait]
+impl ClassifierBackend for Classifier {
+    async fn classify(
+        &self,
+        request: &ChatCompletionRequest,
+    ) -> Result<ClassificationResult, ClassifierError> {
+        Classifier::classify(self, request).await
+    }
+
+    fn mode_name(&self) -> &'static str {
+        Classifier::mode_name(self)
+    }
+
+    fn engine_name(&self) -> &'static str {
+        "rust"
+    }
+}
+
+/// Build the classifier configured in `config.engine`.
+pub fn create_classifier(
+    config: ClassifierConfig,
+) -> Result<std::sync::Arc<dyn ClassifierBackend>, ClassifierError> {
+    use miser_types::ClassifierEngine;
+    match config.engine {
+        ClassifierEngine::Rust => {
+            let classifier = Classifier::new(config)?;
+            Ok(std::sync::Arc::new(classifier))
+        }
+        ClassifierEngine::Blood => {
+            let classifier = BloodClassifier::new(config)?;
+            Ok(std::sync::Arc::new(classifier))
+        }
     }
 }
 

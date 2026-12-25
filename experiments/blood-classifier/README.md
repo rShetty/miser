@@ -1,5 +1,54 @@
 # blood-miser-classifier
 
+## Full classifier port + swappable engine
+
+The Blood classifier now ports the **whole** classifier decision path, not
+just the heuristic core. It is built as a cdylib (`miser_blood_classify`
+FFI symbol) and loaded by `miser-classifier`'s `BloodClassifier` backend:
+
+- request envelope parsing (multimodal text parts, tool names/history,
+  response_format)
+- `@route:` overrides and the regex heuristic (90 patterns)
+- `local_llm` / `cloud_llm` OpenAI-compatible modes and `jev` evaluation mode
+- hybrid mode, the verification cascade, the security screen (tag/escalate/refuse),
+  and classifier cost accounting
+- identical JSON config/result contract to the Rust classifier
+
+Swap engines in `config/miser.toml`:
+
+```toml
+[classifier]
+engine = "blood" # or "rust" (default)
+# blood_lib = "/path/to/libmiser_blood_classifier.dylib"
+```
+
+Build the library, then run the parity test and benchmark:
+
+```sh
+sh experiments/blood-classifier/build.sh
+cargo test --ignore-rust-version -p miser-classifier --test blood_parity
+cargo run --ignore-rust-version --release --example bench_engines -p miser-classifier -- 20
+```
+
+Note: `--ignore-rust-version` is only needed when the local rustc (1.85.1)
+predates the locked icu/unrelated deps; the workspace itself targets 1.85.
+
+Current numbers on the 61-case curated corpus (macOS arm64, release):
+
+| Engine | Per classification | Tier mismatches |
+|---|---:|---:|
+| Rust | ~3.5 µs | — |
+| Blood (cdylib, recompiles patterns per call) | ~8.9 ms | 0/61 |
+
+The Blood per-call figure is dominated by compiling its 90 regexes on every
+FFI call (Blood exposes no process-global cache in this pre-alpha). The
+in-process batch benchmark (`blood run -- __bench__`) still shows ~5.6 µs
+per classification once compiled, which is the number that would matter if
+a cache or a batch export were added. All 19 Blood tests pass (heuristic,
+envelope, override, LLM/Jev stub modes, security escalation and refusal).
+
+---
+
 Weekend experiment: port of the heuristic core of `miser-classifier`
 ([rShetty/miser](https://github.com/rShetty/miser)) to
 [Blood](https://blood-lang.org) (anomalyco/blood), the pre-alpha systems
