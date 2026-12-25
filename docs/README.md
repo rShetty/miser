@@ -4,6 +4,9 @@
 - [High-Level Design](./HLD.md)
 - [Low-Level Design](./LLD.md)
 - [Security Model](./SECURITY.md)
+- [Data-Loss Prevention (DLP)](./DLP.md) — exhaustive reference for policies,
+  streaming output scanning, Sentiel events, admin APIs, e2e tests, and Lean
+  formal verification
 - [Operations Runbook](./OPERATIONS.md)
 - [Evaluation Methodology](./EVALUATION.md)
 - [Correctness Findings](./CORRECTNESS_FINDINGS.md) — defects found by a formal

@@ -652,7 +652,9 @@ Keys are validated on every request using constant-time hash comparison. The raw
 Miser enforces policy-based DLP inline, before prompts reach the classifier,
 cache, or upstream provider and before model output reaches the client. The
 engine lives in `crates/miser-dlp`; configuration is the `[dlp]` section of
-`config/miser.toml`.
+`config/miser.toml`. See [docs/DLP.md](docs/DLP.md) for the exhaustive DLP
+reference (configuration, admin API, Sentiel event schema, streaming
+semantics, e2e harness, and Lean 4 formal verification).
 
 ### Modes and actions
 
