@@ -44,6 +44,13 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
         r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
     ),
     ("entropy_secret", r"[A-Za-z0-9+/=_-]{32,}"),
+    ("pan_india", r"\b[A-Z]{5}[0-9]{4}[A-Z]\b"),
+    ("aadhaar_india", r"\b[2-9]\d{3}(?:[ -]?\d{4}){2}\b"),
+    ("ifsc_india", r"\b[A-Z]{4}0[A-Z0-9]{6}\b"),
+    (
+        "upi_india",
+        r"(?i)\b[a-z0-9._-]{2,}@(?:okhdfcbank|okicici|okaxis|oksbi|ybl|paytm|upi|apl|ibl|axl|airtel|fbl|jio|waaxis|waicici|wahdfcbank|barodampay|kotak|postbank|idfcfirst|freecharge|mobikwik|sliceaxis|indus|unionbank|pnb|bob|canara|cnrb|uco|yesbank|dbs)\b",
+    ),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +110,7 @@ struct CompiledRule {
     regex: Regex,
     validate_luhn: bool,
     validate_entropy: bool,
+    validate_verhoeff: bool,
 }
 
 struct CompiledPolicy {
@@ -151,7 +159,7 @@ fn compile_rule(
         .map_err(|error| format!("DLP rule '{name}' has an invalid pattern: {error}"))?;
     let validate = rule.validate.as_deref().map(|v| v.to_ascii_lowercase());
     if let Some(validate) = &validate {
-        if validate != "luhn" && validate != "entropy" {
+        if validate != "luhn" && validate != "entropy" && validate != "verhoeff" {
             return Err(format!(
                 "DLP rule '{name}' has unknown validator '{validate}'"
             ));
@@ -161,6 +169,8 @@ fn compile_rule(
         validate.as_deref() == Some("luhn") || (rule.pattern.is_none() && name == "credit_card");
     let validate_entropy = validate.as_deref() == Some("entropy")
         || (rule.pattern.is_none() && name == "entropy_secret");
+    let validate_verhoeff = validate.as_deref() == Some("verhoeff")
+        || (rule.pattern.is_none() && name == "aadhaar_india");
     Ok(CompiledRule {
         name: name.to_string(),
         action: rule.action.unwrap_or(on_match),
@@ -168,6 +178,7 @@ fn compile_rule(
         regex,
         validate_luhn,
         validate_entropy,
+        validate_verhoeff,
     })
 }
 
@@ -389,6 +400,9 @@ impl DlpEngine {
                 if rule.validate_entropy && !entropy_valid(matched.as_str()) {
                     continue;
                 }
+                if rule.validate_verhoeff && !verhoeff_valid(matched.as_str()) {
+                    continue;
+                }
                 hits.push(Hit {
                     start: matched.start(),
                     end: matched.end(),
@@ -479,6 +493,50 @@ fn full_match(regex: &Regex, text: &str) -> bool {
     regex
         .find(text)
         .is_some_and(|matched| matched.start() == 0 && matched.end() == text.len())
+}
+
+/// Verhoeff checksum used by the built-in `aadhaar_india` detector. Accepts
+/// spaced/hyphenated 12-digit candidates, rejects repeated-digit sequences,
+/// and verifies the Verhoeff check digit.
+fn verhoeff_valid(value: &str) -> bool {
+    const D: [[u8; 10]; 10] = [
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+        [1, 2, 3, 4, 0, 6, 7, 8, 9, 5],
+        [2, 3, 4, 0, 1, 7, 8, 9, 5, 6],
+        [3, 4, 0, 1, 2, 8, 9, 5, 6, 7],
+        [4, 0, 1, 2, 3, 9, 5, 6, 7, 8],
+        [5, 9, 8, 7, 6, 0, 4, 3, 2, 1],
+        [6, 5, 9, 8, 7, 1, 0, 4, 3, 2],
+        [7, 6, 5, 9, 8, 2, 1, 0, 4, 3],
+        [8, 7, 6, 5, 9, 3, 2, 1, 0, 4],
+        [9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+    ];
+    const P: [[u8; 10]; 8] = [
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+        [1, 5, 7, 6, 2, 8, 3, 0, 9, 4],
+        [5, 8, 0, 3, 7, 9, 6, 1, 4, 2],
+        [8, 9, 1, 6, 0, 4, 3, 5, 2, 7],
+        [9, 4, 5, 3, 1, 2, 6, 8, 7, 0],
+        [4, 2, 8, 6, 5, 7, 3, 9, 0, 1],
+        [2, 7, 9, 3, 8, 0, 6, 4, 1, 5],
+        [7, 0, 4, 6, 9, 1, 3, 2, 5, 8],
+    ];
+    let mut digits = Vec::with_capacity(12);
+    for byte in value.bytes() {
+        match byte {
+            b' ' | b'-' => continue,
+            b'0'..=b'9' => digits.push(byte - b'0'),
+            _ => return false,
+        }
+    }
+    if digits.len() != 12 || digits.iter().all(|digit| *digit == digits[0]) {
+        return false;
+    }
+    let mut checksum = 0u8;
+    for (position, digit) in digits.iter().rev().enumerate() {
+        checksum = D[checksum as usize][P[position % 8][*digit as usize] as usize];
+    }
+    checksum == 0
 }
 
 /// Generic secret heuristic used by the built-in `entropy_secret` detector.
@@ -1070,6 +1128,62 @@ mod tests {
         assert_eq!(content, "key:\n[REDACTED:private_key]\ndone");
         assert!(!content.contains("examplebodyline"));
         assert!(!content.contains("END RSA PRIVATE KEY"));
+    }
+
+    fn detector_engine(detector: &str) -> DlpEngine {
+        let mut rules = serde_json::Map::new();
+        rules.insert(
+            detector.to_string(),
+            json!({"action": "redact", "severity": "high"}),
+        );
+        engine(
+            DlpMode::Enforce,
+            policy(DlpDirection::Input, Value::Object(rules)),
+        )
+    }
+
+    #[test]
+    fn indian_identifier_detectors_validate_formats_and_aadhaar_checksum() {
+        let cases = [
+            ("pan_india", ["ABCDE", "1234", "F"].concat()),
+            ("ifsc_india", ["HDFC", "0", "001234"].concat()),
+            ("upi_india", ["payee", "@", "okhdfcbank"].concat()),
+            ("aadhaar_india", ["2341", "2341", "2346"].concat()),
+            ("aadhaar_india", ["2341", " ", "2341", " ", "2346"].concat()),
+        ];
+        for (detector, sample) in cases {
+            let engine = detector_engine(detector);
+            let mut body = json!({"messages": [{"role": "user", "content": sample}]});
+            let outcome = engine.inspect_request("standard", &mut body).unwrap();
+            assert!(outcome.changed, "{detector} did not redact {sample}");
+            assert_eq!(
+                body["messages"][0]["content"],
+                format!("[REDACTED:{detector}]")
+            );
+        }
+
+        let aadhaar = detector_engine("aadhaar_india");
+        let bad_checksum = ["2341", "2341", "2340"].concat();
+        let mut body = json!({"messages": [{"role": "user", "content": bad_checksum}]});
+        assert!(aadhaar
+            .inspect_request("standard", &mut body)
+            .unwrap()
+            .is_clean());
+
+        let repeated = ["9999", "9999", "9999"].concat();
+        let mut body = json!({"messages": [{"role": "user", "content": repeated}]});
+        assert!(aadhaar
+            .inspect_request("standard", &mut body)
+            .unwrap()
+            .is_clean());
+
+        let upi = detector_engine("upi_india");
+        let email = ["ada", "@", "example.com"].concat();
+        let mut body = json!({"messages": [{"role": "user", "content": email}]});
+        assert!(upi
+            .inspect_request("standard", &mut body)
+            .unwrap()
+            .is_clean());
     }
 
     #[test]

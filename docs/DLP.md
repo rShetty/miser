@@ -228,10 +228,14 @@ correlation, plus Miser's `entropy_secret`.
 | `private_key` | full PEM private-key block (BEGIN header through END footer) | none |
 | `jwt` | JWS compact serialization | none |
 | `entropy_secret` | generic 32+ char base64/url-safe/hex candidate | `entropy` (auto when built-in pattern used) |
+| `pan_india` | Indian PAN (`AAAAA9999A`) | none |
+| `aadhaar_india` | 12-digit Aadhaar (optional spaces/hyphens) | `verhoeff` (auto when built-in pattern used; rejects repeated digits) |
+| `ifsc_india` | Indian IFSC bank branch code (`AAAA0XXXXXX`) | none |
+| `upi_india` | UPI VPA with a known bank handle (e.g. `@ybl`, `@okaxis`) | none |
 
-Rules may override `pattern` and `validate`. `validate` accepts `luhn` or
-`entropy`; an unknown validator is a config error. A custom rule name must
-provide `pattern` unless it shares a built-in name. Supplying a custom
+Rules may override `pattern` and `validate`. `validate` accepts `luhn`,
+`entropy`, or `verhoeff`; an unknown validator is a config error. A custom rule
+name must provide `pattern` unless it shares a built-in name. Supplying a custom
 `pattern` disables the automatic validator unless `validate` is explicit.
 
 ### Luhn validation
