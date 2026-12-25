@@ -185,8 +185,9 @@ credit_card = { action = "redact", severity = "critical", validate = "luhn" }
 # Generic high-entropy credential detector (32+ chars, entropy-filtered).
 # Enable per policy: entropy_secret = { action = "block", severity = "high" }
 
-# Optional regex allowlist: a complete rule match that fully matches any
-# allowlist pattern is ignored (suppresses known false positives).
+# Optional regex allowlist: a complete rule match that is fully matched
+# (start=0 and end=len, not merely a substring) by an allowlist pattern is
+# ignored (suppresses known false positives).
 # allowlist = ["^support@example\\.com$"]
 
 [dlp.sentiel]
