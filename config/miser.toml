@@ -159,3 +159,22 @@ max_tokens = 8192
 # scripts/classifier_benchmark.sh if a static SE corpus is wanted.
 model = "z-ai/glm-5.3"
 max_tokens = 8192
+
+[dlp]
+# Inline data-loss-prevention (Phase 1). off | monitor | enforce.
+# `monitor` detects and reports findings without altering traffic.
+mode = "off"
+default_policy = "standard"
+max_scan_bytes = 1048576
+
+[dlp.policies.standard]
+# input | output | both; output scanning applies to non-streaming requests.
+direction = "input"
+# Fallback action for rules that do not name one: allow | tag | redact | block.
+on_match = "redact"
+
+[dlp.policies.standard.rules]
+email = { action = "redact", severity = "medium" }
+ssn = { action = "block", severity = "critical" }
+api_key = { action = "block", severity = "high" }
+credit_card = { action = "redact", severity = "critical", validate = "luhn" }

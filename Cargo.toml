@@ -6,6 +6,7 @@ members = [
   "crates/miser-policy",
   "crates/miser-gateway",
   "crates/miser-evals",
+  "crates/miser-dlp",
 ]
 resolver = "2"
 

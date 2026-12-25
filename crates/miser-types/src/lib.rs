@@ -585,6 +585,104 @@ fn default_openrouter_url() -> String {
     "https://openrouter.ai/api/v1".into()
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DlpMode {
+    #[default]
+    Off,
+    Monitor,
+    Enforce,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DlpDirection {
+    #[default]
+    Input,
+    Output,
+    Both,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DlpAction {
+    #[default]
+    Allow,
+    Tag,
+    Redact,
+    Block,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DlpSeverity {
+    Low,
+    #[default]
+    Medium,
+    High,
+    Critical,
+}
+
+fn default_dlp_max_scan_bytes() -> usize {
+    1_048_576
+}
+
+fn default_dlp_severity() -> DlpSeverity {
+    DlpSeverity::Medium
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DlpConfig {
+    pub mode: DlpMode,
+    pub default_policy: String,
+    pub max_scan_bytes: usize,
+    pub policies: BTreeMap<String, DlpPolicyConfig>,
+}
+
+impl Default for DlpConfig {
+    fn default() -> Self {
+        Self {
+            mode: DlpMode::Off,
+            default_policy: String::new(),
+            max_scan_bytes: default_dlp_max_scan_bytes(),
+            policies: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct DlpPolicyConfig {
+    pub direction: DlpDirection,
+    pub on_match: DlpAction,
+    pub rules: BTreeMap<String, DlpRuleConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DlpRuleConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<DlpAction>,
+    #[serde(default = "default_dlp_severity")]
+    pub severity: DlpSeverity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validate: Option<String>,
+}
+
+impl Default for DlpRuleConfig {
+    fn default() -> Self {
+        Self {
+            action: None,
+            severity: default_dlp_severity(),
+            pattern: None,
+            validate: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct ProviderPreferences {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -626,6 +724,8 @@ pub struct GatewayConfig {
     pub cache: CacheConfig,
     #[serde(default)]
     pub session: SessionConfig,
+    #[serde(default)]
+    pub dlp: DlpConfig,
     #[serde(flatten)]
     pub extra: ExtraFields,
 }

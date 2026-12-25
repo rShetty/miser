@@ -37,6 +37,12 @@ pub struct Metrics {
     pub tier_floors_total: IntCounter,
     /// Failed or errored upstream provider responses.
     pub upstream_errors_total: IntCounter,
+    /// Total DLP findings (one per matched rule/field pair).
+    pub dlp_findings_total: IntCounter,
+    /// Requests or responses blocked by a DLP policy.
+    pub dlp_blocked_total: IntCounter,
+    /// Requests or responses redacted by a DLP policy.
+    pub dlp_redactions_total: IntCounter,
     /// Times a catalog tier's active model was swapped for the next
     /// candidate after repeated upstream failures.
     pub catalog_failovers_total: IntCounter,
@@ -86,6 +92,18 @@ impl Metrics {
             "miser_upstream_errors_total",
             "Failed or errored upstream provider responses.",
         )?;
+        let dlp_findings_total = IntCounter::new(
+            "miser_dlp_findings_total",
+            "Total DLP findings (rule/field matches).",
+        )?;
+        let dlp_blocked_total = IntCounter::new(
+            "miser_dlp_blocked_total",
+            "Requests or responses blocked by a DLP policy.",
+        )?;
+        let dlp_redactions_total = IntCounter::new(
+            "miser_dlp_redactions_total",
+            "Requests or responses redacted by a DLP policy.",
+        )?;
         let catalog_failovers_total = IntCounter::new(
             "miser_catalog_failovers_total",
             "Catalog tier active models swapped to the next candidate after repeated upstream failures.",
@@ -100,6 +118,9 @@ impl Metrics {
         registry.register(Box::new(quality_escalations_total.clone()))?;
         registry.register(Box::new(tier_floors_total.clone()))?;
         registry.register(Box::new(upstream_errors_total.clone()))?;
+        registry.register(Box::new(dlp_findings_total.clone()))?;
+        registry.register(Box::new(dlp_blocked_total.clone()))?;
+        registry.register(Box::new(dlp_redactions_total.clone()))?;
         registry.register(Box::new(catalog_failovers_total.clone()))?;
 
         Ok(Self {
@@ -114,6 +135,9 @@ impl Metrics {
             tier_floors_total,
             upstream_errors_total,
             catalog_failovers_total,
+            dlp_findings_total,
+            dlp_blocked_total,
+            dlp_redactions_total,
         })
     }
 
