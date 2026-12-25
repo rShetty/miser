@@ -57,8 +57,6 @@ fn main() {
         samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let p50 = samples[samples.len() / 2];
         let p99 = samples[samples.len() * 99 / 100];
-        println!(
-            "input={kib}KiB iterations={iterations} p50={p50:.1}us/KiB p99={p99:.1}us/KiB"
-        );
+        println!("input={kib}KiB iterations={iterations} p50={p50:.1}us/KiB p99={p99:.1}us/KiB");
     }
 }

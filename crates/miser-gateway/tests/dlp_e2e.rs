@@ -1021,7 +1021,10 @@ async fn dlp_multi_tenant_cache_isolation() {
     assert_eq!(header(&response, "x-miser-dlp"), Some("blocked"));
     let body = response.text().await.unwrap();
     assert!(body.contains("dlp_blocked_output"), "{body}");
-    assert!(!body.contains(&email), "raw email leaked across tenants: {body}");
+    assert!(
+        !body.contains(&email),
+        "raw email leaked across tenants: {body}"
+    );
     assert_eq!(
         harness.upstream_count().await,
         upstream_after_first,
@@ -1033,7 +1036,10 @@ async fn dlp_multi_tenant_cache_isolation() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(header(&response, "x-miser-dlp"), Some("redacted"));
     let body = response.text().await.unwrap();
-    assert!(!body.contains(&email), "raw email leaked across tenants: {body}");
+    assert!(
+        !body.contains(&email),
+        "raw email leaked across tenants: {body}"
+    );
     assert!(body.contains("[REDACTED:email]"), "{body}");
     assert_eq!(harness.upstream_count().await, upstream_after_first);
 

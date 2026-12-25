@@ -570,7 +570,10 @@ impl DlpEngine {
 }
 
 fn is_zero_width(character: char) -> bool {
-    matches!(character, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{2060}')
+    matches!(
+        character,
+        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{2060}'
+    )
 }
 
 fn validated_match(rule: &CompiledRule, matched: &str) -> bool {
@@ -878,11 +881,7 @@ fn visit_response_fields(body: &mut Value, visit: &mut dyn FnMut(&str, &mut Stri
 
 /// Visit tool arguments whether they are a JSON string (OpenAI canonical) or an
 /// object/array (some clients and providers accept structured arguments).
-fn visit_arguments(
-    value: &mut Value,
-    path: &str,
-    visit: &mut dyn FnMut(&str, &mut String),
-) {
+fn visit_arguments(value: &mut Value, path: &str, visit: &mut dyn FnMut(&str, &mut String)) {
     match value {
         Value::String(text) => visit(path, text),
         other => walk_strings(other, path, visit),
@@ -1147,14 +1146,18 @@ mod tests {
             body["choices"][0]["message"]["refusal"],
             "cannot share [REDACTED:email]"
         );
-        assert!(outcome
-            .findings
-            .iter()
-            .any(|finding| finding.field == "choices[0].message.reasoning_content"));
-        assert!(outcome
-            .findings
-            .iter()
-            .any(|finding| finding.field == "choices[0].message.refusal"));
+        assert!(
+            outcome
+                .findings
+                .iter()
+                .any(|finding| finding.field == "choices[0].message.reasoning_content")
+        );
+        assert!(
+            outcome
+                .findings
+                .iter()
+                .any(|finding| finding.field == "choices[0].message.refusal")
+        );
     }
 
     #[test]
@@ -1198,10 +1201,12 @@ mod tests {
             body["messages"][1]["tool_calls"][0]["function"]["arguments"]["email"],
             "[REDACTED:email]"
         );
-        assert!(outcome
-            .findings
-            .iter()
-            .any(|finding| finding.field == "messages[0].function_call.arguments"));
+        assert!(
+            outcome
+                .findings
+                .iter()
+                .any(|finding| finding.field == "messages[0].function_call.arguments")
+        );
         assert!(outcome.findings.iter().any(|finding| {
             finding.field == "messages[1].tool_calls[0].function.arguments.email"
         }));
@@ -1241,22 +1246,29 @@ mod tests {
             ),
         );
         let phone = ["555", "-123", "-4567"].concat();
-        let mut formatted = json!({"messages": [{"role": "user", "content": format!("call {phone}")}]});
+        let mut formatted =
+            json!({"messages": [{"role": "user", "content": format!("call {phone}")}]});
         let formatted_outcome = engine.inspect_request("standard", &mut formatted).unwrap();
         assert!(!formatted_outcome.is_clean());
         assert_eq!(formatted_outcome.action, DlpAction::Tag);
 
         let parenthesized = ["(555)", " ", "123-4567"].concat();
         let mut formatted = json!({"messages": [{"role": "user", "content": parenthesized}]});
-        assert!(!engine
-            .inspect_request("standard", &mut formatted)
-            .unwrap()
-            .is_clean());
+        assert!(
+            !engine
+                .inspect_request("standard", &mut formatted)
+                .unwrap()
+                .is_clean()
+        );
 
         let bare_digits = ["555", "123", "4567"].concat();
-        let mut bare = json!({"messages": [{"role": "user", "content": format!("order {bare_digits}")}]});
+        let mut bare =
+            json!({"messages": [{"role": "user", "content": format!("order {bare_digits}")}]});
         let bare_outcome = engine.inspect_request("standard", &mut bare).unwrap();
-        assert!(bare_outcome.is_clean(), "bare 10-digit id must not match phone");
+        assert!(
+            bare_outcome.is_clean(),
+            "bare 10-digit id must not match phone"
+        );
     }
 
     #[test]
@@ -1320,25 +1332,30 @@ mod tests {
         let aadhaar = detector_engine("aadhaar_india");
         let bad_checksum = ["2341", "2341", "2340"].concat();
         let mut body = json!({"messages": [{"role": "user", "content": bad_checksum}]});
-        assert!(aadhaar
-            .inspect_request("standard", &mut body)
-            .unwrap()
-            .is_clean());
+        assert!(
+            aadhaar
+                .inspect_request("standard", &mut body)
+                .unwrap()
+                .is_clean()
+        );
 
         let repeated = ["9999", "9999", "9999"].concat();
         let mut body = json!({"messages": [{"role": "user", "content": repeated}]});
-        assert!(aadhaar
-            .inspect_request("standard", &mut body)
-            .unwrap()
-            .is_clean());
+        assert!(
+            aadhaar
+                .inspect_request("standard", &mut body)
+                .unwrap()
+                .is_clean()
+        );
 
         let upi = detector_engine("upi_india");
         let email = ["ada", "@", "example.com"].concat();
         let mut body = json!({"messages": [{"role": "user", "content": email}]});
-        assert!(upi
-            .inspect_request("standard", &mut body)
-            .unwrap()
-            .is_clean());
+        assert!(
+            upi.inspect_request("standard", &mut body)
+                .unwrap()
+                .is_clean()
+        );
     }
 
     #[test]
