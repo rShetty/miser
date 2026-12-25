@@ -55,6 +55,9 @@ struct Args {
     /// Override the configured DLP mode for this dry run: off | monitor | enforce.
     #[arg(long)]
     dlp_mode: Option<String>,
+    /// Run a labelled DLP detector corpus and report precision/recall per detector.
+    #[arg(long)]
+    dlp_eval: Option<String>,
 }
 
 fn default_price_in() -> f64 {
@@ -81,6 +84,9 @@ struct Case {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    if let Some(path) = args.dlp_eval.as_deref() {
+        return dlp::run_eval(path);
+    }
     if args.dlp {
         let text = match args.dlp_text.as_deref() {
             Some(text) => text.to_string(),

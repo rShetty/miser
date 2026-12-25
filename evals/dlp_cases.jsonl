@@ -1,0 +1,30 @@
+{"detector": "email", "text": "contact ada@example.com", "expected": true}
+{"detector": "email", "text": "ada at example dot com", "expected": false}
+{"detector": "ssn", "text": "ssn 123-45-6789", "expected": true}
+{"detector": "ssn", "text": "ssn 123-456-789", "expected": false}
+{"detector": "credit_card", "text": "card 4111 1111 1111 1111", "expected": true}
+{"detector": "credit_card", "text": "card 4111 1111 1111 1112", "expected": false}
+{"detector": "phone", "text": "call (555) 123-4567", "expected": true}
+{"detector": "phone", "text": "order 5551234567", "expected": false}
+{"detector": "api_key", "text": "api_key=ABCDEFGHIJKLMNOPQRSTUVWXYZ123456", "expected": true}
+{"detector": "api_key", "text": "api_key=shorttoken", "expected": false}
+{"detector": "aws_key", "text": "AKIAABCDEFGHIJKLMNOP", "expected": true}
+{"detector": "aws_key", "text": "AKIA123", "expected": false}
+{"detector": "github_token", "text": "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", "expected": true}
+{"detector": "github_token", "text": "ghp_short", "expected": false}
+{"detector": "slack_token", "text": "xoxb-1234567890-ABCDEF", "expected": true}
+{"detector": "slack_token", "text": "xoxb-abc", "expected": false}
+{"detector": "private_key", "text": "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAexamplebodyline\n-----END RSA PRIVATE KEY-----", "expected": true}
+{"detector": "private_key", "text": "-----BEGIN RSA PRIVATE KEY-----", "expected": false}
+{"detector": "jwt", "text": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnopqrstuv", "expected": true}
+{"detector": "jwt", "text": "eyJabc.def.ghi", "expected": false}
+{"detector": "entropy_secret", "text": "key Zx9Qm2Lp7Rt4Vw8Yb3Nc6Kf1Hj5Sd0Ga", "expected": true}
+{"detector": "entropy_secret", "text": "identifier some_very_long_lowercase_identifier_name", "expected": false}
+{"detector": "pan_india", "text": "pan ABCDE1234F", "expected": true}
+{"detector": "pan_india", "text": "pan abcde1234f", "expected": false}
+{"detector": "aadhaar_india", "text": "aadhaar 2341 2341 2346", "expected": true}
+{"detector": "aadhaar_india", "text": "aadhaar 2341 2341 2340", "expected": false}
+{"detector": "ifsc_india", "text": "ifsc HDFC0001234", "expected": true}
+{"detector": "ifsc_india", "text": "ifsc HDFC1001234", "expected": false}
+{"detector": "upi_india", "text": "upi payee@okhdfcbank", "expected": true}
+{"detector": "upi_india", "text": "email ada@example.com", "expected": false}

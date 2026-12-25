@@ -709,6 +709,21 @@ cargo run --ignore-rust-version --release -p miser-dlp --example bench_dlp
 
 Numbers vary by host; rerun on the deployment hardware before capacity planning.
 
+### Labelled detector corpus
+
+`evals/dlp_cases.jsonl` contains labelled positives and hard negatives for all
+15 built-in detectors. `miser-evals --dlp-eval` runs each detector in isolation
+through the real engine and reports per-detector TP/FP/FN/TN, precision, and
+recall; a unit test in `miser-evals` enforces 100% precision and recall on the
+committed corpus in CI:
+
+```bash
+cargo run --ignore-rust-version -p miser-evals -- --dlp-eval evals/dlp_cases.jsonl
+```
+
+Extend the corpus with hard negatives when adding detectors; a detector with a
+precision/recall regression fails the workspace test suite.
+
 ### Lean 4 formal verification (`formal/lean`)
 
 A dependency-free Lean 4 project models DLP policy semantics and the redaction
