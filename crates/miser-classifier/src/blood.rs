@@ -196,4 +196,44 @@ mod tests {
         ));
         assert!(matches!(decode_reply(0, b""), Err(ClassifierError::Format)));
     }
+
+    #[test]
+    fn successful_reply_uses_the_reported_byte_length() {
+        let body = br#"{"tier":"hard","confidence":0.75,"reasons":[],"classifier":"heuristic","latency_ms":0}"#;
+        let mut buffer = [0xff; 256];
+        buffer[..body.len()].copy_from_slice(body);
+
+        let result = decode_reply(body.len() as i64, &buffer).unwrap();
+        assert_eq!(result.tier, miser_types::ComplexityTier::Hard);
+        assert_eq!(result.confidence, 0.75);
+    }
+
+    #[test]
+    fn a_refusal_preserves_the_risk_from_the_zero_padded_buffer() {
+        assert!(matches!(
+            decode_reply(-2, b"{\"risk\":0.25}\0\0"),
+            Err(ClassifierError::SecurityRefused { risk }) if risk == 0.25
+        ));
+    }
+
+    #[test]
+    fn an_explicit_library_directory_resolves_its_platform_library() {
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("miser-blood-{}-{id}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let library = dir.join(format!(
+            "{}miser_blood_classifier{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        ));
+        // Resolution only checks the file path; this fixture is never loaded.
+        std::fs::File::create(&library).unwrap();
+        let resolved = resolve_library(Some(dir.to_str().unwrap()));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(resolved.unwrap(), std::path::absolute(library).unwrap());
+    }
 }

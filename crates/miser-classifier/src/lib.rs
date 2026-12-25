@@ -1593,7 +1593,7 @@ mod tests {
             ..serde_json::from_str("{}").unwrap()
         };
         config.confidence_threshold = 0.7;
-        let classifier = Classifier::new(config).unwrap();
+        let classifier = create_classifier(config).unwrap();
         assert_eq!(
             classifier.classify(&request("Hello")).await.unwrap().tier,
             ComplexityTier::Trivial
@@ -2709,7 +2709,8 @@ mod tests {
         ] {
             let mut config: ClassifierConfig = serde_json::from_str("{}").unwrap();
             config.mode = mode;
-            let classifier = Classifier::new(config).unwrap();
+            let classifier = create_classifier(config).unwrap();
+            assert_eq!(classifier.engine_name(), "rust");
             assert_eq!(classifier.mode_name(), expected);
         }
     }

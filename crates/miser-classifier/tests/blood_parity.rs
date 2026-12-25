@@ -2,7 +2,10 @@
 //! on the curated heuristic corpus. Skips when the Blood cdylib is not built
 //! (`experiments/blood-classifier/build.sh`).
 
-use miser_classifier::create_classifier;
+use std::path::Path;
+use std::sync::Arc;
+
+use miser_classifier::{ClassifierBackend, create_classifier};
 use miser_types::{ChatCompletionRequest, ClassificationResult, ClassifierConfig};
 use serde_json::{Value, json};
 
@@ -29,16 +32,29 @@ fn config(engine: &str) -> ClassifierConfig {
     .expect("classifier config")
 }
 
+fn built_blood_classifier() -> Option<Arc<dyn ClassifierBackend>> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let filename = format!(
+        "{}miser_blood_classifier{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    let artifact_exists = ["experiments/blood-classifier", "target/blood"]
+        .iter()
+        .any(|dir| root.join(dir).join(&filename).is_file());
+    if !artifact_exists && std::env::var_os("MISER_BLOOD_CLASSIFIER_LIB").is_none() {
+        eprintln!("skipping: Blood classifier library has not been built");
+        return None;
+    }
+    Some(create_classifier(config("blood")).expect("load the built Blood classifier"))
+}
+
 #[tokio::test]
 async fn blood_accepts_null_or_omitted_content_in_tool_turns() {
-    let rust = create_classifier(config("rust")).unwrap();
-    let blood = match create_classifier(config("blood")) {
-        Ok(classifier) => classifier,
-        Err(error) => {
-            eprintln!("skipping: Blood classifier library unavailable: {error}");
-            return;
-        }
+    let Some(blood) = built_blood_classifier() else {
+        return;
     };
+    let rust = create_classifier(config("rust")).unwrap();
     let mut raw = json!({
         "model": "auto",
         "messages": [
@@ -76,13 +92,11 @@ async fn blood_and_rust_agree_on_the_heuristic_corpus() {
         Ok(c) => c,
         Err(e) => panic!("rust classifier: {e}"),
     };
-    let blood = match create_classifier(config("blood")) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("skipping: Blood classifier library unavailable: {e}");
-            return;
-        }
+    let Some(blood) = built_blood_classifier() else {
+        return;
     };
+    assert_eq!(blood.engine_name(), "blood");
+    assert_eq!(blood.mode_name(), "heuristic");
 
     let mut mismatches = Vec::new();
     for (id, request) in load_corpus() {
@@ -90,8 +104,8 @@ async fn blood_and_rust_agree_on_the_heuristic_corpus() {
         let actual: ClassificationResult = blood.classify(&request).await.expect("blood classify");
         if expected.tier != actual.tier {
             mismatches.push(format!(
-                "{id}: rust={:?} blood={:?} (text={:?})",
-                expected.tier, actual.tier, request.messages
+                "{id}: rust={:?} blood={:?}",
+                expected.tier, actual.tier
             ));
         }
     }
