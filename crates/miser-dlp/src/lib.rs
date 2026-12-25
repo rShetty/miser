@@ -436,7 +436,7 @@ impl DlpEngine {
                             continue;
                         }
                         let start = index_map[matched.start()];
-                        let end = index_map[matched.end()];
+                        let end = index_map[matched.end() - 1] + 1;
                         if start < end {
                             hits.push(Hit {
                                 start,
@@ -470,6 +470,12 @@ impl DlpEngine {
                     }
                 }
             }
+        }
+        // A secondary scan can rediscover an unchanged match. Count and
+        // report each rule's original byte range only once.
+        if has_zero_width || has_base64 {
+            hits.sort_unstable_by_key(|hit| (hit.rule, hit.start, hit.end));
+            hits.dedup_by_key(|hit| (hit.rule, hit.start, hit.end));
         }
         // Allowlisted matches are suppressed before counting, verdict and
         // redaction: an allowlist entry is a policy decision, not a tag.
@@ -594,7 +600,7 @@ fn validated_match(rule: &CompiledRule, matched: &str) -> bool {
 
 fn strip_zero_width(text: &str) -> Option<(String, Vec<usize>)> {
     let mut stripped = String::with_capacity(text.len());
-    let mut map = Vec::with_capacity(text.len() + 1);
+    let mut map = Vec::with_capacity(text.len());
     let mut changed = false;
     for (index, character) in text.char_indices() {
         if is_zero_width(character) {
@@ -611,7 +617,6 @@ fn strip_zero_width(text: &str) -> Option<(String, Vec<usize>)> {
     if !changed {
         return None;
     }
-    map.push(text.len());
     Some((stripped, map))
 }
 
@@ -804,28 +809,7 @@ fn visit_request_fields(body: &mut Value, visit: &mut dyn FnMut(&str, &mut Strin
                     }
                 }
             }
-            if let Some(function_call) = message.get_mut("function_call") {
-                if let Some(arguments) = function_call.get_mut("arguments") {
-                    visit_arguments(
-                        arguments,
-                        &format!("messages[{index}].function_call.arguments"),
-                        visit,
-                    );
-                }
-            }
-            if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
-                for (call_index, call) in calls.iter_mut().enumerate() {
-                    if let Some(arguments) = call.pointer_mut("/function/arguments") {
-                        visit_arguments(
-                            arguments,
-                            &format!(
-                                "messages[{index}].tool_calls[{call_index}].function.arguments"
-                            ),
-                            visit,
-                        );
-                    }
-                }
-            }
+            visit_message_arguments(message, &format!("messages[{index}]"), visit);
         }
     }
 
@@ -857,23 +841,31 @@ fn visit_response_fields(body: &mut Value, visit: &mut dyn FnMut(&str, &mut Stri
                         visit(&format!("choices[{index}].message.{field}"), text);
                     }
                 }
-                if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
-                    for (call_index, call) in calls.iter_mut().enumerate() {
-                        if let Some(Value::String(arguments)) =
-                            call.pointer_mut("/function/arguments")
-                        {
-                            visit(
-                                &format!(
-                                    "choices[{index}].message.tool_calls[{call_index}].function.arguments"
-                                ),
-                                arguments,
-                            );
-                        }
-                    }
-                }
+                visit_message_arguments(message, &format!("choices[{index}].message"), visit);
             }
             if let Some(Value::String(text)) = choice.get_mut("text") {
                 visit(&format!("choices[{index}].text"), text);
+            }
+        }
+    }
+}
+
+fn visit_message_arguments(
+    message: &mut Value,
+    path: &str,
+    visit: &mut dyn FnMut(&str, &mut String),
+) {
+    if let Some(arguments) = message.pointer_mut("/function_call/arguments") {
+        visit_arguments(arguments, &format!("{path}.function_call.arguments"), visit);
+    }
+    if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
+        for (index, call) in calls.iter_mut().enumerate() {
+            if let Some(arguments) = call.pointer_mut("/function/arguments") {
+                visit_arguments(
+                    arguments,
+                    &format!("{path}.tool_calls[{index}].function.arguments"),
+                    visit,
+                );
             }
         }
     }
@@ -897,8 +889,11 @@ fn walk_strings(value: &mut Value, path: &str, visit: &mut dyn FnMut(&str, &mut 
             }
         }
         Value::Object(map) => {
-            for (key, item) in map.iter_mut() {
-                walk_strings(item, &format!("{path}.{key}"), visit);
+            // A property name is payload, not metadata. Never export it in
+            // a finding, even if it is unrelated to the matched value.
+            let child_path = format!("{path}.*");
+            for item in map.values_mut() {
+                walk_strings(item, &child_path, visit);
             }
         }
         _ => {}
@@ -1207,9 +1202,46 @@ mod tests {
                 .iter()
                 .any(|finding| finding.field == "messages[0].function_call.arguments")
         );
-        assert!(outcome.findings.iter().any(|finding| {
-            finding.field == "messages[1].tool_calls[0].function.arguments.email"
-        }));
+        assert!(
+            outcome.findings.iter().any(|finding| {
+                finding.field == "messages[1].tool_calls[0].function.arguments.*"
+            })
+        );
+    }
+
+    #[test]
+    fn output_tool_arguments_redact_values_without_reporting_property_names() {
+        let engine = engine(
+            DlpMode::Enforce,
+            policy(DlpDirection::Output, json!({"email": {"action": "redact"}})),
+        );
+        let property = ["private-label", "@", "example.test"].concat();
+        let value = ["recipient", "@", "example.test"].concat();
+        let mut response = json!({"choices":[{"message":{
+            "function_call": {"arguments": [value]},
+            "tool_calls": [{"function": {"arguments": {(property.clone()): value}}}]
+        }}]});
+        let outcome = engine.inspect_response("standard", &mut response).unwrap();
+        assert_eq!(
+            response["choices"][0]["message"]["function_call"]["arguments"][0],
+            "[REDACTED:email]"
+        );
+        assert_eq!(
+            response["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"][&property],
+            "[REDACTED:email]"
+        );
+        let fields: Vec<_> = outcome
+            .findings
+            .iter()
+            .map(|finding| finding.field.as_str())
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                "choices[0].message.function_call.arguments[0]",
+                "choices[0].message.tool_calls[0].function.arguments.*"
+            ]
+        );
     }
 
     #[test]
@@ -1416,6 +1448,27 @@ mod tests {
             }]
         );
         assert!(!format!("{outcome:?}").contains(&email));
+    }
+
+    #[test]
+    fn normalization_counts_a_match_once_and_preserves_adjacent_text() {
+        let mut config = policy(DlpDirection::Input, json!({"email":{"action":"redact"}}));
+        config.include_spans = true;
+        let engine = DlpEngine::compile(&config).unwrap();
+        let email = ["recipient", "@", "example.test"].concat();
+        let mut text = format!("{email}\u{200B} café");
+        let outcome = engine
+            .inspect_text("standard", DlpDirection::Input, "content", &mut text)
+            .unwrap();
+        assert_eq!(text, "[REDACTED:email]\u{200B} café");
+        assert_eq!(outcome.findings[0].count, 1);
+        assert_eq!(
+            outcome.findings[0].spans,
+            [MatchSpan {
+                start: 0,
+                len: email.len()
+            }]
+        );
     }
 
     #[test]
