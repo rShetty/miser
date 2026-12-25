@@ -426,6 +426,10 @@ impl DlpEngine {
         for hit in &hits {
             counts[hit.rule] += 1;
         }
+        // Decide redaction from this field's own matches only. The overall
+        // outcome is merged across fields afterwards, so a block in one field
+        // cannot suppress redaction of another field (and vice versa).
+        let mut field_action = DlpAction::Allow;
         for (index, rule) in policy.rules.iter().enumerate() {
             let count = counts[index];
             if count > 0 {
@@ -440,13 +444,16 @@ impl DlpEngine {
                 } else {
                     rule.action
                 };
-                if action_rank(action) > action_rank(*overall) {
-                    *overall = action;
+                if action_rank(action) > action_rank(field_action) {
+                    field_action = action;
                 }
             }
         }
+        if action_rank(field_action) > action_rank(*overall) {
+            *overall = field_action;
+        }
 
-        if self.mode == DlpMode::Enforce && *overall == DlpAction::Redact {
+        if self.mode == DlpMode::Enforce && field_action == DlpAction::Redact {
             let mut spans: Vec<(usize, usize, usize)> = hits
                 .iter()
                 .filter(|hit| policy.rules[hit.rule].action == DlpAction::Redact)
@@ -1184,6 +1191,37 @@ mod tests {
             .inspect_request("standard", &mut body)
             .unwrap()
             .is_clean());
+    }
+
+    #[test]
+    fn per_field_actions_are_independent() {
+        let engine = engine(
+            DlpMode::Enforce,
+            policy(
+                DlpDirection::Input,
+                json!({
+                    "ssn": {"action": "block", "severity": "critical"},
+                    "email": {"action": "redact", "severity": "medium"},
+                    "phone": {"action": "tag", "severity": "low"}
+                }),
+            ),
+        );
+        let ssn = ["123", "-", "45-6789"].concat();
+        let email = ["ada", "@", "example.com"].concat();
+        let phone = ["555", "-123", "-4567"].concat();
+        let mut body = json!({
+            "messages": [
+                {"role": "user", "content": format!("ssn {ssn}")},
+                {"role": "user", "content": format!("mail {email}")},
+                {"role": "user", "content": format!("call {phone}")}
+            ]
+        });
+        let outcome = engine.inspect_request("standard", &mut body).unwrap();
+        assert_eq!(outcome.action, DlpAction::Block);
+        assert!(outcome.changed);
+        assert_eq!(body["messages"][0]["content"], format!("ssn {ssn}"));
+        assert_eq!(body["messages"][1]["content"], "mail [REDACTED:email]");
+        assert_eq!(body["messages"][2]["content"], format!("call {phone}"));
     }
 
     #[test]
