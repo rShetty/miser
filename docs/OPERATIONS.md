@@ -93,6 +93,15 @@ Required GitHub secrets:
 
 ## Failure diagnosis
 
+### Production deployment fails before SSH
+
+If `Connect to tailnet` reports an expired peer node key, reauthenticate the
+VPS with `sudo tailscale up --force-reauth` from a console or an existing SSH
+path that does not depend on Tailscale. Verify the node is online before
+retrying deployment. Do not open a public SSH route just to pass the ping.
+Two consecutive failed production deploy attempts open one GitHub incident;
+failures in build or security checks that skip deployment do not count.
+
 ### Service will not start
 
 ```bash

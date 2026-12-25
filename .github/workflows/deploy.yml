@@ -172,3 +172,41 @@ jobs:
             echo "ERROR: Health check failed"
             journalctl -u miser -n 30 --no-pager
             exit 1
+
+  alert-deploy-failure:
+    needs: deploy
+    if: ${{ !cancelled() && needs.deploy.result == 'failure' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Open one incident for consecutive failed deployments
+        run: |
+          set -euo pipefail
+          previous=
+          runs=$(gh run list --workflow deploy.yml --branch main --status completed --limit 12 \
+            --json databaseId,url --jq '.[] | [.databaseId, .url] | @tsv')
+          while IFS=$'\t' read -r id url; do
+            if [[ -z "$id" || "$id" == "$GITHUB_RUN_ID" ]]; then
+              continue
+            fi
+            result=$(gh run view "$id" --json jobs --jq '.jobs[] | select(.name == "deploy") | .conclusion')
+            case "$result" in
+              success) exit 0 ;;
+              failure) previous="$url"; break ;;
+            esac
+          done <<< "$runs"
+          [[ -n "$previous" ]] || exit 0
+
+          title='Incident: consecutive production deployments failed'
+          existing=$(gh issue list --state open --limit 100 --json title,number \
+            --jq '.[] | select(.title == "Incident: consecutive production deployments failed") | .number')
+          [[ -z "$existing" ]] || exit 0
+
+          current="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          printf 'Two consecutive production deployment attempts failed.\n\n- Previous: %s\n- Current: %s\n\nSee the failing step and the deployment diagnosis in docs/OPERATIONS.md.\n' \
+            "$previous" "$current" | gh issue create --title "$title" --body-file -
