@@ -173,6 +173,9 @@ through untouched.
   arguments are scanned identically on streaming and non-streaming paths.
 - No binary/base64 decoding is performed on image/audio parts; non-text content
   parts are explicitly excluded; see §4 Input.
+- Normalization covers zero-width character stripping and base64 token decoding;
+  homoglyphs, visible-space/punctuation splitting, and secrets split across
+  separate message/field values are not normalized (see §6 Evasion normalization).
 
 ---
 
@@ -268,6 +271,19 @@ Patterns are compiled with Rust's `regex` crate (linear-time engine, no
 backtracking). Invalid patterns fail config validation at startup or at admin
 update time. Zero-length matches are ignored so patterns like `a*` or `""`
 cannot insert placeholders everywhere.
+
+### Evasion normalization
+
+- **Zero-width characters** (`U+200B`, `U+200C`, `U+200D`, `U+FEFF`,
+  `U+2060`) inserted inside a secret are stripped for a secondary scan; any
+  match is mapped back to the original span so redaction removes the whole
+  value including the invisible characters.
+- **Base64-encoded payloads**: candidate base64 tokens (16+ chars) are decoded
+  and scanned as UTF-8; if a rule matches the decoded text, the entire encoded
+  token is redacted.
+- **Not normalized**: homoglyphs (e.g. Cyrillic `а`), secrets split by visible
+  spaces/punctuation, and secrets split across separate message/field values are
+  not joined or transliterated. Those remain documented limitations in §15.
 
 ### Allowlists
 

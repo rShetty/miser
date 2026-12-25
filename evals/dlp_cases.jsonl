@@ -28,3 +28,5 @@
 {"detector": "ifsc_india", "text": "ifsc HDFC1001234", "expected": false}
 {"detector": "upi_india", "text": "upi payee@okhdfcbank", "expected": true}
 {"detector": "upi_india", "text": "email ada@example.com", "expected": false}
+{"detector": "email", "text": "data YWRhQGV4YW1wbGUuY29t", "expected": true}
+{"detector": "email", "text": "mail ada\u200b@example.com", "expected": true}

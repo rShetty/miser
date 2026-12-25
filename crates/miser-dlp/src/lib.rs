@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::LazyLock;
 
 use miser_types::{
     DlpAction, DlpConfig, DlpDirection, DlpMode, DlpPolicyConfig, DlpRuleConfig, DlpSeverity,
@@ -400,7 +401,9 @@ impl DlpEngine {
         if *scanned > self.max_scan_bytes {
             return Err(DlpError::TooLarge);
         }
-        if !policy.prefilter.is_match(text) {
+        let has_zero_width = text.chars().any(is_zero_width);
+        let has_base64 = BASE64.is_match(text);
+        if !policy.prefilter.is_match(text) && !has_zero_width && !has_base64 {
             return Ok(());
         }
 
@@ -413,23 +416,59 @@ impl DlpEngine {
         let mut hits: Vec<Hit> = Vec::new();
         for (index, rule) in policy.rules.iter().enumerate() {
             for matched in rule.regex.find_iter(text) {
-                if matched.start() == matched.end() {
-                    continue;
+                if validated_match(rule, matched.as_str()) {
+                    hits.push(Hit {
+                        start: matched.start(),
+                        end: matched.end(),
+                        rule: index,
+                    });
                 }
-                if rule.validate_luhn && !luhn_valid(matched.as_str()) {
-                    continue;
+            }
+        }
+        // Zero-width characters inserted inside a secret defeat a direct regex
+        // match. Scan a stripped view and map matches back to original spans
+        // so redaction also removes the zero-width bytes.
+        if has_zero_width {
+            if let Some((stripped, index_map)) = strip_zero_width(text) {
+                for (index, rule) in policy.rules.iter().enumerate() {
+                    for matched in rule.regex.find_iter(&stripped) {
+                        if !validated_match(rule, matched.as_str()) {
+                            continue;
+                        }
+                        let start = index_map[matched.start()];
+                        let end = index_map[matched.end()];
+                        if start < end {
+                            hits.push(Hit {
+                                start,
+                                end,
+                                rule: index,
+                            });
+                        }
+                    }
                 }
-                if rule.validate_entropy && !entropy_valid(matched.as_str()) {
-                    continue;
+            }
+        }
+        // Base64-encoded payloads: decode each candidate token and scan the
+        // decoded UTF-8 text; a match redacts the whole encoded token.
+        if has_base64 {
+            for token in BASE64.find_iter(text) {
+                if let Some(decoded) = decode_base64(token.as_str()) {
+                    if let Ok(decoded_text) = std::str::from_utf8(&decoded) {
+                        for (index, rule) in policy.rules.iter().enumerate() {
+                            if rule
+                                .regex
+                                .find_iter(decoded_text)
+                                .any(|matched| validated_match(rule, matched.as_str()))
+                            {
+                                hits.push(Hit {
+                                    start: token.start(),
+                                    end: token.end(),
+                                    rule: index,
+                                });
+                            }
+                        }
+                    }
                 }
-                if rule.validate_verhoeff && !verhoeff_valid(matched.as_str()) {
-                    continue;
-                }
-                hits.push(Hit {
-                    start: matched.start(),
-                    end: matched.end(),
-                    rule: index,
-                });
             }
         }
         // Allowlisted matches are suppressed before counting, verdict and
@@ -528,6 +567,80 @@ impl DlpEngine {
 
         Ok(())
     }
+}
+
+fn is_zero_width(character: char) -> bool {
+    matches!(character, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{2060}')
+}
+
+fn validated_match(rule: &CompiledRule, matched: &str) -> bool {
+    if matched.is_empty() {
+        return false;
+    }
+    if rule.validate_luhn && !luhn_valid(matched) {
+        return false;
+    }
+    if rule.validate_entropy && !entropy_valid(matched) {
+        return false;
+    }
+    if rule.validate_verhoeff && !verhoeff_valid(matched) {
+        return false;
+    }
+    true
+}
+
+fn strip_zero_width(text: &str) -> Option<(String, Vec<usize>)> {
+    let mut stripped = String::with_capacity(text.len());
+    let mut map = Vec::with_capacity(text.len() + 1);
+    let mut changed = false;
+    for (index, character) in text.char_indices() {
+        if is_zero_width(character) {
+            changed = true;
+            continue;
+        }
+        let mut buffer = [0u8; 4];
+        let encoded = character.encode_utf8(&mut buffer);
+        for offset in 0..encoded.len() {
+            map.push(index + offset);
+        }
+        stripped.push(character);
+    }
+    if !changed {
+        return None;
+    }
+    map.push(text.len());
+    Some((stripped, map))
+}
+
+static BASE64: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[A-Za-z0-9+/]{16,}={0,2}").expect("base64 regex"));
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let trimmed = input.trim_end_matches('=');
+    if trimmed.len() % 4 == 1 {
+        return None;
+    }
+    let mut output = Vec::with_capacity(trimmed.len() * 3 / 4);
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    for byte in trimmed.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => (byte - b'A') as u32,
+            b'a'..=b'z' => (byte - b'a' + 26) as u32,
+            b'0'..=b'9' => (byte - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buffer = (buffer << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            output.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    Some(output)
 }
 
 fn full_match(regex: &Regex, text: &str) -> bool {
@@ -1286,6 +1399,40 @@ mod tests {
             }]
         );
         assert!(!format!("{outcome:?}").contains(&email));
+    }
+
+    #[test]
+    fn detects_zero_width_and_base64_evasions() {
+        let engine = engine(
+            DlpMode::Enforce,
+            policy(
+                DlpDirection::Input,
+                json!({"email": {"action": "redact", "severity": "medium"}}),
+            ),
+        );
+
+        let zero_width_email = ["ada", "\u{200B}", "@", "example.com"].concat();
+        let mut body = json!({
+            "messages": [{"role": "user", "content": format!("mail {zero_width_email}")}]
+        });
+        let outcome = engine.inspect_request("standard", &mut body).unwrap();
+        assert!(outcome.changed, "zero-width email should be detected");
+        assert_eq!(body["messages"][0]["content"], "mail [REDACTED:email]");
+
+        let encoded = ["YWRh", "QGV4YW1wbGUuY29t"].concat();
+        let mut body = json!({
+            "messages": [{"role": "user", "content": format!("data {encoded}")}]
+        });
+        let outcome = engine.inspect_request("standard", &mut body).unwrap();
+        assert!(outcome.changed, "base64-encoded email should be detected");
+        assert_eq!(body["messages"][0]["content"], "data [REDACTED:email]");
+
+        let benign = "aGVsbG8gd29ybGQh";
+        let mut body = json!({
+            "messages": [{"role": "user", "content": format!("data {benign}")}]
+        });
+        let outcome = engine.inspect_request("standard", &mut body).unwrap();
+        assert!(outcome.is_clean(), "benign base64 must not trigger email");
     }
 
     #[test]
