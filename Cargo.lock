@@ -924,7 +924,6 @@ name = "miser-provider"
 version = "0.1.0"
 dependencies = [
  "http",
- "miser-types",
  "reqwest",
  "serde",
  "serde_json",

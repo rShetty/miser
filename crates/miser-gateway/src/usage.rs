@@ -125,7 +125,7 @@ impl UsageLedger {
             file.seek(SeekFrom::Start(len - 1))?;
             let mut last_byte = [0];
             file.read_exact(&mut last_byte)?;
-            if last_byte != [b'\n'] {
+            if last_byte[0] != b'\n' {
                 file.write_all(b"\n")?;
             }
         }

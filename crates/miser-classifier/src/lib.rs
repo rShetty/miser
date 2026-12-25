@@ -833,10 +833,11 @@ impl Classifier {
         if !self.config.security.enabled {
             return Ok(None);
         }
+        // Keep the screening contract: bound a numeric answer for the
+        // threshold check, and treat a missing answer as unavailable.
         let probability = payload["answers"]["security"]["noul"]
             .as_f64()
-            .filter(|probability| (0.0..=1.0).contains(probability))
-            .map(|probability| probability as f32);
+            .map(|probability| probability.clamp(0.0, 1.0) as f32);
         if let (SecurityAction::Refuse, Some(risk)) = (
             self.config.security.on_detect,
             probability.filter(|risk| *risk >= self.config.security.threshold),

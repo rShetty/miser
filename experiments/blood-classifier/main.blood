@@ -970,7 +970,7 @@ fn screen_probability(payload: std.json.Cursor) -> Option<f64> fails { std.json.
     let answers = payload.field("answers")?
     let security = answers.field("security")?
     match security.opt_f64("noul")? {
-        .Some(p) => if p >= 0.0 && p <= 1.0 { .Some(p) } else { .None },
+        .Some(p) => .Some(if p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p }),
         .None => .None,
     }
 }
