@@ -540,8 +540,10 @@ own DLP scanner sees only this metadata.
 - Failed deliveries use configurable attempts (`max_attempts`, default 2) and
   backoff (`retry_backoff_ms`, default 100 ms). Events that still fail are
   appended as JSONL to the optional `spool_path` (metadata only, never raw
-  values); the spool is replayed on the next startup. Without `spool_path`,
-  events are counted as failed and dropped.
+  values). Use a separate spool path per gateway instance. On startup, the
+  worker retries the spool and atomically retains only undelivered events.
+  Interrupted replay may resend already-acknowledged events. Without
+  `spool_path`, events are counted as failed and dropped.
 - Bearer token resolved from `token_env` (default `SENTIEL_INGEST_TOKEN`),
   then startup-only `token_file` (read and trimmed at startup; unreadable files
   fail startup), then startup-only literal `token` as fallback. Prefer env vars
@@ -554,8 +556,8 @@ own DLP scanner sees only this metadata.
 - Sentiel sink settings are startup-only; admin reloads preserve the running
   sink. Missing token is allowed for local/debug Sentiel deployments without
   auth.
-- Queue-full behavior is covered by a unit test asserting
-  `miser_dlp_events_dropped_total`; spool append/read/clear is unit-tested.
+- Tests cover queue-full drops, retry behavior, and preservation of the spool
+  until delivery is acknowledged.
 
 ### Enabling Sentiel locally
 
