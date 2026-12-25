@@ -103,6 +103,13 @@ action).
   union, labeled with the first rule in the sorted overlap.
 - `block`: request/response rejected. Only possible in `enforce` mode.
 
+**Severity is triage metadata, not an enforcement control.** Each rule's
+`severity` (`low|medium|high|critical`, default `medium`) is recorded on its
+finding and the highest finding severity becomes the Sentiel event `severity`.
+It does not change action precedence or the verdict: a `low` rule configured
+as `block` still blocks, and a `critical` rule configured as `tag` only tags.
+To suppress a rule, use `allow`, remove it, or add a policy `allowlist` entry.
+
 ### `x-miser-dlp` verdict header
 
 `clean`, `tagged`, `redacted`, or `blocked`. The header is omitted when DLP is
