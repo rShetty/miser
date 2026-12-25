@@ -867,6 +867,7 @@ dependencies = [
  "anyhow",
  "clap",
  "miser-classifier",
+ "miser-dlp",
  "miser-types",
  "serde",
  "serde_json",

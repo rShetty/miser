@@ -29,8 +29,8 @@ use miser_policy::PolicyEngine;
 use miser_policy::quality::{QualityScore, deterministic_quality};
 use miser_provider::{Provider, ProviderConfig, safe_response_headers};
 use miser_types::{
-    ChatCompletionRequest, ComplexityTier, DlpConfig, DlpMode, DlpPolicyConfig, GatewayConfig,
-    TierModelRouteConfig,
+    ChatCompletionRequest, ComplexityTier, DlpConfig, DlpDirection, DlpMode, DlpPolicyConfig,
+    GatewayConfig, TierModelRouteConfig,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -572,6 +572,7 @@ fn build_router(state: AppState) -> Router {
         .route("/admin/dlp/reload", post(reload_dlp))
         .route("/admin/dlp/rollback", post(rollback_dlp))
         .route("/admin/dlp/versions", get(list_dlp_versions))
+        .route("/admin/dlp/simulate", post(simulate_dlp))
         .with_state(Arc::new(state))
         .layer(CatchPanicLayer::new())
         .layer(TraceLayer::new_for_http())
@@ -2280,6 +2281,75 @@ async fn list_dlp_versions(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_admin(&state, &headers)?;
     Ok(Json(state.dlp.versions_value()))
+}
+
+async fn simulate_dlp(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_admin(&state, &headers)?;
+    let Some(policy) = body
+        .get("policy")
+        .and_then(Value::as_str)
+        .filter(|policy| !policy.trim().is_empty())
+    else {
+        return Err(auth::json_error(
+            "policy is required",
+            StatusCode::BAD_REQUEST,
+        ));
+    };
+    let direction_name = body
+        .get("direction")
+        .and_then(Value::as_str)
+        .unwrap_or("input");
+    let direction = match direction_name {
+        "input" => DlpDirection::Input,
+        "output" => DlpDirection::Output,
+        other => {
+            return Err(auth::json_error(
+                &format!("unknown DLP direction '{other}' (expected input or output)"),
+                StatusCode::BAD_REQUEST,
+            ));
+        }
+    };
+    let Some(text) = body.get("text").and_then(Value::as_str) else {
+        return Err(auth::json_error(
+            "text is required",
+            StatusCode::BAD_REQUEST,
+        ));
+    };
+    let engine = state.dlp.snapshot();
+    let mut sanitized = text.to_string();
+    let outcome = engine
+        .inspect_text(policy, direction, "content", &mut sanitized)
+        .map_err(dlp_error_response)?;
+    let findings: Vec<Value> = outcome
+        .findings
+        .iter()
+        .map(|finding| {
+            json!({
+                "rule": finding.rule,
+                "severity": finding.severity.as_str(),
+                "field": finding.field,
+                "count": finding.count,
+            })
+        })
+        .collect();
+    let text = if outcome.is_blocked() {
+        Value::Null
+    } else {
+        Value::String(sanitized)
+    };
+    Ok(Json(json!({
+        "policy": policy,
+        "direction": direction_name,
+        "mode": engine.mode().as_str(),
+        "action": outcome.action.as_str(),
+        "changed": outcome.changed,
+        "findings": findings,
+        "text": text,
+    })))
 }
 
 async fn create_key(
@@ -6896,7 +6966,7 @@ mod integration_tests {
     }
 
     #[tokio::test]
-    async fn dlp_admin_replace_rejects_in_use_policy() {
+    async fn dlp_admin_replace_rejects_in_use_policy_and_simulates() {
         let state = test_state_with("admin-secret", "http://localhost:9".to_string(), |config| {
             config.dlp = dlp_config(
                 "enforce",
@@ -6915,6 +6985,7 @@ mod integration_tests {
         });
         let app = build_router(state);
         let _key = dlp_key(&app, "admin-secret", Some("standard")).await;
+        let email = concat!("alice", "@", "example.com");
 
         let (status, policy) = send(
             app.clone(),
@@ -6950,6 +7021,53 @@ mod integration_tests {
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         let (_, current) = send(app.clone(), "GET", "/admin/dlp", Some("admin-secret"), None).await;
         assert!(current["policies"].get("standard").is_some());
+
+        let (status, simulated) = send(
+            app.clone(),
+            "POST",
+            "/admin/dlp/simulate",
+            Some("admin-secret"),
+            Some(json!({
+                "policy": "standard",
+                "direction": "input",
+                "text": format!("mail {email}")
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{simulated}");
+        assert_eq!(simulated["action"], "redact");
+        assert_eq!(simulated["findings"][0]["rule"], "email");
+        assert_eq!(simulated["text"], json!("mail [REDACTED:email]"));
+
+        let (status, blocked) = send(
+            app.clone(),
+            "POST",
+            "/admin/dlp/simulate",
+            Some("admin-secret"),
+            Some(json!({
+                "policy": "standard",
+                "direction": "input",
+                "text": "ssn 123-45-6789"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(blocked["action"], "block");
+        assert!(blocked["text"].is_null());
+
+        let (status, _) = send(
+            app.clone(),
+            "POST",
+            "/admin/dlp/simulate",
+            Some("admin-secret"),
+            Some(json!({
+                "policy": "standard",
+                "direction": "sideways",
+                "text": "hello"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

@@ -2,6 +2,7 @@ use clap::Parser;
 use miser_classifier::Classifier;
 use miser_types::{ChatCompletionRequest, ClassifierConfig, ClassifierMode, ComplexityTier};
 use serde::Deserialize;
+mod dlp;
 mod quality;
 
 use std::{
@@ -39,6 +40,21 @@ struct Args {
     frontier_price_out: f64,
     #[arg(long)]
     quality: Option<String>,
+    /// Run the offline DLP policy simulator instead of the classifier eval.
+    #[arg(long)]
+    dlp: bool,
+    /// Policy name to simulate (default: standard).
+    #[arg(long, default_value = "standard")]
+    dlp_policy: String,
+    /// Policy direction to simulate: input or output.
+    #[arg(long, default_value = "input")]
+    dlp_direction: String,
+    /// Text to inspect. When omitted, read stdin.
+    #[arg(long)]
+    dlp_text: Option<String>,
+    /// Override the configured DLP mode for this dry run: off | monitor | enforce.
+    #[arg(long)]
+    dlp_mode: Option<String>,
 }
 
 fn default_price_in() -> f64 {
@@ -65,6 +81,25 @@ struct Case {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    if args.dlp {
+        let text = match args.dlp_text.as_deref() {
+            Some(text) => text.to_string(),
+            None => {
+                use std::io::Read as _;
+                let mut buffer = String::new();
+                std::io::stdin().read_to_string(&mut buffer)?;
+                buffer
+            }
+        };
+        let config_path = args.config.as_deref().unwrap_or("config/miser.toml");
+        return dlp::run(
+            config_path,
+            &args.dlp_policy,
+            &args.dlp_direction,
+            args.dlp_mode.as_deref(),
+            &text,
+        );
+    }
     if let Some(path) = args.quality.as_deref() {
         return quality::run(path);
     }
