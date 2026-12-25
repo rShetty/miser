@@ -17,6 +17,9 @@ use serde_json::Value;
 pub mod stream;
 
 /// Built-in detectors, kept in lockstep with Sentiel's `load_default_patterns`.
+/// `entropy_secret` is a Miser extension: a generic high-entropy secret
+/// candidate filtered by [`entropy_valid`], for credentials that do not carry
+/// a label such as `api_key=`.
 const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     ("email", r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}"),
     ("ssn", r"\b\d{3}-\d{2}-\d{4}\b"),
@@ -37,6 +40,7 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
         "jwt",
         r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
     ),
+    ("entropy_secret", r"[A-Za-z0-9+/=_-]{32,}"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,11 +99,13 @@ struct CompiledRule {
     severity: DlpSeverity,
     regex: Regex,
     validate_luhn: bool,
+    validate_entropy: bool,
 }
 
 struct CompiledPolicy {
     direction: DlpDirection,
     rules: Vec<CompiledRule>,
+    allowlist: Vec<Regex>,
 }
 
 pub struct DlpEngine {
@@ -142,7 +148,7 @@ fn compile_rule(
         .map_err(|error| format!("DLP rule '{name}' has an invalid pattern: {error}"))?;
     let validate = rule.validate.as_deref().map(|v| v.to_ascii_lowercase());
     if let Some(validate) = &validate {
-        if validate != "luhn" {
+        if validate != "luhn" && validate != "entropy" {
             return Err(format!(
                 "DLP rule '{name}' has unknown validator '{validate}'"
             ));
@@ -150,23 +156,34 @@ fn compile_rule(
     }
     let validate_luhn =
         validate.as_deref() == Some("luhn") || (rule.pattern.is_none() && name == "credit_card");
+    let validate_entropy = validate.as_deref() == Some("entropy")
+        || (rule.pattern.is_none() && name == "entropy_secret");
     Ok(CompiledRule {
         name: name.to_string(),
         action: rule.action.unwrap_or(on_match),
         severity: rule.severity,
         regex,
         validate_luhn,
+        validate_entropy,
     })
 }
 
-fn compile_policy(policy: &DlpPolicyConfig) -> Result<CompiledPolicy, String> {
+fn compile_policy(name: &str, policy: &DlpPolicyConfig) -> Result<CompiledPolicy, String> {
     let mut rules = Vec::with_capacity(policy.rules.len());
-    for (name, rule) in &policy.rules {
-        rules.push(compile_rule(name, rule, policy.on_match)?);
+    for (rule_name, rule) in &policy.rules {
+        rules.push(compile_rule(rule_name, rule, policy.on_match)?);
+    }
+    let mut allowlist = Vec::with_capacity(policy.allowlist.len());
+    for pattern in &policy.allowlist {
+        let regex = Regex::new(pattern).map_err(|error| {
+            format!("DLP policy '{name}' has an invalid allowlist pattern: {error}")
+        })?;
+        allowlist.push(regex);
     }
     Ok(CompiledPolicy {
         direction: policy.direction,
         rules,
+        allowlist,
     })
 }
 
@@ -174,7 +191,7 @@ impl DlpEngine {
     pub fn compile(config: &DlpConfig) -> Result<Self, String> {
         let mut policies = HashMap::with_capacity(config.policies.len());
         for (name, policy) in &config.policies {
-            policies.insert(name.clone(), compile_policy(policy)?);
+            policies.insert(name.clone(), compile_policy(name, policy)?);
         }
         if config.mode != DlpMode::Off && !policies.contains_key(&config.default_policy) {
             return Err(format!(
@@ -359,9 +376,11 @@ impl DlpEngine {
 
         let mut hits: Vec<Hit> = Vec::new();
         for (index, rule) in policy.rules.iter().enumerate() {
-            let mut count = 0usize;
             for matched in rule.regex.find_iter(text) {
                 if rule.validate_luhn && !luhn_valid(matched.as_str()) {
+                    continue;
+                }
+                if rule.validate_entropy && !entropy_valid(matched.as_str()) {
                     continue;
                 }
                 hits.push(Hit {
@@ -369,8 +388,26 @@ impl DlpEngine {
                     end: matched.end(),
                     rule: index,
                 });
-                count += 1;
             }
+        }
+        // Allowlisted matches are suppressed before counting, verdict and
+        // redaction: an allowlist entry is a policy decision, not a tag.
+        if !policy.allowlist.is_empty() {
+            hits.retain(|hit| {
+                let matched = &text[hit.start..hit.end];
+                !policy
+                    .allowlist
+                    .iter()
+                    .any(|allowed| allowed.is_match(matched))
+            });
+        }
+
+        let mut counts = vec![0usize; policy.rules.len()];
+        for hit in &hits {
+            counts[hit.rule] += 1;
+        }
+        for (index, rule) in policy.rules.iter().enumerate() {
+            let count = counts[index];
             if count > 0 {
                 findings.push(Finding {
                     rule: rule.name.clone(),
@@ -416,6 +453,60 @@ impl DlpEngine {
         }
 
         Ok(())
+    }
+}
+
+/// Generic secret heuristic used by the built-in `entropy_secret` detector.
+///
+/// Candidate runs are already constrained by the rule regex (32+ chars from
+/// base64/hex/url-safe alphabets). This filter rejects low-entropy prose,
+/// repeated characters, UUID-shaped hex with separators, and numeric-only
+/// identifiers while accepting random base64/hex credentials.
+fn entropy_valid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 32 {
+        return false;
+    }
+    let mut lower = false;
+    let mut upper = false;
+    let mut digit = false;
+    let mut symbol = false;
+    for &byte in bytes {
+        if byte.is_ascii_lowercase() {
+            lower = true;
+        } else if byte.is_ascii_uppercase() {
+            upper = true;
+        } else if byte.is_ascii_digit() {
+            digit = true;
+        } else {
+            symbol = true;
+        }
+    }
+    let classes = [lower, upper, digit, symbol]
+        .into_iter()
+        .filter(|present| *present)
+        .count();
+    if !digit || classes < 2 {
+        return false;
+    }
+    let mut counts = [0usize; 256];
+    for &byte in bytes {
+        counts[byte as usize] += 1;
+    }
+    let len = bytes.len() as f64;
+    let entropy = counts
+        .iter()
+        .filter(|count| **count > 0)
+        .map(|count| {
+            let p = *count as f64 / len;
+            -p * p.log2()
+        })
+        .sum::<f64>();
+    let is_hex = bytes.iter().all(|byte| byte.is_ascii_hexdigit());
+    if is_hex {
+        entropy >= 3.5
+    } else {
+        classes >= 3 && entropy >= 4.0
     }
 }
 
@@ -612,6 +703,81 @@ mod tests {
     fn luhn_validation_filters_false_credit_card_matches() {
         assert!(luhn_valid("4111 1111 1111 1111"));
         assert!(!luhn_valid("1234 5678 9012 3456"));
+    }
+
+    #[test]
+    fn allowlist_suppresses_known_match_but_not_other_matches() {
+        let config: DlpConfig = serde_json::from_value(json!({
+            "mode": "enforce",
+            "default_policy": "standard",
+            "policies": {
+                "standard": {
+                    "direction": "input",
+                    "on_match": "redact",
+                    "allowlist": ["^support@example\\.com$"],
+                    "rules": {"email": {"action": "redact", "severity": "medium"}}
+                }
+            }
+        }))
+        .expect("config parses");
+        let engine = DlpEngine::compile(&config).expect("engine compiles");
+        let mut body = json!({
+            "messages": [{"role": "user", "content": "mail support@example.com and alice@example.com"}]
+        });
+        let outcome = engine.inspect_request("standard", &mut body).unwrap();
+        assert_eq!(outcome.action, DlpAction::Redact);
+        assert_eq!(outcome.findings.len(), 1);
+        assert_eq!(outcome.findings[0].count, 1);
+        assert_eq!(
+            body["messages"][0]["content"],
+            "mail support@example.com and [REDACTED:email]"
+        );
+    }
+
+    #[test]
+    fn invalid_allowlist_pattern_is_rejected() {
+        let mut config = policy(DlpDirection::Input, json!({"email": {"action": "redact"}}));
+        config
+            .policies
+            .get_mut("standard")
+            .expect("standard policy")
+            .allowlist = vec!["(".to_string()];
+        let error = DlpEngine::compile(&config)
+            .err()
+            .expect("invalid allowlist");
+        assert!(error.contains("allowlist"), "{error}");
+    }
+
+    #[test]
+    fn entropy_validator_rejects_prose_and_accepts_random_credentials() {
+        assert!(entropy_valid("Zx9Qm2Lp7Rt4Vw8Yb3Nc6Kf1Hj5Sd0Ga"));
+        assert!(entropy_valid("9f86d081884c7d659a2feaa0c55ad015"));
+        assert!(!entropy_valid("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert!(!entropy_valid("some_very_long_lowercase_identifier_name"));
+        assert!(!entropy_valid(
+            "this_is_a_long_function_name_that_is_not_secret"
+        ));
+    }
+
+    #[test]
+    fn entropy_secret_detector_redacts_high_entropy_token() {
+        let engine = engine(
+            DlpMode::Enforce,
+            policy(
+                DlpDirection::Input,
+                json!({"entropy_secret": {"action": "redact", "severity": "high"}}),
+            ),
+        );
+        let mut body = json!({
+            "messages": [{"role": "user", "content": "key Zx9Qm2Lp7Rt4Vw8Yb3Nc6Kf1Hj5Sd0Ga"}]
+        });
+        let outcome = engine.inspect_request("standard", &mut body).unwrap();
+        assert!(outcome.changed);
+        assert_eq!(outcome.action, DlpAction::Redact);
+        assert_eq!(
+            body["messages"][0]["content"],
+            "key [REDACTED:entropy_secret]"
+        );
     }
 
     #[test]

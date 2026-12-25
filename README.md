@@ -662,9 +662,13 @@ engine lives in `crates/miser-dlp`; configuration is the `[dlp]` section of
   `block > redact > tag > allow`.
 - **Built-in detectors:** `email`, `ssn`, `credit_card` (Luhn-validated),
   `phone`, `api_key`, `aws_key`, `github_token`, `slack_token`,
-  `private_key`, and `jwt`.
+  `private_key`, `jwt`, and `entropy_secret` (32+ character high-entropy
+  credential heuristic).
 - **Per-key policies:** `dlp_policy` on an API key overrides the default
   policy. Keys without one use `dlp.default_policy`.
+- **Allowlists:** a policy's `allowlist` is a list of regexes matched against
+  the full rule match; matching spans are ignored (for example a shared
+  support mailbox).
 - **Fail-closed limits:** content beyond `max_scan_bytes` returns
   `413 dlp_scan_limit_exceeded`.
 
@@ -716,12 +720,20 @@ from `token_env` (or startup-only `token` fallback), and one retry for 5xx or
 transport failures. Drops are counted as `miser_dlp_events_dropped_total` and
 never block or fail the request. Sentiel's own DLP scan sees only this metadata.
 
-### Process-level end-to-end harness
+### Offline simulator and end-to-end proof
 
-`crates/miser-gateway/tests/dlp_e2e.rs` starts the real `miser-gateway` binary
-against a mock OpenAI upstream (including chunked SSE) and a mock Sentiel
-endpoint, then drives all DLP modes and actions over input and response paths
-(including streaming and per-key policies) over real TCP.
+Dry-run a policy locally without a gateway:
+
+```bash
+cargo run -p miser-evals -- --dlp --dlp-mode enforce --config config/miser.toml \
+  --dlp-policy standard --dlp-direction input --dlp-text 'mail [EMAIL]'
+```
+
+The process-level harness `crates/miser-gateway/tests/dlp_e2e.rs` starts the real
+`miser-gateway` binary against a mock OpenAI upstream (including chunked SSE)
+and a mock Sentiel endpoint, then walks input block/redact, output redact,
+streaming redaction and block before headers, per-key strict policy, async
+metadata events, hot policy updates, and the admin simulator over real TCP.
 
 ## Deployment
 

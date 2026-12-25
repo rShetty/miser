@@ -52,6 +52,10 @@ fn sample_custom() -> String {
     ["PROJ", "-123456"].concat()
 }
 
+fn sample_entropy() -> String {
+    ["Zx9Qm2Lp7Rt4Vw8", "Yb3Nc6Kf1Hj5Sd0Ga"].concat()
+}
+
 fn sse_content(body: &str) -> String {
     let mut content = String::new();
     for line in body.lines() {
@@ -177,6 +181,8 @@ async fn upstream_chat(
         format!("call {}", sample_phone())
     } else if user.contains("OUTPUT_CUSTOM") {
         format!("code {}", sample_custom())
+    } else if user.contains("OUTPUT_ENTROPY") {
+        format!("key {}", sample_entropy())
     } else {
         "ok".to_string()
     };
@@ -331,11 +337,19 @@ on_match = "allow"
 [dlp.policies.allow_only.rules]
 email = {{ action = "allow", severity = "low" }}
 
-[dlp.policies.output_only]
+ [dlp.policies.output_only]
 direction = "output"
 on_match = "redact"
 [dlp.policies.output_only.rules]
 email = {{ action = "redact", severity = "medium" }}
+
+[dlp.policies.phase3]
+direction = "both"
+on_match = "redact"
+allowlist = ["^support@example\\.com$"]
+[dlp.policies.phase3.rules]
+email = {{ action = "redact", severity = "medium" }}
+entropy_secret = {{ action = "block", severity = "high" }}
 
 [dlp.sentiel]
 enabled = true
@@ -544,10 +558,13 @@ async fn dlp_full_matrix_end_to_end() {
     let strict = harness.create_key(Some("strict")).await;
     let allow_only = harness.create_key(Some("allow_only")).await;
     let output_only = harness.create_key(Some("output_only")).await;
+    let phase3 = harness.create_key(Some("phase3")).await;
     let email = sample_email();
     let ssn = sample_ssn();
     let phone = sample_phone();
     let custom = sample_custom();
+    let entropy = sample_entropy();
+    let allowed_email = ["support", "@", "example.com"].concat();
 
     // --- INPUT: enforce block/redact/tag/custom/per-key ---
     let before = harness.upstream_count().await;
@@ -753,6 +770,76 @@ async fn dlp_full_matrix_end_to_end() {
     assert!(body.contains("[REDACTED:email]"), "{body}");
     assert_eq!(harness.upstream_count().await, before + 1);
 
+    // --- PHASE 3: allowlist, entropy detector, admin simulate ---
+    let response = harness
+        .chat(&phase3, &format!("allowed {allowed_email}"), false)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header(&response, "x-miser-dlp"), Some("clean"));
+    let _ = response.text().await.unwrap();
+    assert_eq!(
+        harness.last_upstream_content().await,
+        format!("allowed {allowed_email}")
+    );
+
+    let response = harness
+        .chat(&phase3, &format!("blocked {email}"), false)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header(&response, "x-miser-dlp"), Some("redacted"));
+    let _ = response.text().await.unwrap();
+    assert_eq!(
+        harness.last_upstream_content().await,
+        "blocked [REDACTED:email]"
+    );
+
+    let before = harness.upstream_count().await;
+    let response = harness
+        .chat(&phase3, &format!("key {entropy}"), false)
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("dlp_blocked"), "{body}");
+    assert!(!body.contains(&entropy), "raw entropy token leaked: {body}");
+    assert_eq!(harness.upstream_count().await, before);
+
+    let response = harness.chat(&phase3, "OUTPUT_ENTROPY", false).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("dlp_blocked_output"), "{body}");
+    assert!(!body.contains(&entropy), "raw entropy token leaked: {body}");
+
+    let (status, simulated) = harness
+        .admin_json(
+            "POST",
+            "/admin/dlp/simulate",
+            json!({
+                "policy": "phase3",
+                "direction": "input",
+                "text": format!("mail {email}")
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{simulated}");
+    assert_eq!(simulated["action"], "redact");
+    assert_eq!(simulated["findings"][0]["rule"], "email");
+    assert_eq!(simulated["text"], "mail [REDACTED:email]");
+
+    let (status, blocked) = harness
+        .admin_json(
+            "POST",
+            "/admin/dlp/simulate",
+            json!({
+                "policy": "phase3",
+                "direction": "input",
+                "text": format!("key {entropy}")
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{blocked}");
+    assert_eq!(blocked["action"], "block");
+    assert!(blocked["text"].is_null());
+
     // --- SENTIEL: metadata-only events for input and output phases ---
     harness
         .wait_for_sentiel(|events| {
@@ -874,7 +961,7 @@ async fn dlp_full_matrix_end_to_end() {
         .text()
         .await
         .unwrap();
-    for forbidden in [&email, &ssn, &phone, &custom] {
+    for forbidden in [&email, &ssn, &phone, &custom, &entropy, &allowed_email] {
         assert!(!metrics.contains(forbidden), "raw value in metrics");
     }
 
@@ -890,7 +977,7 @@ async fn dlp_full_matrix_end_to_end() {
         assert_eq!(event["event_type"], "llm_cost");
         assert_eq!(event["data"]["kind"], "dlp_finding");
         let serialized = event.to_string();
-        for forbidden in [&email, &ssn, &phone, &custom] {
+        for forbidden in [&email, &ssn, &phone, &custom, &entropy, &allowed_email] {
             assert!(
                 !serialized.contains(forbidden),
                 "raw value in Sentiel event: {serialized}"
@@ -903,7 +990,7 @@ async fn dlp_full_matrix_end_to_end() {
     }
 
     let log = harness.shutdown().await;
-    for forbidden in [&email, &ssn, &phone, &custom] {
+    for forbidden in [&email, &ssn, &phone, &custom, &entropy, &allowed_email] {
         assert!(
             !log.contains(forbidden),
             "raw value leaked into gateway log"
