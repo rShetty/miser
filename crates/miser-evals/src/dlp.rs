@@ -28,6 +28,11 @@ pub fn simulate_config(
                 "severity": finding.severity.as_str(),
                 "field": finding.field,
                 "count": finding.count,
+                "spans": finding
+                    .spans
+                    .iter()
+                    .map(|span| json!({"start": span.start, "len": span.len}))
+                    .collect::<Vec<_>>(),
             })
         })
         .collect();

@@ -679,6 +679,10 @@ pub struct DlpConfig {
     pub mode: DlpMode,
     pub default_policy: String,
     pub max_scan_bytes: usize,
+    /// Include byte spans (offset + length, never raw text) on findings and
+    /// Sentiel events for false-positive tuning. Off by default.
+    #[serde(default)]
+    pub include_spans: bool,
     pub policies: BTreeMap<String, DlpPolicyConfig>,
     /// Optional asynchronous audit sink for DLP findings. Sentiel is the
     /// compliance store; findings are emitted as metadata only (rule names,
@@ -692,6 +696,7 @@ impl Default for DlpConfig {
             mode: DlpMode::Off,
             default_policy: String::new(),
             max_scan_bytes: default_dlp_max_scan_bytes(),
+            include_spans: false,
             policies: BTreeMap::new(),
             sentiel: DlpSentielConfig::default(),
         }

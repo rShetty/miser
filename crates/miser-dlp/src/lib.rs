@@ -74,12 +74,22 @@ impl fmt::Display for DlpError {
 
 impl std::error::Error for DlpError {}
 
+/// Byte-level location of one match inside a scanned field. Intentionally
+/// stores offsets/lengths only, never the matched text.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MatchSpan {
+    pub start: usize,
+    pub len: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
     pub rule: String,
     pub severity: DlpSeverity,
     pub field: String,
     pub count: usize,
+    /// Populated only when `dlp.include_spans = true`.
+    pub spans: Vec<MatchSpan>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -123,6 +133,7 @@ pub struct DlpEngine {
     mode: DlpMode,
     default_policy: String,
     max_scan_bytes: usize,
+    include_spans: bool,
     policies: HashMap<String, CompiledPolicy>,
 }
 
@@ -220,6 +231,7 @@ impl DlpEngine {
             mode: config.mode,
             default_policy: config.default_policy.clone(),
             max_scan_bytes: config.max_scan_bytes,
+            include_spans: config.include_spans,
             policies,
         })
     }
@@ -433,11 +445,23 @@ impl DlpEngine {
         for (index, rule) in policy.rules.iter().enumerate() {
             let count = counts[index];
             if count > 0 {
+                let spans = if self.include_spans {
+                    hits.iter()
+                        .filter(|hit| hit.rule == index)
+                        .map(|hit| MatchSpan {
+                            start: hit.start,
+                            len: hit.end - hit.start,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 findings.push(Finding {
                     rule: rule.name.clone(),
                     severity: rule.severity,
                     field: field.to_string(),
                     count,
+                    spans,
                 });
                 let action = if self.mode == DlpMode::Monitor {
                     DlpAction::Tag
@@ -779,6 +803,7 @@ mod tests {
             mode: DlpMode::Enforce,
             default_policy: "standard".into(),
             max_scan_bytes: 1_048_576,
+            include_spans: false,
             policies: policies.into_iter().collect(),
             sentiel: Default::default(),
         }
@@ -1222,6 +1247,35 @@ mod tests {
         assert_eq!(body["messages"][0]["content"], format!("ssn {ssn}"));
         assert_eq!(body["messages"][1]["content"], "mail [REDACTED:email]");
         assert_eq!(body["messages"][2]["content"], format!("call {phone}"));
+    }
+
+    #[test]
+    fn findings_include_offsets_only_when_configured() {
+        let mut config = policy(
+            DlpDirection::Input,
+            json!({"email": {"action": "redact", "severity": "medium"}}),
+        );
+        let email = ["ada", "@", "example.com"].concat();
+        let text = format!("mail {email}");
+        let mut body = json!({"messages": [{"role": "user", "content": text.clone()}]});
+        let default_engine = DlpEngine::compile(&config).unwrap();
+        let no_spans = default_engine
+            .inspect_request("standard", &mut body)
+            .unwrap();
+        assert!(no_spans.findings[0].spans.is_empty());
+
+        config.include_spans = true;
+        let engine = DlpEngine::compile(&config).unwrap();
+        let mut body = json!({"messages": [{"role": "user", "content": text}]});
+        let outcome = engine.inspect_request("standard", &mut body).unwrap();
+        assert_eq!(
+            outcome.findings[0].spans,
+            vec![MatchSpan {
+                start: 5,
+                len: email.len()
+            }]
+        );
+        assert!(!format!("{outcome:?}").contains(&email));
     }
 
     #[test]

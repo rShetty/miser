@@ -293,6 +293,7 @@ overlapping match from leaking its non-overlapping tail. Adjacent
 mode = "off"                  # off | monitor | enforce
 default_policy = "standard"
 max_scan_bytes = 1048576
+include_spans = false         # include byte spans (offset+len, never raw text) on findings/events
 
 [dlp.policies.standard]
 direction = "both"            # input | output | both
@@ -323,6 +324,9 @@ Field reference:
 - `default_policy`: required when mode is not `off` and when `mode = off`? The
   engine compiles policies; a missing default is rejected when enforcing.
 - `max_scan_bytes`: per-request/response scan cap; `0` rejected by admin PATCH.
+- `include_spans`: when true, each finding carries `spans: [{start, len}]` byte
+  offsets within its field (and Sentiel events include them). Off by default;
+  raw matched text is never included.
 - `policies.<name>`: `direction`, `on_match`, `rules`, optional `allowlist`.
 - `rules.<name>`: optional `action`, `severity` (default `medium`), optional
   `pattern`, optional `validate`; unknown rule with no pattern is rejected.
@@ -484,7 +488,7 @@ Miser sends the existing Sentiel ingest schema (`event_type` limited to
     "action": "redact",
     "mode": "enforce",
     "findings": [
-      { "rule": "email", "severity": "medium", "field": "messages[0].content", "count": 1 }
+      { "rule": "email", "severity": "medium", "field": "messages[0].content", "count": 1, "spans": [] }
     ],
     "key_id": "<key-id>",
     "model": null,
