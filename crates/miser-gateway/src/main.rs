@@ -1103,6 +1103,7 @@ async fn completions_inner(
             Some(&selected_route.model),
             Some(&initial_tier),
         );
+        let input_dlp_verdict = dlp_verdict;
         let first_scan = scan_response_payload(
             &state,
             &dlp_engine,
@@ -1256,12 +1257,13 @@ async fn completions_inner(
                                         settled_usage.1 += escalated_completion;
                                         output_dlp_ctx.model = Some(escalated_model.clone());
                                         output_dlp_ctx.tier = Some(format_tier(escalated_tier));
+                                        let mut retry_dlp_verdict = input_dlp_verdict;
                                         let escalated_scan = scan_response_payload(
                                             &state,
                                             &dlp_engine,
                                             &dlp_policy,
                                             &escalated_payload,
-                                            &mut dlp_verdict,
+                                            &mut retry_dlp_verdict,
                                             &output_dlp_ctx,
                                         )?;
                                         let escalated_blocked = escalated_scan.blocked;
@@ -1303,6 +1305,7 @@ async fn completions_inner(
                                                 .unwrap_or(true)
                                         {
                                             payload = escalated_payload;
+                                            dlp_verdict = retry_dlp_verdict;
                                             // The body is now the retry's, so the
                                             // response the client sees -- and the
                                             // pair both cache layers persist --
@@ -4297,6 +4300,68 @@ mod integration_tests {
             Some("mock-call-1"),
             "the body came from the second call, so its headers must too"
         );
+    }
+
+    #[tokio::test]
+    async fn dlp_reports_the_verdict_of_the_served_quality_attempt() {
+        for (initial, retry, content, escalated) in [
+            ("original reply", "block-marker", "original reply", "false"),
+            ("redact-marker", "retry reply", "retry reply", "true"),
+        ] {
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let upstream_calls = Arc::clone(&calls);
+            let upstream = Router::new().route(
+                "/chat/completions",
+                post(move |Json(request): Json<Value>| {
+                    upstream_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    async move {
+                        let content = if request["model"] == "test/trivial" {
+                            initial
+                        } else {
+                            retry
+                        };
+                        Json(json!({"choices":[{"message":{"content":content}}]}))
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let server =
+                tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+            let mut state = test_state_with("", base_url, |config| {
+                config.dlp = dlp_config(
+                    "enforce",
+                    "output",
+                    json!({"output": {
+                        "direction": "output", "rules": {
+                            "private_fixture":{"action":"block","pattern":"block-marker"},
+                            "redact_fixture":{"action":"redact","pattern":"redact-marker"}
+                        }
+                    }}),
+                );
+            });
+            state.config.quality.enabled = true;
+            state.config.quality.minimum_score = 0.99;
+            state.config.quality.escalate_on_failure = true;
+            let (status, headers, bytes) = send_raw(
+                build_router(state),
+                "POST",
+                "/v1/chat/completions",
+                None,
+                Some(user_prompt("hi")),
+            )
+            .await;
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                response_header(&headers, "x-miser-escalated"),
+                Some(escalated)
+            );
+            assert_eq!(response_header(&headers, "x-miser-dlp"), Some("clean"));
+            assert_eq!(body["choices"][0]["message"]["content"], content);
+            assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+            server.abort();
+        }
     }
 
     #[tokio::test]
