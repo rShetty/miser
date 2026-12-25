@@ -661,8 +661,9 @@ workspace MSRV; CI uses the project toolchain.
 ### Lean 4 formal verification (`formal/lean`)
 
 A dependency-free Lean 4 project models DLP policy semantics and the redaction
-span algorithm; CI builds it with `leanprover/lean-action`. See
-`formal/lean/README.md` for the full mapping. The Lean pass found and drove
+span algorithm. It pins `leanprover/[PERSON_NAME]:v4.37.1` in `lean-toolchain` and builds
+with `lake build`; CI can run the same command through `leanprover/lean-action`.
+See `formal/lean/README.md` for the full mapping. The Lean pass found and drove
 fixes for three issues:
 
 1. **Overlapping redact spans leaked tails.** The old cursor-skip algorithm
