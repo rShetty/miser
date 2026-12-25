@@ -37,7 +37,7 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     ("slack_token", r"xox[baprs]-[A-Za-z0-9-]{10,}"),
     (
         "private_key",
-        r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----",
+        r"(?s)-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----.*?-----END (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----",
     ),
     (
         "jwt",
@@ -1044,6 +1044,32 @@ mod tests {
         let mut bare = json!({"messages": [{"role": "user", "content": format!("order {bare_digits}")}]});
         let bare_outcome = engine.inspect_request("standard", &mut bare).unwrap();
         assert!(bare_outcome.is_clean(), "bare 10-digit id must not match phone");
+    }
+
+    #[test]
+    fn private_key_redacts_the_entire_pem_block() {
+        let engine = engine(
+            DlpMode::Enforce,
+            policy(
+                DlpDirection::Input,
+                json!({"private_key": {"action": "redact", "severity": "critical"}}),
+            ),
+        );
+        let pem = [
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+            "MIIEowIBAAKCAQEA7examplebodyline\n",
+            "-----END RSA PRIVATE KEY-----",
+        ]
+        .concat();
+        let mut body = json!({
+            "messages": [{"role": "user", "content": format!("key:\n{pem}\ndone")}]
+        });
+        let outcome = engine.inspect_request("standard", &mut body).unwrap();
+        assert!(outcome.changed);
+        let content = body["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(content, "key:\n[REDACTED:private_key]\ndone");
+        assert!(!content.contains("examplebodyline"));
+        assert!(!content.contains("END RSA PRIVATE KEY"));
     }
 
     #[test]

@@ -225,7 +225,7 @@ correlation, plus Miser's `entropy_secret`.
 | `aws_key` | AWS access key id | none |
 | `github_token` | `ghp_`/`gho_`/... style tokens | none |
 | `slack_token` | Slack token pattern | none |
-| `private_key` | PEM private-key header | none |
+| `private_key` | full PEM private-key block (BEGIN header through END footer) | none |
 | `jwt` | JWS compact serialization | none |
 | `entropy_secret` | generic 32+ char base64/url-safe/hex candidate | `entropy` (auto when built-in pattern used) |
 
