@@ -1,0 +1,912 @@
+//! Process-level DLP end-to-end harness.
+//!
+//! Spins up the real `miser-gateway` binary against a mock OpenAI-compatible
+//! upstream (including delayed chunked SSE) and a mock Sentiel ingestion
+//! endpoint, then drives the DLP matrix over real TCP:
+//! all modes (off/monitor/enforce), all actions (block/redact/tag/allow),
+//! input and response paths, custom regex rules, per-key policies, streaming
+//! output across SSE chunks, cache hits, async Sentiel metadata, hot policy
+//! updates, and absence of raw values from logs, metrics, errors, and events.
+
+use std::collections::VecDeque;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode, header::CONTENT_TYPE};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use bytes::Bytes;
+use futures_util::stream::unfold;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+
+const ADMIN: &str = "e2e-admin-secret";
+
+fn sample_email() -> String {
+    ["alice", "@", "example.com"].concat()
+}
+
+fn email_prefix() -> &'static str {
+    "alice@exa"
+}
+
+fn email_suffix() -> &'static str {
+    "mple.com"
+}
+
+fn sample_ssn() -> String {
+    ["123", "-", "45-6789"].concat()
+}
+
+fn sample_phone() -> String {
+    ["555", "-123", "-4567"].concat()
+}
+
+fn sample_custom() -> String {
+    ["PROJ", "-123456"].concat()
+}
+
+fn sse_content(body: &str) -> String {
+    let mut content = String::new();
+    for line in body.lines() {
+        let Some(payload) = line.strip_prefix("data:").map(str::trim) else {
+            continue;
+        };
+        if payload.is_empty() || payload == "[DONE]" {
+            continue;
+        }
+        let value: Value = serde_json::from_str(payload).expect("sse json");
+        if let Some(chunk) = value["choices"][0]["delta"]["content"].as_str() {
+            content.push_str(chunk);
+        }
+    }
+    content
+}
+
+fn chunks_to_sse_frames(chunks: &[String]) -> VecDeque<Bytes> {
+    let mut frames = VecDeque::new();
+    for (index, content) in chunks.iter().enumerate() {
+        let frame = json!({
+            "id": "chatcmpl-e2e",
+            "object": "chat.completion.chunk",
+            "choices": [{
+                "index": 0,
+                "delta": {"content": content},
+                "finish_reason": if index + 1 == chunks.len() { json!("stop") } else { Value::Null }
+            }]
+        });
+        frames.push_back(Bytes::from(format!(
+            "data: {}\n\n",
+            serde_json::to_string(&frame).unwrap()
+        )));
+    }
+    frames.push_back(Bytes::from("data: [DONE]\n\n"));
+    frames
+}
+
+fn tool_frames() -> VecDeque<Bytes> {
+    let first = json!({
+        "id": "chatcmpl-e2e",
+        "object": "chat.completion.chunk",
+        "choices": [{
+            "index": 0,
+            "delta": {"tool_calls": [{
+                "index": 0,
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "send_email", "arguments": format!("{{\"email\":\"{}", email_prefix())}
+            }]}
+        }]
+    });
+    let second = json!({
+        "id": "chatcmpl-e2e",
+        "object": "chat.completion.chunk",
+        "choices": [{
+            "index": 0,
+            "delta": {"tool_calls": [{
+                "index": 0,
+                "function": {"arguments": format!("{}\"}}", email_suffix())}
+            }]},
+            "finish_reason": "tool_calls"
+        }]
+    });
+    let mut frames = VecDeque::new();
+    frames.push_back(Bytes::from(format!("data: {first}\n\n")));
+    frames.push_back(Bytes::from(format!("data: {second}\n\n")));
+    frames.push_back(Bytes::from("data: [DONE]\n\n"));
+    frames
+}
+
+async fn upstream_chat(
+    State(state): State<Arc<UpstreamState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    state.requests.lock().await.push(body.clone());
+    let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let user = body["messages"]
+        .as_array()
+        .and_then(|messages| {
+            messages
+                .iter()
+                .rev()
+                .find_map(|message| message["content"].as_str())
+        })
+        .unwrap_or_default()
+        .to_string();
+    if stream {
+        let frames = if user.contains("STREAM_TOOL") {
+            tool_frames()
+        } else if user.contains("STREAM_SSN") {
+            chunks_to_sse_frames(&["my ssn is 123-".to_string(), "45-6789".to_string()])
+        } else if user.contains("STREAM_EMAIL") {
+            chunks_to_sse_frames(&[
+                format!("contact {}", email_prefix()),
+                format!("{} now", email_suffix()),
+            ])
+        } else if user.contains("STREAM_PHONE") {
+            chunks_to_sse_frames(&["call 555-123-".to_string(), "4567".to_string()])
+        } else if user.contains("STREAM_CUSTOM") {
+            chunks_to_sse_frames(&["code PROJ-12".to_string(), "3456".to_string()])
+        } else {
+            chunks_to_sse_frames(&["Hello".to_string(), " world".to_string()])
+        };
+        let stream = unfold((frames, true), |(mut frames, first)| async move {
+            if !first {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let frame = frames.pop_front()?;
+            Some((Ok::<_, std::io::Error>(frame), (frames, false)))
+        });
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/event-stream")
+            .body(Body::from_stream(stream))
+            .expect("stream response");
+    }
+    let content = if user.contains("OUTPUT_EMAIL") || user.contains("CACHE_EMAIL") {
+        format!("reply {}", sample_email())
+    } else if user.contains("OUTPUT_SSN") {
+        format!("the ssn is {}", sample_ssn())
+    } else if user.contains("OUTPUT_PHONE") {
+        format!("call {}", sample_phone())
+    } else if user.contains("OUTPUT_CUSTOM") {
+        format!("code {}", sample_custom())
+    } else {
+        "ok".to_string()
+    };
+    Json(json!({
+        "id": "chatcmpl-e2e",
+        "object": "chat.completion",
+        "model": "mock/model",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": content},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}
+    }))
+    .into_response()
+}
+
+#[derive(Default)]
+struct UpstreamState {
+    requests: tokio::sync::Mutex<Vec<Value>>,
+}
+
+#[derive(Default)]
+struct SentielState {
+    events: tokio::sync::Mutex<Vec<(HeaderMap, Value)>>,
+}
+
+async fn sentiel_ingest(
+    State(state): State<Arc<SentielState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    state.events.lock().await.push((headers, body));
+    Json(json!({"id": "e2e-event"}))
+}
+
+struct ChildGuard(tokio::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.start_kill();
+    }
+}
+
+struct Harness {
+    base: String,
+    client: reqwest::Client,
+    upstream: Arc<UpstreamState>,
+    sentiel: Arc<SentielState>,
+    dir: PathBuf,
+    log_path: PathBuf,
+    child: ChildGuard,
+    upstream_handle: tokio::task::JoinHandle<()>,
+    sentiel_handle: tokio::task::JoinHandle<()>,
+}
+
+impl Harness {
+    async fn start() -> Self {
+        let upstream_state = Arc::new(UpstreamState::default());
+        let upstream_app = Router::new()
+            .route("/chat/completions", post(upstream_chat))
+            .with_state(Arc::clone(&upstream_state));
+        let (upstream_addr, upstream_handle) =
+            spawn_server(upstream_app, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await;
+
+        let sentiel_state = Arc::new(SentielState::default());
+        let sentiel_app = Router::new()
+            .route("/api/events", post(sentiel_ingest))
+            .with_state(Arc::clone(&sentiel_state));
+        let (sentiel_addr, sentiel_handle) =
+            spawn_server(sentiel_app, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await;
+
+        let free = std::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .expect("reserve gateway port");
+        let gateway_port = free.local_addr().unwrap().port();
+        drop(free);
+        let loopback = Ipv4Addr::LOCALHOST.to_string();
+        let base = format!("http://{loopback}:{gateway_port}");
+
+        let dir = std::env::temp_dir().join(format!(
+            "miser_dlp_e2e_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create e2e dir");
+        let config_path = dir.join("miser.toml");
+        let config = format!(
+            r#"
+host = "{loopback}"
+port = {gateway_port}
+
+[classifier]
+mode = "heuristic"
+
+[quality]
+enabled = false
+
+[provider]
+base_url = "http://{upstream_addr}"
+api_key = "test-key"
+
+[routing]
+mode = "fixed"
+
+[cache]
+enabled = true
+max_entries = 128
+semantic_enabled = false
+
+[session]
+enabled = false
+
+[tiers.trivial]
+model = "mock/model"
+[tiers.simple]
+model = "mock/model"
+[tiers.standard]
+model = "mock/model"
+[tiers.hard]
+model = "mock/model"
+[tiers.reasoning]
+model = "mock/model"
+
+[dlp]
+mode = "enforce"
+default_policy = "standard"
+max_scan_bytes = 1048576
+
+[dlp.policies.standard]
+direction = "both"
+on_match = "redact"
+[dlp.policies.standard.rules]
+email = {{ action = "redact", severity = "medium" }}
+ssn = {{ action = "block", severity = "critical" }}
+phone = {{ action = "tag", severity = "low" }}
+custom_code = {{ action = "block", severity = "high", pattern = "PROJ-[0-9]{{6}}" }}
+
+[dlp.policies.strict]
+direction = "both"
+on_match = "block"
+[dlp.policies.strict.rules]
+email = {{ action = "block", severity = "high" }}
+ssn = {{ action = "block", severity = "critical" }}
+custom_code = {{ action = "block", severity = "high", pattern = "PROJ-[0-9]{{6}}" }}
+
+[dlp.policies.allow_only]
+direction = "both"
+on_match = "allow"
+[dlp.policies.allow_only.rules]
+email = {{ action = "allow", severity = "low" }}
+
+[dlp.policies.output_only]
+direction = "output"
+on_match = "redact"
+[dlp.policies.output_only.rules]
+email = {{ action = "redact", severity = "medium" }}
+
+[dlp.sentiel]
+enabled = true
+url = "http://{sentiel_addr}"
+token_env = "E2E_SENTIEL_TOKEN_UNSET"
+token = "ingest-secret"
+timeout_ms = 1000
+queue_capacity = 256
+"#
+        );
+        std::fs::write(&config_path, config).expect("write gateway config");
+        let log_path = dir.join("gateway.log");
+        let log = std::fs::File::create(&log_path).expect("create gateway log");
+
+        let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_miser-gateway"))
+            .arg("--config")
+            .arg(&config_path)
+            .env("MISER_ADMIN_KEY", ADMIN)
+            .env("MISER_KEYS_FILE", dir.join("keys.json"))
+            .env("MISER_USAGE_FILE", dir.join("usage.jsonl"))
+            .env("MISER_AUDIT_FILE", dir.join("audit.jsonl"))
+            .env("OPENROUTER_API_KEY", "test-key")
+            .env("RUST_LOG", "info")
+            .stdout(Stdio::from(log.try_clone().expect("clone log")))
+            .stderr(Stdio::from(log))
+            .spawn()
+            .expect("spawn gateway binary");
+        let mut child = ChildGuard(child);
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .expect("http client");
+        let health = format!("{base}/health/live");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Ok(response) = client.get(&health).send().await {
+                if response.status().is_success() {
+                    break;
+                }
+            }
+            if let Ok(Some(status)) = child.0.try_wait() {
+                panic!(
+                    "gateway exited early with {status}; log:\n{}",
+                    std::fs::read_to_string(&log_path).unwrap_or_default()
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "gateway did not become healthy; log:\n{}",
+                std::fs::read_to_string(&log_path).unwrap_or_default()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        Self {
+            base,
+            client,
+            upstream: upstream_state,
+            sentiel: sentiel_state,
+            dir,
+            log_path,
+            child,
+            upstream_handle,
+            sentiel_handle,
+        }
+    }
+
+    async fn create_key(&self, policy: Option<&str>) -> String {
+        let mut body = json!({"owner": "e2e", "client": "e2e"});
+        if let Some(policy) = policy {
+            body["dlp_policy"] = json!(policy);
+        }
+        let response = self
+            .client
+            .post(format!("{}/admin/keys", self.base))
+            .bearer_auth(ADMIN)
+            .json(&body)
+            .send()
+            .await
+            .expect("create key request");
+        let status = response.status();
+        let value: Value = response.json().await.expect("create key json");
+        assert_eq!(status, StatusCode::OK, "create key failed: {value}");
+        value["key"].as_str().expect("raw key").to_string()
+    }
+
+    async fn chat(&self, key: &str, prompt: &str, stream: bool) -> reqwest::Response {
+        let body = json!({
+            "model": "auto",
+            "stream": stream,
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": prompt}]
+        });
+        self.client
+            .post(format!("{}/v1/chat/completions", self.base))
+            .bearer_auth(key)
+            .json(&body)
+            .send()
+            .await
+            .expect("chat request")
+    }
+
+    async fn patch_dlp(&self, body: Value) {
+        let response = self
+            .client
+            .patch(format!("{}/admin/dlp", self.base))
+            .bearer_auth(ADMIN)
+            .json(&body)
+            .send()
+            .await
+            .expect("patch dlp");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "patch dlp failed: {}",
+            response.text().await.unwrap_or_default()
+        );
+    }
+
+    async fn admin_json(&self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        let url = format!("{}{path}", self.base);
+        let request = match method {
+            "GET" => self.client.get(url).bearer_auth(ADMIN),
+            "POST" => self.client.post(url).bearer_auth(ADMIN).json(&body),
+            "PUT" => self.client.put(url).bearer_auth(ADMIN).json(&body),
+            other => panic!("unsupported method {other}"),
+        };
+        let response = request.send().await.expect("admin request");
+        let status = response.status();
+        let value = response.json::<Value>().await.unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    async fn upstream_count(&self) -> usize {
+        self.upstream.requests.lock().await.len()
+    }
+
+    async fn last_upstream_content(&self) -> String {
+        let requests = self.upstream.requests.lock().await;
+        requests
+            .last()
+            .and_then(|request| request["messages"][0]["content"].as_str())
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    async fn sentiel_events(&self) -> Vec<(HeaderMap, Value)> {
+        self.sentiel.events.lock().await.clone()
+    }
+
+    async fn wait_for_sentiel(&self, mut predicate: impl FnMut(&[(HeaderMap, Value)]) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let events = self.sentiel_events().await;
+            if predicate(&events) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Sentiel events; got {events:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn wait_for_sentiel_stable(&self) {
+        let mut last = self.sentiel_events().await.len();
+        loop {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let current = self.sentiel_events().await.len();
+            if current == last {
+                return;
+            }
+            last = current;
+        }
+    }
+
+    async fn shutdown(mut self) -> String {
+        let _ = self.child.0.kill().await;
+        let _ = self.child.0.wait().await;
+        self.upstream_handle.abort();
+        self.sentiel_handle.abort();
+        let log = std::fs::read_to_string(&self.log_path).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&self.dir);
+        log
+    }
+}
+
+async fn spawn_server(app: Router, addr: SocketAddr) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind(addr).await.expect("bind mock server");
+    let address = listener.local_addr().expect("mock local addr");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (address, handle)
+}
+
+fn header<'a>(response: &'a reqwest::Response, name: &str) -> Option<&'a str> {
+    response.headers().get(name).and_then(|v| v.to_str().ok())
+}
+
+#[tokio::test]
+async fn dlp_full_matrix_end_to_end() {
+    let harness = Harness::start().await;
+    let standard = harness.create_key(Some("standard")).await;
+    let strict = harness.create_key(Some("strict")).await;
+    let allow_only = harness.create_key(Some("allow_only")).await;
+    let output_only = harness.create_key(Some("output_only")).await;
+    let email = sample_email();
+    let ssn = sample_ssn();
+    let phone = sample_phone();
+    let custom = sample_custom();
+
+    // --- INPUT: enforce block/redact/tag/custom/per-key ---
+    let before = harness.upstream_count().await;
+    let response = harness
+        .chat(&standard, &format!("plain {ssn}"), false)
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(header(&response, "x-miser-dlp"), Some("blocked"));
+    let body = response.text().await.unwrap();
+    assert!(body.contains("dlp_blocked"), "{body}");
+    assert!(!body.contains(&ssn), "raw SSN leaked: {body}");
+    assert_eq!(harness.upstream_count().await, before);
+
+    let prompt = format!("please contact {email}");
+    let response = harness.chat(&standard, &prompt, false).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header(&response, "x-miser-dlp"), Some("redacted"));
+    let _ = response.text().await.unwrap();
+    assert_eq!(
+        harness.last_upstream_content().await,
+        "please contact [REDACTED:email]"
+    );
+
+    let response = harness
+        .chat(&standard, &format!("call {phone}"), false)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header(&response, "x-miser-dlp"), Some("tagged"));
+    let _ = response.text().await.unwrap();
+    assert_eq!(
+        harness.last_upstream_content().await,
+        format!("call {phone}")
+    );
+
+    let before = harness.upstream_count().await;
+    let response = harness
+        .chat(&standard, &format!("ticket {custom}"), false)
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("dlp_blocked"), "{body}");
+    assert!(!body.contains(&custom), "custom code leaked: {body}");
+    assert_eq!(harness.upstream_count().await, before);
+
+    let before = harness.upstream_count().await;
+    let response = harness
+        .chat(&strict, &format!("strict {email}"), false)
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("dlp_blocked"), "{body}");
+    assert!(!body.contains(&email));
+    assert_eq!(harness.upstream_count().await, before);
+
+    let response = harness
+        .chat(&allow_only, &format!("allow contact {email}"), false)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.text().await.unwrap();
+    assert_eq!(
+        harness.last_upstream_content().await,
+        format!("allow contact {email}")
+    );
+
+    let response = harness
+        .chat(&output_only, &format!("output-only contact {email}"), false)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header(&response, "x-miser-dlp"), Some("clean"));
+    let _ = response.text().await.unwrap();
+    assert_eq!(
+        harness.last_upstream_content().await,
+        format!("output-only contact {email}")
+    );
+
+    // --- RESPONSE: non-streaming enforce block/redact/tag/allow/custom/per-key ---
+    let response = harness.chat(&standard, "OUTPUT_EMAIL", false).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header(&response, "x-miser-dlp"), Some("redacted"));
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        "reply [REDACTED:email]"
+    );
+    assert!(!body.to_string().contains(&email));
+
+    let response = harness.chat(&standard, "OUTPUT_SSN", false).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(header(&response, "x-miser-dlp"), Some("blocked"));
+    let body = response.text().await.unwrap();
+    assert!(body.contains("dlp_blocked_output"), "{body}");
+    assert!(!body.contains(&ssn), "raw SSN leaked: {body}");
+
+    let response = harness.chat(&standard, "OUTPUT_PHONE", false).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header(&response, "x-miser-dlp"), Some("tagged"));
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        format!("call {phone}")
+    );
+
+    let response = harness.chat(&standard, "OUTPUT_CUSTOM", false).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("dlp_blocked_output"), "{body}");
+    assert!(!body.contains(&custom), "raw custom code leaked: {body}");
+
+    let response = harness.chat(&standard, "OUTPUT_CLEAN", false).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header(&response, "x-miser-dlp"), Some("clean"));
+    let _ = response.text().await.unwrap();
+
+    let response = harness.chat(&strict, "strict OUTPUT_EMAIL", false).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("dlp_blocked_output"), "{body}");
+    assert!(!body.contains(&email));
+
+    let response = harness
+        .chat(&output_only, "output-only OUTPUT_EMAIL", false)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header(&response, "x-miser-dlp"), Some("redacted"));
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        "reply [REDACTED:email]"
+    );
+    assert!(!body.to_string().contains(&email));
+
+    let response = harness.chat(&allow_only, "allow OUTPUT_EMAIL", false).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        format!("reply {email}")
+    );
+
+    // --- RESPONSE: streaming output across chunk boundaries ---
+    let response = harness.chat(&standard, "STREAM_EMAIL", true).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header(&response, "x-miser-dlp"), Some("redacted"));
+    assert_eq!(header(&response, "content-type"), Some("text/event-stream"));
+    let body = response.text().await.unwrap();
+    assert!(body.contains("[REDACTED:email]"), "{body}");
+    assert!(!body.contains(&email), "raw email leaked in SSE: {body}");
+    assert!(body.contains("[DONE]"), "{body}");
+    assert_eq!(sse_content(&body), "contact [REDACTED:email] now");
+
+    let response = harness.chat(&standard, "STREAM_SSN", true).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(header(&response, "x-miser-dlp"), Some("blocked"));
+    let body = response.text().await.unwrap();
+    assert!(body.contains("dlp_blocked_output"), "{body}");
+    assert!(!body.contains(&ssn), "raw SSN leaked: {body}");
+
+    let response = harness.chat(&standard, "STREAM_PHONE", true).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header(&response, "x-miser-dlp"), Some("tagged"));
+    let body = response.text().await.unwrap();
+    assert_eq!(sse_content(&body), format!("call {phone}"));
+
+    let response = harness.chat(&standard, "STREAM_CUSTOM", true).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("dlp_blocked_output"), "{body}");
+    assert!(!body.contains(&custom));
+
+    let response = harness.chat(&strict, "strict STREAM_EMAIL", true).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("dlp_blocked_output"), "{body}");
+    assert!(!body.contains(&email));
+
+    let response = harness.chat(&standard, "STREAM_TOOL", true).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header(&response, "x-miser-dlp"), Some("redacted"));
+    let body = response.text().await.unwrap();
+    assert!(body.contains("[REDACTED:email]"), "{body}");
+    assert!(
+        !body.contains(&email),
+        "raw email leaked in tool SSE: {body}"
+    );
+
+    // --- CACHE: sanitized responses only; cache hits stay sanitized ---
+    let before = harness.upstream_count().await;
+    let response = harness.chat(&standard, "CACHE_EMAIL", false).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        "reply [REDACTED:email]"
+    );
+    let response = harness.chat(&standard, "CACHE_EMAIL", false).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header(&response, "x-miser-cache"), Some("hit-exact"));
+    let body = response.text().await.unwrap();
+    assert!(
+        !body.contains(&email),
+        "raw email leaked from cache: {body}"
+    );
+    assert!(body.contains("[REDACTED:email]"), "{body}");
+    assert_eq!(harness.upstream_count().await, before + 1);
+
+    // --- SENTIEL: metadata-only events for input and output phases ---
+    harness
+        .wait_for_sentiel(|events| {
+            let has_input = events.iter().any(|(_, event)| {
+                event["data"]["phase"] == "input" && event["data"]["findings"][0]["rule"] == "email"
+            });
+            let has_output = events.iter().any(|(_, event)| {
+                event["data"]["phase"] == "output"
+                    && event["data"]["findings"][0]["rule"] == "email"
+            });
+            has_input && has_output
+        })
+        .await;
+
+    // --- MODES: monitor detects/tags without mutating input or response ---
+    harness.patch_dlp(json!({"mode": "monitor"})).await;
+    let response = harness
+        .chat(&standard, &format!("monitor plain {ssn}"), false)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header(&response, "x-miser-dlp"), Some("tagged"));
+    let _ = response.text().await.unwrap();
+    assert_eq!(
+        harness.last_upstream_content().await,
+        format!("monitor plain {ssn}")
+    );
+
+    let response = harness.chat(&standard, "monitor OUTPUT_SSN", false).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header(&response, "x-miser-dlp"), Some("tagged"));
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        format!("the ssn is {ssn}")
+    );
+
+    let response = harness.chat(&standard, "monitor STREAM_SSN", true).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header(&response, "x-miser-dlp"), Some("tagged"));
+    let body = response.text().await.unwrap();
+    assert_eq!(sse_content(&body), format!("my ssn is {ssn}"));
+
+    harness
+        .wait_for_sentiel(|events| {
+            events
+                .iter()
+                .any(|(_, event)| event["data"]["verdict"] == "tagged")
+        })
+        .await;
+
+    // --- MODES: off is a true bypass (no mutation, no header, no new events) ---
+    harness.wait_for_sentiel_stable().await;
+    let events_before_off = harness.sentiel_events().await.len();
+    harness.patch_dlp(json!({"mode": "off"})).await;
+    let response = harness
+        .chat(&standard, &format!("off plain {ssn}"), false)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header(&response, "x-miser-dlp"), None);
+    let _ = response.text().await.unwrap();
+    assert_eq!(
+        harness.last_upstream_content().await,
+        format!("off plain {ssn}")
+    );
+
+    let response = harness.chat(&standard, "off OUTPUT_SSN", false).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header(&response, "x-miser-dlp"), None);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        format!("the ssn is {ssn}")
+    );
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        harness.sentiel_events().await.len(),
+        events_before_off,
+        "off mode must not emit findings"
+    );
+
+    // --- ADMIN hot policy update over real HTTP ---
+    harness.patch_dlp(json!({"mode": "enforce"})).await;
+    let (status, updated) = harness
+        .admin_json(
+            "PUT",
+            "/admin/dlp/policies/custom",
+            json!({
+                "direction": "input",
+                "on_match": "block",
+                "rules": {"email": {"action": "block", "severity": "high"}}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    let response = harness
+        .client
+        .patch(format!("{}/admin/dlp", harness.base))
+        .bearer_auth(ADMIN)
+        .json(&json!({"default_policy": "custom"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let default_key = harness.create_key(None).await;
+    let before = harness.upstream_count().await;
+    let response = harness
+        .chat(&default_key, &format!("mail {email}"), false)
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(harness.upstream_count().await, before);
+
+    // --- No raw values in metrics or gateway logs ---
+    let metrics = harness
+        .client
+        .get(format!("{}/metrics", harness.base))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for forbidden in [&email, &ssn, &phone, &custom] {
+        assert!(!metrics.contains(forbidden), "raw value in metrics");
+    }
+
+    let events = harness.sentiel_events().await;
+    for (headers, event) in &events {
+        assert_eq!(
+            headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer ingest-secret")
+        );
+        assert_eq!(event["source"], "miser");
+        assert_eq!(event["event_type"], "llm_cost");
+        assert_eq!(event["data"]["kind"], "dlp_finding");
+        let serialized = event.to_string();
+        for forbidden in [&email, &ssn, &phone, &custom] {
+            assert!(
+                !serialized.contains(forbidden),
+                "raw value in Sentiel event: {serialized}"
+            );
+        }
+        assert!(
+            !serialized.contains("[REDACTED"),
+            "placeholder in Sentiel event: {serialized}"
+        );
+    }
+
+    let log = harness.shutdown().await;
+    for forbidden in [&email, &ssn, &phone, &custom] {
+        assert!(
+            !log.contains(forbidden),
+            "raw value leaked into gateway log"
+        );
+    }
+}

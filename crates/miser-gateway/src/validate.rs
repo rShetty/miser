@@ -23,6 +23,9 @@ pub fn validate_config(config: &GatewayConfig) -> Result<(), String> {
     if let Err(message) = miser_dlp::DlpEngine::compile(&config.dlp) {
         errors.push(message);
     }
+    if config.dlp.sentiel.enabled && config.dlp.sentiel.url.trim().is_empty() {
+        errors.push("dlp.sentiel.url must not be empty when dlp.sentiel.enabled is true".into());
+    }
 
     if config.tiers.is_empty() {
         errors.push("no tiers configured".to_string());

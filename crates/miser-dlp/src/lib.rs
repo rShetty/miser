@@ -14,6 +14,8 @@ use miser_types::{
 use regex::Regex;
 use serde_json::Value;
 
+pub mod stream;
+
 /// Built-in detectors, kept in lockstep with Sentiel's `load_default_patterns`.
 const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     ("email", r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}"),
@@ -41,6 +43,7 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
 pub enum DlpError {
     UnknownPolicy(String),
     TooLarge,
+    MalformedStream,
 }
 
 impl fmt::Display for DlpError {
@@ -48,6 +51,9 @@ impl fmt::Display for DlpError {
         match self {
             DlpError::UnknownPolicy(name) => write!(f, "unknown DLP policy '{name}'"),
             DlpError::TooLarge => write!(f, "content exceeds the DLP scan limit"),
+            DlpError::MalformedStream => {
+                write!(f, "streaming response could not be scanned by DLP")
+            }
         }
     }
 }
@@ -199,6 +205,10 @@ impl DlpEngine {
         &self.default_policy
     }
 
+    pub fn max_scan_bytes(&self) -> usize {
+        self.max_scan_bytes
+    }
+
     pub fn policy_exists(&self, name: &str) -> bool {
         self.policies.contains_key(name)
     }
@@ -219,6 +229,47 @@ impl DlpEngine {
 
     pub fn inspect_response(&self, policy: &str, body: &mut Value) -> Result<Outcome, DlpError> {
         self.inspect(policy, body, DlpDirection::Output)
+    }
+
+    /// Scan one free-form text field. Used by the SSE streaming scanner,
+    /// which reassembles delta content across chunks before applying the
+    /// same policy rules as the non-streaming body walker.
+    pub fn inspect_text(
+        &self,
+        policy_name: &str,
+        direction: DlpDirection,
+        field: &str,
+        text: &mut String,
+    ) -> Result<Outcome, DlpError> {
+        if self.mode == DlpMode::Off {
+            return Ok(Outcome::default());
+        }
+        let policy = self
+            .policies
+            .get(policy_name)
+            .ok_or_else(|| DlpError::UnknownPolicy(policy_name.to_string()))?;
+        let applies = policy.direction == DlpDirection::Both || policy.direction == direction;
+        if !applies || policy.rules.is_empty() {
+            return Ok(Outcome::default());
+        }
+        let mut findings = Vec::new();
+        let mut overall = DlpAction::Allow;
+        let mut changed = false;
+        let mut scanned = 0usize;
+        self.process_field(
+            policy,
+            field,
+            text,
+            &mut findings,
+            &mut overall,
+            &mut changed,
+            &mut scanned,
+        )?;
+        Ok(Outcome {
+            action: overall,
+            findings,
+            changed,
+        })
     }
 
     fn inspect(
@@ -516,6 +567,7 @@ mod tests {
             default_policy: "standard".into(),
             max_scan_bytes: 1_048_576,
             policies: policies.into_iter().collect(),
+            sentiel: Default::default(),
         }
     }
 
