@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use miser_types::DlpDirection;
+use miser_types::{DlpDirection, DlpMode};
 use serde_json::Value;
 
 use super::{DlpEngine, DlpError, Outcome};
@@ -23,6 +23,13 @@ pub struct StreamScan {
     pub body: Vec<u8>,
     pub outcome: Outcome,
     pub blocked: bool,
+}
+
+pub fn is_sse_content_type(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
 /// Scan an output body, choosing the SSE path for `text/event-stream` and the
@@ -40,10 +47,7 @@ pub fn scan_output_body(
             blocked: false,
         });
     }
-    if content_type
-        .to_ascii_lowercase()
-        .contains("text/event-stream")
-    {
+    if is_sse_content_type(content_type) {
         scan_sse_body(engine, policy, body)
     } else {
         scan_json_body(engine, policy, body)
@@ -66,6 +70,9 @@ pub fn scan_json_body(
         });
     }
     let mut value: Value = serde_json::from_slice(body).map_err(|_| DlpError::MalformedStream)?;
+    if engine.mode() == DlpMode::Enforce && engine.has_output_rules(policy) && !value.is_object() {
+        return Err(DlpError::MalformedStream);
+    }
     let outcome = engine.inspect_response(policy, &mut value)?;
     if outcome.is_blocked() {
         return Ok(StreamScan {
@@ -96,8 +103,8 @@ struct Frame {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum GroupKey {
-    DeltaField { choice: usize, field: String },
-    ToolArguments { choice: usize, tool_index: usize },
+    DeltaField { choice: u64, field: String },
+    ToolArguments { choice: u64, tool_index: u64 },
 }
 
 #[derive(Debug, Clone)]
@@ -119,26 +126,31 @@ struct Group {
     segments: Vec<Segment>,
 }
 
-fn parse_frames(text: &str) -> Result<Vec<Frame>, DlpError> {
+fn parse_frames(text: &str, enforce: bool) -> Result<Vec<Frame>, DlpError> {
+    let mut rest = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut frames = Vec::new();
-    let mut lines: Vec<String> = Vec::new();
-    for raw_line in text.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    let mut lines = Vec::new();
+    while let Some(end) = rest.find(['\r', '\n']) {
+        let (line, ending) = rest.split_at(end);
+        rest = if let Some(next) = ending.strip_prefix("\r\n") {
+            next
+        } else {
+            &ending[1..]
+        };
         if line.is_empty() {
             if !lines.is_empty() {
-                frames.push(build_frame(std::mem::take(&mut lines))?);
+                frames.push(build_frame(std::mem::take(&mut lines), enforce)?);
             }
         } else {
             lines.push(line.to_string());
         }
     }
-    if !lines.is_empty() {
-        frames.push(build_frame(lines)?);
-    }
+    // SSE requires a blank line to dispatch pending data. Replaying a
+    // truncated tail with a new terminator would change what a client sees.
     Ok(frames)
 }
 
-fn build_frame(lines: Vec<String>) -> Result<Frame, DlpError> {
+fn build_frame(lines: Vec<String>, enforce: bool) -> Result<Frame, DlpError> {
     let mut data_lines = Vec::new();
     for line in &lines {
         if let Some(value) = line.strip_prefix("data:") {
@@ -164,6 +176,9 @@ fn build_frame(lines: Vec<String>) -> Result<Frame, DlpError> {
         });
     }
     let value: Value = serde_json::from_str(&payload).map_err(|_| DlpError::MalformedStream)?;
+    if enforce && !value.is_object() {
+        return Err(DlpError::MalformedStream);
+    }
     Ok(Frame {
         lines,
         value: Some(value),
@@ -187,7 +202,8 @@ pub fn scan_sse_body(
         });
     }
     let text = std::str::from_utf8(body).map_err(|_| DlpError::MalformedStream)?;
-    let mut frames = parse_frames(text)?;
+    let enforce = engine.mode() == DlpMode::Enforce && engine.has_output_rules(policy);
+    let mut frames = parse_frames(text, enforce)?;
     let max_bytes = engine.max_scan_bytes();
     let mut scanned = 0usize;
     let mut groups: BTreeMap<GroupKey, Group> = BTreeMap::new();
@@ -199,9 +215,13 @@ pub fn scan_sse_body(
         let Some(choices) = value.get("choices").and_then(Value::as_array) else {
             continue;
         };
-        for (choice_index, choice) in choices.iter().enumerate() {
+        for (choice_pos, choice) in choices.iter().enumerate() {
             let Some(delta) = choice.get("delta") else {
                 continue;
+            };
+            let choice_index = match choice.get("index") {
+                Some(index) => index.as_u64().ok_or(DlpError::MalformedStream)?,
+                None => choice_pos as u64,
             };
             for field in ["content", "reasoning", "reasoning_content", "refusal"] {
                 if let Some(Value::String(chunk)) = delta.get(field) {
@@ -224,7 +244,7 @@ pub fn scan_sse_body(
                     group.text.push_str(chunk);
                     group.segments.push(Segment {
                         frame: frame_index,
-                        choice: choice_index,
+                        choice: choice_pos,
                         loc: SegmentLoc::DeltaField(field.to_string()),
                     });
                 }
@@ -243,11 +263,10 @@ pub fn scan_sse_body(
                     if scanned > max_bytes {
                         return Err(DlpError::TooLarge);
                     }
-                    let tool_index = call
-                        .get("index")
-                        .and_then(Value::as_u64)
-                        .map(|index| index as usize)
-                        .unwrap_or(tool_pos);
+                    let tool_index = match call.get("index") {
+                        Some(index) => index.as_u64().ok_or(DlpError::MalformedStream)?,
+                        None => tool_pos as u64,
+                    };
                     let key = GroupKey::ToolArguments {
                         choice: choice_index,
                         tool_index,
@@ -262,7 +281,7 @@ pub fn scan_sse_body(
                     group.text.push_str(arguments);
                     group.segments.push(Segment {
                         frame: frame_index,
-                        choice: choice_index,
+                        choice: choice_pos,
                         loc: SegmentLoc::ToolArguments { tool_pos },
                     });
                 }
@@ -537,6 +556,94 @@ mod tests {
             }
         }
         assert_eq!(args, "{\"email\":\"[REDACTED:email]\"}");
+    }
+
+    #[test]
+    fn dispatches_mixed_line_endings_and_never_completes_a_truncated_event() {
+        let engine = engine(
+            DlpMode::Enforce,
+            json!({"fixture": {"pattern": "review-marker"}}),
+        );
+        let event = chunk("review-marker");
+        let (first, second) = event.split_at(1);
+        let tail = chunk("unterminated");
+        let body = format!("\u{feff}: comment\r\ndata: {first}\rdata: {second}\n\rdata: {tail}\n");
+        let scan = scan_sse_body(&engine, "standard", body.as_bytes()).unwrap();
+        let rendered = String::from_utf8(scan.body).unwrap();
+        assert_eq!(content_of(&rendered), "[REDACTED:fixture]");
+        assert!(rendered.starts_with(": comment\n"));
+        assert!(!rendered.contains("unterminated"));
+    }
+
+    #[test]
+    fn interleaved_choices_keep_content_and_arguments_in_the_right_choice() {
+        let engine = engine(
+            DlpMode::Enforce,
+            json!({"fixture": {"pattern": "review-marker"}}),
+        );
+        let frames = [
+            json!({"choices":[{"index":7,"delta":{"content":"review-","tool_calls":[{"index":1,"function":{"arguments":"review-"}}]}}]}),
+            json!({"choices":[{"index":3,"delta":{"content":"other choice","tool_calls":[{"index":1,"function":{"arguments":"other arguments"}}]}}]}),
+            json!({"choices":[{"index":3,"delta":{}},{"index":7,"delta":{"content":"marker","tool_calls":[{"index":1,"function":{"arguments":"marker"}}]}}]}),
+        ];
+        use std::fmt::Write as _;
+        let mut body = String::new();
+        for frame in &frames {
+            writeln!(body, "data: {frame}\n").unwrap();
+        }
+        let scan = scan_sse_body(&engine, "standard", body.as_bytes()).unwrap();
+        let mut choices = BTreeMap::<u64, (String, String)>::new();
+        for line in std::str::from_utf8(&scan.body)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+        {
+            let frame: Value = serde_json::from_str(line).unwrap();
+            for choice in frame["choices"].as_array().unwrap() {
+                let parts = choices
+                    .entry(choice["index"].as_u64().unwrap())
+                    .or_default();
+                parts
+                    .0
+                    .push_str(choice["delta"]["content"].as_str().unwrap_or_default());
+                parts.1.push_str(
+                    choice
+                        .pointer("/delta/tool_calls/0/function/arguments")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                );
+            }
+        }
+        assert_eq!(
+            choices[&7],
+            ("[REDACTED:fixture]".into(), "[REDACTED:fixture]".into())
+        );
+        assert_eq!(
+            choices[&3],
+            ("other choice".into(), "other arguments".into())
+        );
+    }
+
+    #[test]
+    fn output_enforcement_rejects_non_object_payloads_in_both_formats() {
+        for (kind, body) in [
+            ("application/json", b"[]".as_slice()),
+            ("text/event-stream", b"data: []\n\n".as_slice()),
+        ] {
+            let config = json!({"fixture": {"pattern": "review-marker"}});
+            let enforcing = engine(DlpMode::Enforce, config.clone());
+            let monitoring = engine(DlpMode::Monitor, config);
+            assert_eq!(
+                scan_output_body(&enforcing, "standard", kind, body),
+                Err(DlpError::MalformedStream)
+            );
+            assert_eq!(
+                scan_output_body(&monitoring, "standard", kind, body)
+                    .unwrap()
+                    .body,
+                body
+            );
+        }
     }
 
     #[test]
