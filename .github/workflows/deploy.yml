@@ -97,9 +97,10 @@ jobs:
         uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1
         env:
           MISER_DEPLOY_SHA: ${{ github.sha }}
+          MISER_DLP_MODE: ${{ vars.MISER_DLP_MODE }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         with:
-          envs: MISER_DEPLOY_SHA,OPENROUTER_API_KEY
+          envs: MISER_DEPLOY_SHA,MISER_DLP_MODE,OPENROUTER_API_KEY
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
@@ -116,6 +117,24 @@ jobs:
             cd /opt/miser
             git fetch origin "$MISER_DEPLOY_SHA"
             git switch --detach "$MISER_DEPLOY_SHA"
+
+            # Apply the production-only mode without changing the shipped default.
+            config_source=config/miser.toml
+            case "${MISER_DLP_MODE:-}" in
+              '') ;;
+              off|monitor|enforce)
+                config_source=$(mktemp)
+                trap 'rm -f "$config_source"' EXIT
+                awk -v mode="$MISER_DLP_MODE" '
+                  /^[[:space:]]*\[/ { dlp = ($0 ~ /^[[:space:]]*\[dlp\][[:space:]]*(#.*)?$/) }
+                  dlp && /^[[:space:]]*mode[[:space:]]*=/ { $0 = "mode = \"" mode "\""; count++ }
+                  { print }
+                  END { if (count != 1) exit 1 }
+                ' config/miser.toml > "$config_source"
+                chmod 0644 "$config_source"
+                ;;
+              *) echo 'MISER_DLP_MODE must be off, monitor, or enforce.' >&2; exit 1 ;;
+            esac
 
             # Build the tested revision before touching the installed service.
             source "$HOME/.cargo/env"
@@ -134,8 +153,8 @@ jobs:
             grep -q "^MISER_KEYS_FILE=" /etc/miser/miser.env || echo "MISER_KEYS_FILE=/var/lib/miser/keys.json" >> /etc/miser/miser.env
             chmod 600 /etc/miser/miser.env
 
-            # Copy config
-            cp config/miser.toml /etc/miser/miser.toml
+            # Copy the tested revision's config with the production mode.
+            cp "$config_source" /etc/miser/miser.toml
 
             # Install binaries
             install -m 755 target/release/miser-gateway /usr/local/bin/miser-gateway

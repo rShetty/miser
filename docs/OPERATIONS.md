@@ -91,6 +91,11 @@ Required GitHub secrets:
 - `TS_OAUTH_SECRET`
 - `OPENROUTER_API_KEY`
 
+Optional production environment variable in GitHub Actions: `MISER_DLP_MODE`
+(`off`, `monitor`, or `enforce`). It overrides only `[dlp].mode` in the
+installed config. Set it when changing the live mode so later deployments
+preserve the production choice without changing the shipped defaults.
+
 ## Failure diagnosis
 
 ### Production deployment fails before SSH
