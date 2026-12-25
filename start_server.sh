@@ -3,8 +3,14 @@
 # Miser Gateway Startup Script
 set -e
 
-# Change to the project directory
-cd "$(dirname "$0")"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+cd "$SCRIPT_DIR"
+. "$SCRIPT_DIR/scripts/local_gateway.sh"
+
+if [ -f "$GATEWAY_PID_FILE" ] && read_gateway_pid; then
+    echo "Miser gateway is already running (PID: $pid)" >&2
+    exit 1
+fi
 
 # Load environment variables.
 #
@@ -38,39 +44,20 @@ if [ ! -f "$MISER_KEYS_FILE" ]; then
   exit 1
 fi
 
-# Build the project if needed
-if [ ! -f target/release/miser-gateway ]; then
-    echo "Building miser-gateway..."
-    cargo build --release
-fi
+# Let Cargo detect stale sources; an existing binary need not be current.
+cargo build --release --locked -p miser-gateway --target-dir "$SCRIPT_DIR/target"
 
-# Check if server is already running
-if lsof -Pi :8787 -sTCP:LISTEN -t >/dev/null 2>&1; then
-    echo "Miser gateway is already running on port 8787"
-    exit 1
-fi
-
-# Start the server in the background
-echo "Starting Miser gateway on port 8787..."
-nohup ./target/release/miser-gateway --config config/miser.toml > server.log 2>&1 &
-
-# Store the PID
-echo $! > server.pid
-
-# Wait a moment to check if it started successfully
+nohup "$GATEWAY_BIN" --config config/miser.toml >> "$SCRIPT_DIR/server.log" 2>&1 &
+pid=$!
+printf '%s\n' "$pid" > "$GATEWAY_PID_FILE"
 sleep 2
 
-if kill -0 $(cat server.pid) 2>/dev/null; then
-    echo "Miser gateway started successfully (PID: $(cat server.pid))"
-    echo "  Logs:  tail -f server.log"
-    echo "  Stop:  kill $(cat server.pid) && rm server.pid"
-    echo "  Check: curl http://localhost:8787/health/live"
+if is_gateway_pid "$pid"; then
+    echo "Miser gateway is running (PID: $pid)"
+    echo "  Use ./opencode2 logs to follow its output and ./opencode2 stop to stop it."
+    echo "  Default health endpoint: $GATEWAY_HEALTH_URL"
 else
-    echo "Failed to start Miser gateway"
-    if [ -f server.log ]; then
-        echo "Last few log lines:"
-        tail -10 server.log
-    fi
-    rm -f server.pid
+    echo "Miser gateway did not stay running; see server.log." >&2
+    rm -f "$GATEWAY_PID_FILE"
     exit 1
 fi

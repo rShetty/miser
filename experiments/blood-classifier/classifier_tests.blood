@@ -88,7 +88,7 @@ test "full envelope heuristic classifies through the FFI core" {
 }
 
 test "request envelope reads parts, tools and tool history" {
-    let env = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]},{\"role\":\"assistant\",\"tool_calls\":[{}]},{\"role\":\"tool\",\"content\":\"ok\"}],\"tools\":[{\"function\":{\"name\":\"run_shell\"}}],\"response_format\":{\"type\":\"json_object\"}}"
+    let env = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{}]},{\"role\":\"tool\",\"content\":\"ok\"}],\"tools\":[{\"function\":{\"name\":\"run_shell\"}}],\"response_format\":{\"type\":\"json_object\"}}"
     let root = std.json.Cursor.new(std.bytes.of_str(env))
     let req = parse_request(root)?
     assert req.text.starts_with("hello")
@@ -97,6 +97,13 @@ test "request envelope reads parts, tools and tool history" {
     assert req.tools_present
     assert req.agentic_tools
     assert req.structured_output
+}
+
+test "an empty tool call array is not tool history" {
+    let env = r#"{"messages":[{"role":"assistant","tool_calls":[]},{"role":"user","content":"hello"}]}"#
+    let root = std.json.Cursor.new(std.bytes.of_str(env))
+    let req = parse_request(root)?
+    assert !req.tool_history
 }
 
 test "override through the envelope beats heuristic" {
@@ -135,11 +142,41 @@ test "jev mode uses confidence and escalates on the security screen" {
     }
 }
 
-test "jev confidence falls back to probabilities and refuses when configured" {
+test "jev refuses even when the independent tier answer is absent" {
     provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on_post("/evaluate", 200, r#"{"answers":{"tier":{"choice":"simple","probabilities":{"simple":0.77}},"security":{"noul":0.95}},"model":"jev-1"}"#)
+        http.ClientStubCtrl.on_post("/evaluate", 200, r#"{"answers":{"security":{"noul":0.95}},"model":"jev-1"}"#)
         let env = "{\"config\":{\"mode\":\"jev\",\"jev\":{\"enabled\":true,\"model\":\"jev-latest\",\"base_url\":\"https://stub.local\",\"api_key\":\"k\"},\"security\":{\"enabled\":true,\"threshold\":0.5,\"on_detect\":\"refuse\"}},\"request\":{\"model\":\"x\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}}"
         let r = classify_core(std.bytes.of_str(env))
         assert r.code == -2
+    }
+}
+
+test "cascade refuses when the independent verifier answer is malformed" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/evaluate", 200, r#"{"answers":{"tier_is_right":{"noul":"invalid"},"security":{"noul":0.5}}}"#)
+        let env = r#"{"config":{"mode":"heuristic","jev":{"enabled":true,"model":"stub","base_url":"https://stub.local","api_key":"test-key"},"cascade":{"enabled":true,"verify_below":1.0},"security":{"enabled":true,"threshold":0.5,"on_detect":"refuse"}},"request":{"messages":[{"role":"user","content":"hello"}]}}"#
+        let r = classify_core(std.bytes.of_str(env))
+        assert r.code == -2
+    }
+}
+
+test "cascade security escalation survives a verifier agreement" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/evaluate", 200, r#"{"model":"stub","answers":{"tier_is_right":{"noul":0.95},"security":{"noul":0.9}},"usage":{"input_tokens":10,"output_tokens":2}}"#)
+        let env = r#"{"config":{"mode":"heuristic","jev":{"enabled":true,"model":"stub","base_url":"https://stub.local","api_key":"test-key"},"cascade":{"enabled":true,"verify_below":1.0},"security":{"enabled":true,"on_detect":"escalate"}},"request":{"messages":[{"role":"user","content":"hello"}]}}"#
+        let r = classify_core(std.bytes.of_str(env))
+        let c = std.json.Cursor.new(std.bytes.of_str(r.body))
+        assert (c.str_or("tier", "") catch { _ => "" }) == "hard"
+        assert (c.str_or("cascade", "") catch { _ => "" }) == "local-verified"
+        assert (c.f64_or("security_risk", 0.0) catch { _ => 0.0 }) == 0.9
+        let usage = c.field("usage")?
+        assert usage.u64_or("input_tokens", 0)? == 10
+    }
+}
+
+test "invalid FFI envelopes produce error statuses" {
+    provide { http.Client.Stub(.empty()) } {
+        assert classify_core(std.bytes.of_str("{}")).code == -1
+        assert classify_core(std.bytes.of_str(r#"{"config":{}}"#)).code == -3
     }
 }

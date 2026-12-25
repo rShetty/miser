@@ -14,11 +14,12 @@
 //! and the verification question independently, which is also a check that the
 //! two really are separate questions.
 
-use miser_classifier::Classifier;
+use miser_classifier::{Classifier, ClassifierError};
 use miser_types::{
     CascadeAction, ChatCompletionRequest, ClassifierConfig, ClassifierMode, ComplexityTier,
+    RiskLevel, SecurityAction,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -460,13 +461,14 @@ async fn an_explicit_directive_is_never_verified() {
 /// survive being enabled together.
 #[tokio::test]
 async fn cascade_and_screening_compose() {
-    // Two calls: the verification, then a screening question riding alongside it.
     let base = serve(vec![
         json!({
+            "model": "jev-1.13.0",
             "answers": {
                 "tier_is_right": {"type": "noul", "noul": 0.04},
-                "security": {"type": "noul", "noul": 0.02}
-            }
+                "security": {"type": "noul", "noul": 0.88}
+            },
+            "usage": {"input_tokens": 500, "output_tokens": 100}
         })
         .to_string(),
     ])
@@ -475,14 +477,36 @@ async fn cascade_and_screening_compose() {
     c.cascade.enabled = true;
     c.security.enabled = true;
     c.cascade.verify_below = 1.0;
+    c.cost.enabled = true;
+    c.cost.price_in = 2.0;
+    c.cost.price_out = 5.0;
     let result = Classifier::new(c)
         .unwrap()
         .classify(&req("hello"))
         .await
         .unwrap();
     assert_eq!(result.tier, ComplexityTier::Hard, "cascade escalated");
-    // The screening answer travelled in the same request, so it cost no extra
-    // round trip.
-    let _ = result.security_risk;
-    let _: Value = serde_json::json!({});
+    assert_eq!(result.security_risk, Some(0.88));
+    assert_eq!(result.risk, Some(RiskLevel::Medium));
+    assert_eq!(result.jev_model.as_deref(), Some("jev-1.13.0"));
+    assert_eq!(result.extra["usage"]["input_tokens"], 500);
+    assert!((result.classifier_cost_usd.unwrap() - 0.0015).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn a_valid_screen_can_refuse_even_when_the_tier_answer_is_missing() {
+    for mode in [ClassifierMode::Heuristic, ClassifierMode::Jev] {
+        let base = serve(vec![
+            json!({"answers": {"security": {"type": "noul", "noul": 0.88}}}).to_string(),
+        ])
+        .await;
+        let mut c = config(&base);
+        c.mode = mode;
+        c.cascade.enabled = true;
+        c.cascade.verify_below = 1.0;
+        c.security.enabled = true;
+        c.security.on_detect = SecurityAction::Refuse;
+        let result = Classifier::new(c).unwrap().classify(&req("hello")).await;
+        assert!(matches!(result, Err(ClassifierError::SecurityRefused { risk }) if risk == 0.88));
+    }
 }

@@ -1,9 +1,10 @@
 # Lean 4 formal model: DLP policy and redaction
 
 This directory contains a Lean 4 model of Miser's DLP evaluation semantics and
-the redaction span algorithm. It has no Mathlib dependency and builds with
-`lake build`; CI can run the same command via `leanprover/lean-action` using
-`lean-toolchain` in this directory.
+the redaction span algorithm. It has no Mathlib dependency and is checked
+separately with `lake build` using the pinned `lean-toolchain` here. The Verify
+workflow's TLA+ job checks the authorization-ordering model, not these Lean
+proofs.
 
 ## Model
 

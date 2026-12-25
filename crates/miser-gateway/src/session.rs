@@ -32,9 +32,22 @@ impl SessionTracker {
     }
 
     pub fn update(&self, key: &str, tier: ComplexityTier) {
+        if self.max_entries == 0 || self.ttl.is_zero() {
+            return;
+        }
         let Ok(mut sessions) = self.sessions.lock() else {
             return;
         };
+        let now = Instant::now();
+        if let Some((saved_tier, inserted)) = sessions.get_mut(key) {
+            *saved_tier = if now.duration_since(*inserted) < self.ttl {
+                (*saved_tier).max(tier)
+            } else {
+                tier
+            };
+            *inserted = now;
+            return;
+        }
         if sessions.len() >= self.max_entries {
             if let Some(oldest_key) = sessions
                 .iter()
@@ -44,9 +57,7 @@ impl SessionTracker {
                 sessions.remove(&oldest_key);
             }
         }
-        let current = sessions.get(key).map(|(t, _)| *t);
-        let new_tier = current.map(|c| c.max(tier)).unwrap_or(tier);
-        sessions.insert(key.to_string(), (new_tier, Instant::now()));
+        sessions.insert(key.to_string(), (tier, now));
     }
 }
 
@@ -73,11 +84,12 @@ pub fn session_key(request: &ChatCompletionRequest, tenant: &str) -> Option<Stri
             MessageContent::Parts(p) => p
                 .iter()
                 .map(|part| match part {
-                    ContentPart::Known(KnownContentPart::Text { text }) => text.clone(),
+                    ContentPart::Known(KnownContentPart::Text { text, .. }) => text.clone(),
                     _ => String::new(),
                 })
                 .collect::<Vec<_>>()
                 .join(" "),
+            MessageContent::Null | MessageContent::Missing => String::new(),
         };
         let hash = fnv_hash(content.as_bytes());
         format!("{tenant}:msg:{hash:016x}")
@@ -111,6 +123,34 @@ mod tests {
         );
         tracker.update("s1", ComplexityTier::Reasoning);
         assert_eq!(tracker.get("s1"), Some(ComplexityTier::Reasoning));
+    }
+
+    #[test]
+    fn refreshing_the_only_session_preserves_its_tier() {
+        let tracker = SessionTracker::new(1, 60);
+        tracker.update("session", ComplexityTier::Hard);
+        tracker.update("session", ComplexityTier::Trivial);
+        assert_eq!(tracker.get("session"), Some(ComplexityTier::Hard));
+    }
+
+    #[test]
+    fn updating_an_expired_session_does_not_restore_its_previous_tier() {
+        let tracker = SessionTracker::new(2, 60);
+        let expired = Instant::now() - Duration::from_secs(120);
+        tracker
+            .sessions
+            .lock()
+            .unwrap()
+            .insert("session".into(), (ComplexityTier::Hard, expired));
+        tracker.update("session", ComplexityTier::Trivial);
+        assert_eq!(tracker.get("session"), Some(ComplexityTier::Trivial));
+    }
+
+    #[test]
+    fn zero_capacity_disables_session_tracking() {
+        let tracker = SessionTracker::new(0, 60);
+        tracker.update("session", ComplexityTier::Hard);
+        assert!(tracker.get("session").is_none());
     }
 
     #[test]

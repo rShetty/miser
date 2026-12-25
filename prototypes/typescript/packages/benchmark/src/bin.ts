@@ -3,7 +3,8 @@ import { DEFAULT_CONFIG, type ClassifierConfig, type ComplexityTier } from "@mis
 import { EVAL_CASES, type EvalCase } from "./evals.ts";
 
 const TIERS: ComplexityTier[] = ["trivial", "simple", "standard", "hard", "reasoning"];
-type Strategy = "heuristic" | "local_llm" | "cloud_llm" | "openrouter_auto" | "hybrid";
+const STRATEGIES = ["heuristic", "local_llm", "cloud_llm", "openrouter_auto", "hybrid"] as const;
+type Strategy = (typeof STRATEGIES)[number];
 
 interface Result {
   strategy: Strategy;
@@ -21,29 +22,42 @@ interface Result {
 
 function arg(name: string): string | undefined {
   const index = process.argv.indexOf(name);
-  return index >= 0 ? process.argv[index + 1] : undefined;
+  if (index < 0) return undefined;
+  const value = process.argv[index + 1];
+  if (!value || value.startsWith("--")) throw new Error(`Missing value for ${name}`);
+  return value;
 }
+
+function positiveInt(name: string, fallback: number): number {
+  const value = Number(arg(name) ?? fallback);
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`${name} must be a positive integer`);
+  }
+  return value;
+}
+
+const CLOUD_KEY = process.env.OPENAI_KEY || process.env.OPENAI_API_KEY || process.env.OPENROUTER_API_KEY || "";
+const OPENROUTER_KEY = process.env.OPENROUTER_API_KEY || (CLOUD_KEY.startsWith("sk-or-") ? CLOUD_KEY : "");
 
 function configFor(strategy: Strategy): ClassifierConfig {
   const base = structuredClone(DEFAULT_CONFIG.classifier);
   const localModel = arg("--local-model") ?? process.env.MISER_LOCAL_MODEL ?? "gemma4:26b";
   const localBaseUrl = arg("--local-url") ?? process.env.MISER_LOCAL_URL ?? "http://127.0.0.1:11434/v1";
-  const rawKey = process.env.OPENAI_KEY ?? process.env.OPENAI_API_KEY ?? process.env.OPENROUTER_API_KEY ?? "";
-  const configuredKey = rawKey.match(/sk-[A-Za-z0-9_-]+/)?.[0] ?? rawKey;
-  const usesOpenRouter = configuredKey.startsWith("sk-or-") || Boolean(process.env.OPENROUTER_API_KEY);
+  const auto = strategy === "openrouter_auto";
+  const apiKey = auto ? OPENROUTER_KEY : CLOUD_KEY;
+  const usesOpenRouter = apiKey.startsWith("sk-or-") || apiKey === process.env.OPENROUTER_API_KEY;
   const cloudModel = arg("--cloud-model") ?? process.env.MISER_CLOUD_MODEL ?? (usesOpenRouter ? "openai/gpt-4.1-mini" : "gpt-4.1-mini");
   const cloudBaseUrl = arg("--cloud-url") ?? process.env.MISER_CLOUD_URL ?? (usesOpenRouter ? "https://openrouter.ai/api/v1" : "https://api.openai.com/v1");
-  const cloudKey = configuredKey;
 
   return {
     ...base,
-    mode: strategy === "openrouter_auto" ? "cloud_llm" : strategy,
+    mode: auto ? "cloud_llm" : strategy,
     local_llm: { enabled: true, model: localModel, base_url: localBaseUrl, timeout_ms: 120000 },
     cloud_llm: {
       enabled: true,
-      model: strategy === "openrouter_auto" ? "openrouter/auto" : cloudModel,
-      base_url: cloudBaseUrl,
-      api_key: cloudKey,
+      model: auto ? "openrouter/auto" : cloudModel,
+      base_url: auto ? "https://openrouter.ai/api/v1" : cloudBaseUrl,
+      api_key: apiKey,
       timeout_ms: 120000,
     },
   };
@@ -54,10 +68,10 @@ function parseTokens(signals: string[]): { prompt: number; completion: number } 
   return { prompt: Number(match?.[1] ?? 0), completion: Number(match?.[2] ?? 0) };
 }
 
-async function evaluate(strategy: Strategy, test: EvalCase): Promise<Result> {
+async function evaluate(strategy: Strategy, config: ClassifierConfig, test: EvalCase): Promise<Result> {
   const start = performance.now();
   try {
-    const output = await classify(test.request, configFor(strategy));
+    const output = await classify(test.request, config);
     const tokens = parseTokens(output.signals);
     const failedLLM = output.stage === "default" && strategy !== "heuristic" && strategy !== "hybrid";
     return {
@@ -128,7 +142,8 @@ function summarize(strategy: Strategy, results: Result[]): void {
   for (const tier of TIERS) {
     const tierResults = results.filter((result) => result.expected === tier);
     const correct = tierResults.filter((result) => result.predicted === tier).length;
-    console.log(`  ${tier.padEnd(10)} ${(correct / tierResults.length * 100).toFixed(1).padStart(5)}% (${correct}/${tierResults.length})`);
+    const accuracy = tierResults.length ? `${(correct / tierResults.length * 100).toFixed(1)}%` : "n/a";
+    console.log(`  ${tier.padEnd(10)} ${accuracy.padStart(6)} (${correct}/${tierResults.length})`);
   }
 
   console.log("\nConfusion matrix (expected rows, predicted columns):");
@@ -146,33 +161,34 @@ function summarize(strategy: Strategy, results: Result[]): void {
 }
 
 async function main(): Promise<void> {
-  const selected = (arg("--strategies") ?? "heuristic,local_llm,cloud_llm,openrouter_auto,hybrid")
-    .split(",") as Strategy[];
-  const limit = Number(arg("--limit") ?? EVAL_CASES.length);
-  const concurrency = Number(arg("--concurrency") ?? 1);
+  const selected = (arg("--strategies") ?? STRATEGIES.join(",")).split(",").map((name) => {
+    const strategy = STRATEGIES.find((value) => value === name.trim());
+    if (!strategy) throw new Error(`--strategies must use ${STRATEGIES.join(", ")}`);
+    return strategy;
+  });
+  const limit = positiveInt("--limit", EVAL_CASES.length);
+  const concurrency = positiveInt("--concurrency", 1);
   const cases = EVAL_CASES.slice(0, limit);
   const runnable = selected.filter((strategy) => {
-    if (strategy === "cloud_llm" && !(process.env.OPENAI_KEY || process.env.OPENAI_API_KEY || process.env.OPENROUTER_API_KEY)) {
+    if (strategy === "cloud_llm" && !CLOUD_KEY) {
       console.log("Skipping cloud_llm: no cloud API key is set");
       return false;
     }
-    if (strategy === "openrouter_auto") {
-      const rawKey = process.env.OPENROUTER_API_KEY ?? process.env.OPENAI_KEY ?? "";
-      const key = rawKey.match(/sk-[A-Za-z0-9_-]+/)?.[0] ?? rawKey;
-      if (!key.startsWith("sk-or-")) {
-        console.log("Skipping openrouter_auto: no OpenRouter-formatted key is set");
-        return false;
-      }
+    if (strategy === "openrouter_auto" && !OPENROUTER_KEY) {
+      console.log("Skipping openrouter_auto: no OpenRouter API key is set");
+      return false;
     }
     return true;
   });
 
+  if (!runnable.length) throw new Error("No selected strategy can run");
   console.log(`Evaluating ${cases.length} cases across: ${runnable.join(", ")}`);
   console.log(`Concurrency: ${concurrency}`);
 
   for (const strategy of runnable) {
     process.stdout.write(`\n${strategy} `);
-    const results = await mapConcurrent(cases, concurrency, (test) => evaluate(strategy, test));
+    const config = configFor(strategy);
+    const results = await mapConcurrent(cases, concurrency, (test) => evaluate(strategy, config, test));
     summarize(strategy, results);
   }
 }

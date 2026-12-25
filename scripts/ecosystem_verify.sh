@@ -5,7 +5,8 @@
 set -u
 export CARGO_TERM_COLOR=never
 
-HOME_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+MISER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+HOME_DIR="$(dirname "$MISER_DIR")"
 RESULTS=()
 OVERALL=0
 
@@ -21,15 +22,24 @@ run_step() { # repo check cmd...
     record "$repo" "$check" "PASS" "-"
     return 0
   else
-    local tail_log="${TMPDIR:-/tmp}/verify_${repo}_${check//\//_}.log"
-    printf '%s\n' "$out" | tail -80 > "$tail_log"
-    record "$repo" "$check" "FAIL" "$tail_log"
+    local tail_log
+    if tail_log=$(mktemp "${TMPDIR:-/tmp}/ecosystem_verify.XXXXXX"); then
+      printf '%s\n' "$out" | tail -80 > "$tail_log"
+      record "$repo" "$check" "FAIL" "$tail_log"
+    else
+      record "$repo" "$check" "FAIL" "could not create log file"
+    fi
     return 1
   fi
 }
 
 verify_rust() {
-  local repo="$1"; local d="$HOME_DIR/$1"
+  local repo="$1" d
+  case "$repo" in
+    miser) d="$MISER_DIR" ;;
+    /*) d="$repo" ;;
+    *) d="$HOME_DIR/$repo" ;;
+  esac
   echo "── $repo (rust) ──────────────────────────────────────"
   [ -d "$d" ] || { record "$repo" "present" "FAIL" "dir missing"; return; }
   echo "   branch: $(git -C "$d" branch --show-current)"

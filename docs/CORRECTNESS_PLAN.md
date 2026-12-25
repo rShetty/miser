@@ -1,5 +1,8 @@
 # Formal correctness pass
 
+Historical review plan and snapshots of its test results. Counts, progress
+markers, and verification-tool status below describe that pass, not current CI.
+
 **Pass 1 complete, pass 2 in progress.** 15 defects found by structured review,
 reproduced as failing tests, fixed, and kept as regressions. Pass 2 added the
 specification, adversarial generators, property tests, Kani harnesses, and a
@@ -9,8 +12,7 @@ introduced by a pass-1 fix.
 Suite 255 -> 307 tests. `cargo test --workspace` green, `cargo clippy
 --workspace --all-targets` clean, `cargo fmt --all --check` clean.
 
-- The oracle: [SPEC.md](SPEC.md) -- every property, what checks it, and what is
-  explicitly *not* covered.
+- The [specification](SPEC.md) records target properties, checks and gaps.
 - Findings: [CORRECTNESS_FINDINGS.md](CORRECTNESS_FINDINGS.md)
 - Verification status, including what is written but unexecuted:
   [SPEC.md section 9](SPEC.md#9-verification-status)

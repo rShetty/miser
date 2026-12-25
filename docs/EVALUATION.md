@@ -4,7 +4,7 @@
 
 `evals/cases.jsonl` is versioned and contains labeled OpenAI-compatible requests. Labels are not included in the classifier input. Add cases for coding, general chat, ambiguity, tool use, structured output, long context, adversarial keywords, multi-turn context, and overrides.
 
-`evals/classifier_cases.jsonl` is the exhaustive prompt-classification corpus (116 cases): per-tier coverage, lexical traps that embed tier keywords in low-work prompts, read-only vs mutating tool use, tool-history chains, multi-turn context, and structured-output requests. Use it for classifier benchmarking; `scripts/classifier_benchmark.sh` defaults to it.
+`evals/classifier_cases.jsonl` is a 116-case prompt-classification corpus: per-tier coverage, lexical traps that embed tier keywords in low-work prompts, read-only vs mutating tool use, tool-history chains, multi-turn context, and structured-output requests. Use it for classifier benchmarking; `scripts/classifier_benchmark.sh` defaults to it.
 
 Labeling doctrine for tiers: a request answerable by a single short factual sentence is `trivial` regardless of technical jargon it names; producing an artifact (regex, command, snippet) or explaining a concept is `simple`; multi-file feature/debug/infrastructure work is `standard`; system design at scale, incident analysis, threat models, and cross-service migrations are `hard`; formal proofs and derivations are `reasoning`.
 
@@ -19,7 +19,12 @@ Tuning corpus: `evals/classifier_cases_large.jsonl` (2100 prompts across web, in
 | held-out (116) | heuristic | 0.741 | 0.905 | 0.388 | 0.095 | 0.164 | 0 | zero-cost |
 | held-out (116) | jev | 0.905 | 1.000 | 0.095 | 0.060 | 0.034 | 336 | serial run, final shipping rubric |
 
-Jev is the default classifier mode and dominates the zero-cost heuristic on every axis, including under-routing; the trade is ~340 ms p50 per classification. Tool context (names + history) is part of the Jev state, so agentic capability floors (read-only tool ops → standard, mutating/multi-step → hard) are model-judged, not regex-matched.
+In this historical run, Jev traded a roughly 340 ms median call for higher
+accuracy and lower under-routing than its heuristic baseline. The
+[benchmark report](./BENCHMARKS.md) lists another run with different
+under-routing results. Jev can see tool names and history, but gateway policy
+independently floors tool declarations and tool history; evaluator results
+below are classifier measurements, not end-to-end routing measurements.
 
 ## Metrics
 
@@ -31,21 +36,26 @@ Jev is the default classifier mode and dominates the zero-cost heuristic on ever
 - Mean absolute tier distance.
 - p50/p95/p99 classifier latency.
 - Classifier failure and timeout rate.
-- Estimated model cost using the configured route price table.
+- Estimated classifier cost from token counts and configured evaluator prices;
+  the counterfactual uses the same token counts and is not completion billing.
 
 ## Commands
 
 ```bash
-cargo run -p miser-evals -- --mode heuristic --corpus evals/cases.jsonl
-cargo run -p miser-evals -- --mode local_llm --corpus evals/cases.jsonl --config config/miser.toml
-cargo run -p miser-evals -- --mode cloud_llm --corpus evals/cases.jsonl --config config/miser.toml
-cargo run -p miser-evals -- --mode jev --corpus evals/cases.jsonl --config config/miser.toml
-scripts/classifier_benchmark.sh evals/cases.jsonl heuristic local_llm cloud_llm hybrid jev
+cargo run -p miser-evals -- --mode heuristic --corpus evals/classifier_cases.jsonl
+cargo run -p miser-evals -- --mode local_llm --corpus evals/classifier_cases.jsonl --config config/miser.toml
+cargo run -p miser-evals -- --mode cloud_llm --corpus evals/classifier_cases.jsonl --config config/miser.toml
+cargo run -p miser-evals -- --mode jev --corpus evals/classifier_cases.jsonl --config config/miser.toml
+scripts/classifier_benchmark.sh evals/classifier_cases.jsonl heuristic local_llm cloud_llm hybrid jev
 ```
 
 `--config` supplies endpoint settings (model, base URL, timeout, API key). Keys resolve from the environment when absent from the config: `JEV_API_KEY` for the Jev evaluation endpoint, `OPENROUTER_API_KEY` for `cloud_llm`. `scripts/classifier_benchmark.sh` prints a per-mode exact/adjacent accuracy and p50/avg latency comparison table.
 
-Run each mode against the same shuffled corpus. Warm local services before measuring latency. Record model name, endpoint class, hardware, concurrency, timeout, and date.
+Provide a running endpoint for `local_llm`. The benchmark script skips Jev
+without `JEV_API_KEY` and both cloud and hybrid runs without
+`OPENROUTER_API_KEY`. Use `MISER_CONFIG` to select a different config for the
+script. Score all modes against the same corpus and record the model name,
+endpoint, hardware, concurrency, timeout, and date.
 
 ## Benchmark rules
 

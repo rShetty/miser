@@ -65,6 +65,7 @@ fn tier_of(value: serde_json::Value) -> ComplexityTier {
 fn with_marker(prompt: &str, marker: &str) -> serde_json::Value {
     let second = match marker {
         "tool_calls" => json!({"role": "assistant", "content": "ok", "tool_calls": [{"id": "c1"}]}),
+        "empty_tool_calls" => json!({"role": "assistant", "content": "ok", "tool_calls": []}),
         "tool_call_id" => json!({"role": "assistant", "content": "ok", "tool_call_id": "c1"}),
         "role" => json!({"role": "tool", "content": "ok"}),
         other => panic!("unknown marker {other:?}"),
@@ -109,5 +110,6 @@ fn an_inert_prompt_with_no_tool_history_stays_below_hard() {
             got < ComplexityTier::Hard,
             "{prompt:?} has no tool history and must not reach Hard, got {got:?}"
         );
+        assert!(tier_of(with_marker(prompt, "empty_tool_calls")) < ComplexityTier::Hard);
     }
 }

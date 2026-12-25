@@ -1,5 +1,8 @@
 # Correctness findings
 
+Historical findings from the original correctness pass. The test counts and
+claims about open work below describe that review, not the current release.
+
 Fifteen defects, each reproduced as a failing test before the fix and kept
 afterwards. Suite went 255 → 289 tests; `cargo test --workspace` green,
 `cargo clippy --workspace --all-targets` clean, `cargo fmt --all --check` clean.

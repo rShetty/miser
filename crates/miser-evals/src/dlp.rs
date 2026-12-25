@@ -116,6 +116,7 @@ pub fn evaluate_corpus(corpus: &str) -> anyhow::Result<Value> {
         }
         cases += 1;
     }
+    anyhow::ensure!(cases > 0, "DLP corpus contains no cases");
     let mut detectors = serde_json::Map::new();
     let mut min_precision = 1.0f64;
     let mut min_recall = 1.0f64;
@@ -167,7 +168,9 @@ pub fn run(
     text: &str,
 ) -> anyhow::Result<()> {
     let raw = std::fs::read_to_string(config_path)?;
-    let mut gateway: GatewayConfig = toml::from_str(&raw)?;
+    let mut gateway: GatewayConfig = toml::from_str(&raw).map_err(|error| {
+        anyhow::anyhow!("invalid gateway config {config_path}: {}", error.message())
+    })?;
     if let Some(mode) = mode_override {
         gateway.dlp.mode = match mode {
             "off" => miser_types::DlpMode::Off,
@@ -201,6 +204,11 @@ mod tests {
             }
         }))
         .expect("config parses")
+    }
+
+    #[test]
+    fn empty_detector_corpus_cannot_report_perfect_metrics() {
+        assert!(evaluate_corpus("\n# no cases\n").is_err());
     }
 
     #[test]

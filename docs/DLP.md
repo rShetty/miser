@@ -15,12 +15,13 @@ verification pass that found and fixed three edge-case defects.
 
 **Goals**
 
-- Stop sensitive prompts from reaching the classifier, cache, or upstream
-  provider before a request is made.
-- Stop sensitive model output from reaching the client, including output split
-  across SSE delta chunks or tool-call argument fragments.
-- Prevent sensitive values from being written to the response cache, logs,
-  metrics, error bodies, or audit events.
+- Detect sensitive values in supported input fields before the classifier,
+  cache lookup, or upstream forwarding, and enforce the configured action.
+- Inspect successful model output under output policies, including supported
+  fields split across SSE delta chunks.
+- Avoid including raw findings in gateway DLP logs, metrics, error bodies,
+  or audit events. Cached output reflects the policy: `allow`, `tag`, and
+  monitor mode can retain unchanged bodies.
 - Work without new runtime services: enforcement is inline in the gateway.
   Sentiel is an optional asynchronous audit sink.
 
@@ -108,7 +109,8 @@ action).
 finding and the highest finding severity becomes the Sentiel event `severity`.
 It does not change action precedence or the verdict: a `low` rule configured
 as `block` still blocks, and a `critical` rule configured as `tag` only tags.
-To suppress a rule, use `allow`, remove it, or add a policy `allowlist` entry.
+- To suppress its findings, remove the rule or use a policy `allowlist` entry.
+  Use `allow` to retain findings while leaving the content unchanged.
 
 ### `x-miser-dlp` verdict header
 
@@ -121,7 +123,8 @@ To suppress a rule, use `allow`, remove it, or add a policy `allowlist` entry.
   request/response. Exceeding it returns `413 dlp_scan_limit_exceeded`
   (fail-closed).
 - `direction` per policy: `input`, `output`, or `both`.
-- A policy with no rules (or rules with no matching detector) is a no-op.
+- A policy with no rules produces no findings. A custom rule with neither a
+  built-in detector name nor an explicit pattern is rejected at configuration time.
 
 ---
 
@@ -197,6 +200,13 @@ upstream SSE response until the upstream finishes**. This is intentional:
    `403 dlp_blocked_output` before sending success headers or SSE bytes.
 3. The verdict header (`redacted`/`tagged`/`blocked`) is known before headers
    are sent.
+
+Successful upstream bodies buffered for output inspection also have a wire
+size limit: eight times `max_scan_bytes` or 64 KiB, whichever is larger. That
+allows room for JSON escaping and SSE framing without letting response
+metadata grow the buffer unbounded. Exceeding either the wire limit or the
+scanned-text limit returns `413 dlp_scan_limit_exceeded` without relaying the
+body.
 
 After scanning:
 
@@ -355,9 +365,9 @@ drop_alert_threshold = 100    # error-log every N dropped events (0 disables)
 Field reference:
 
 - `mode`: `off` by default (safe rollout default).
-- `default_policy`: required when mode is not `off` and when `mode = off`? The
-  engine compiles policies; a missing default is rejected when enforcing.
-- `max_scan_bytes`: per-request/response scan cap; `0` rejected by admin PATCH.
+- `default_policy`: must name a defined policy in `monitor` or `enforce` mode.
+  Policies are compiled even when DLP is off.
+- `max_scan_bytes`: per-request/response scan cap; must be greater than zero.
 - `include_spans`: when true, each finding carries `spans: [{start, len}]` byte
   offsets within its field (and Sentiel events include them). Off by default;
   raw matched text is never included.
@@ -368,7 +378,8 @@ Field reference:
   the running sink.
 
 Startup validation (`validate.rs`) compiles the engine so bad patterns,
-allowlist regexes, unknown validators, or missing defaults fail before serving.
+allowlist regexes, unknown validators, or a missing default in an enabled mode
+fail before serving.
 It also rejects `sentiel.enabled = true` with an empty `url`.
 
 ### Per-key policies
@@ -383,8 +394,10 @@ rejects a policy name that does not exist in the current DLP engine with
 
 ## 8. Admin API
 
-All routes require the admin bearer key. Successful mutations append an entry
-to the tamper-evident audit log.
+All routes require the admin bearer key. Policy changes through the admin API
+are in-memory only: to keep changes across a restart, update the TOML file as
+well. Mutations attempt to append an entry to the audit log; check
+`audit_recorded` in the response.
 
 | Endpoint | Auth | Purpose |
 |---|---|---|
@@ -538,7 +551,8 @@ Miser sends the existing Sentiel ingest schema (`event_type` limited to
 }
 ```
 
-`findings` contain only rule names, severities, field paths, and counts.
+`findings` contain only rule names, severities, field paths, counts, and byte
+spans when `include_spans` is enabled.
 Matched values and `[REDACTED:...]` placeholders are never included. Sentiel's
 own DLP scanner sees only this metadata.
 
@@ -604,8 +618,8 @@ appear in metrics and warning logs.
 Normal admin validation prevents unknown-policy requests; the 500 case is a
 defensive path (for example an unknown policy supplied to admin simulate).
 
-Response headers on successful requests when DLP is enabled:
-`x-miser-dlp: clean|tagged|redacted|blocked`. Existing headers
+Successful completions scanned with DLP enabled can return
+`x-miser-dlp: clean|tagged|redacted`; blocked responses use `blocked`. Existing headers
 `x-miser-request-id`, `x-miser-cache`, `x-miser-tier`, `x-miser-model`,
 `x-miser-classifier`, `x-miser-confidence` are unchanged.
 
@@ -662,9 +676,9 @@ Cache hits are re-scanned, and blocked responses are not cached.
 gateway config and scans text without starting the gateway:
 
 ```bash
-cargo run --ignore-rust-version -p miser-evals -- \
+cargo run -p miser-evals -- \
   --dlp --dlp-mode enforce --config config/miser.toml \
-  --dlp-policy standard --dlp-direction input --dlp-text 'mail [EMAIL]'
+  --dlp-policy standard --dlp-direction input --dlp-text 'mail alice@example.org'
 ```
 
 Flags:
@@ -731,11 +745,8 @@ It drives the full matrix over real TCP and asserts the results end to end:
 Run:
 
 ```bash
-cargo test --ignore-rust-version -p miser-gateway --test dlp_e2e -- --nocapture
+cargo test -p miser-gateway --test dlp_e2e -- --nocapture
 ```
-
-`--ignore-rust-version` is only needed on local toolchains older than the
-workspace MSRV; CI uses the project toolchain.
 
 ### Latency benchmark
 
@@ -746,7 +757,7 @@ a single-pass `RegexSet` prefilter so clean fields avoid running each rule's
 validators.
 
 ```bash
-cargo run --ignore-rust-version --release -p miser-dlp --example bench_dlp
+cargo run --release -p miser-dlp --example bench_dlp
 # sample (Apple arm64, 500 iterations):
 # input=4KiB p50=2.3us/KiB p99=2.7us/KiB
 # input=64KiB p50=1.9us/KiB p99=3.6us/KiB
@@ -763,7 +774,7 @@ recall; a unit test in `miser-evals` enforces 100% precision and recall on the
 committed corpus in CI:
 
 ```bash
-cargo run --ignore-rust-version -p miser-evals -- --dlp-eval evals/dlp_cases.jsonl
+cargo run -p miser-evals -- --dlp-eval evals/dlp_cases.jsonl
 ```
 
 Extend the corpus with hard negatives when adding detectors; a detector with a
@@ -772,9 +783,9 @@ precision/recall regression fails the workspace test suite.
 ### Lean 4 formal verification (`formal/lean`)
 
 A dependency-free Lean 4 project models DLP policy semantics and the redaction
-span algorithm. It pins `leanprover/[PERSON_NAME]:v4.37.1` in `lean-toolchain` and builds
-with `lake build`; CI can run the same command through `leanprover/lean-action`.
-See `formal/lean/README.md` for the full mapping. The Lean pass found and drove
+span algorithm. It pins `leanprover/lean4:v4.37.1` in `lean-toolchain`. Build
+it independently with `lake build`; the shipped Rust workflows do not run it.
+See the [Lean model README](../formal/lean/README.md) for the full mapping. The Lean pass found and drove
 fixes for three issues:
 
 1. **Overlapping redact spans leaked tails.** The old cursor-skip algorithm
@@ -831,11 +842,11 @@ Build the model locally with `cd formal/lean && lake build`.
 
 - Blocked input never reaches cache, classifier, or upstream.
 - Output block returns no upstream body/SSE bytes.
-- Output DLP scans cache hits; only sanitized output is cached.
+- Output DLP scans cache hits; redacted results are cached after redaction, while
+  permissive policies can cache unchanged results.
 - Streaming secrets split across chunks are detected; malformed streams fail
   closed.
-- Raw matched values never appear in logs, metrics, error bodies, cache
-  responses, or Sentiel events.
+- DLP finding metadata and blocked responses do not echo matched content.
 - Monitor/off never mutate or block traffic.
 - Overlapping redact spans cannot leak tails; allowlists require full-span
   matches; zero-length matches do nothing.
@@ -870,8 +881,7 @@ Related design records: [DLP policy model v2](DLP_POLICY_V2.md), [redaction vaul
 | Phase 1 | #96 | `crates/miser-dlp` engine, `GatewayConfig.dlp`, per-key policies, inline input/output scan, metrics, default-off config |
 | Phase 2 | #98 | `miser-dlp::stream` SSE scanner, `gateway/src/dlp.rs` runtime/Sentiel sink, admin API, history/rollback, full-matrix e2e harness |
 | Phase 3 | #99 | `entropy_secret`, allowlists, `miser-evals --dlp` simulator, admin simulate, phase-3 e2e scenarios |
-| Verification | (this stack) | `formal/lean`, Lean CI, span/allowlist/zero-length fixes and regression tests |
-| Docs | (this stack) | `docs/DLP.md`, docs index, README links |
+| Verification | | `formal/lean`, span/allowlist/zero-length fixes and regression tests |
 
 Key source files:
 

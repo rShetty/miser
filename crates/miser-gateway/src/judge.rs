@@ -5,7 +5,7 @@
 //! probability-weighted level index normalized to 0..=1 so the
 //! `minimum_score` threshold compares like with like.
 
-use miser_types::{ClassifierEndpointConfig, ContentPart, KnownContentPart, MessageContent};
+use miser_types::ClassifierEndpointConfig;
 use serde_json::json;
 
 pub struct QualityJudge {
@@ -36,9 +36,8 @@ const SCORE_INSTRUCTIONS: &str = "Score this AI response for correctness (factua
 
 impl QualityJudge {
     pub fn new(endpoint: &ClassifierEndpointConfig, api_key: String) -> Self {
-        let timeout = endpoint.timeout_ms.clamp(100, 10_000);
         let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_millis(timeout))
+            .timeout(std::time::Duration::from_millis(endpoint.timeout_ms))
             .build()
             .unwrap_or_default();
         Self {
@@ -111,6 +110,9 @@ impl QualityJudge {
         // `minimum_score`, so the quality gate silently stopped escalating
         // precisely the responses it exists to catch.
         let score = if let Some(explicit) = answer["score"].as_f64() {
+            if !(0.0..=4.0).contains(&explicit) {
+                return None;
+            }
             if explicit > 1.0 {
                 explicit / 4.0
             } else {
@@ -118,32 +120,42 @@ impl QualityJudge {
             }
         } else {
             let probs = answer["probabilities"].as_object()?;
-            let total: f64 = probs.values().filter_map(|v| v.as_f64()).sum();
-            if total <= 0.0 {
+            let mut total = 0.0;
+            let mut weighted = 0.0;
+            for (level, probability) in probs {
+                let level = match level.as_bytes() {
+                    [digit @ b'0'..=b'4'] => f64::from(*digit - b'0'),
+                    _ => return None,
+                };
+                let probability = probability.as_f64()?;
+                if !(0.0..=1.0).contains(&probability) {
+                    return None;
+                }
+                weighted += level * probability;
+                total += probability;
+            }
+            if total == 0.0 {
                 return None;
             }
-            let weighted: f64 = probs
-                .iter()
-                .map(|(level, prob)| {
-                    level.parse::<f64>().unwrap_or(0.0) * prob.as_f64().unwrap_or(0.0)
-                })
-                .sum();
             weighted / total / 4.0
         };
-        Some(score.clamp(0.0, 1.0) as f32)
+        Some(score as f32)
     }
 
     /// Jev equivalence validation for the semantic cache: asks whether the
     /// same response would satisfy both requests. `None` on transport or
     /// parse failure — callers treat it as "no hit".
     pub async fn equivalent(&self, prompt: &str, cached_prompt: &str) -> Option<bool> {
+        // A partial comparison cannot establish equivalence: a constraint
+        // omitted from either tail may be the only material difference.
+        if prompt.chars().nth(3000).is_some() || cached_prompt.chars().nth(3000).is_some() {
+            return None;
+        }
         let body = json!({
             "model": self.endpoint.model,
             "state": {
                 "request": format!(
-                    "Cached request: {}\n\nNew request: {}\n\nWould the exact same response fully and correctly satisfy the new request, or does the new request ask for something materially different?",
-                    cached_prompt.chars().take(3000).collect::<String>(),
-                    prompt.chars().take(3000).collect::<String>()
+                    "Cached request: {cached_prompt}\n\nNew request: {prompt}\n\nWould the exact same response fully and correctly satisfy the new request, or does the new request ask for something materially different?"
                 ),
                 "tools": [],
                 "tool_history": false
@@ -184,17 +196,7 @@ pub fn last_user_text(request: &miser_types::ChatCompletionRequest) -> String {
         .iter()
         .rev()
         .find(|m| m.role == "user")
-        .map(|m| match &m.content {
-            MessageContent::Text(text) => text.clone(),
-            MessageContent::Parts(parts) => parts
-                .iter()
-                .filter_map(|part| match part {
-                    ContentPart::Known(KnownContentPart::Text { text }) => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        })
+        .map(|m| m.content.to_text())
         .unwrap_or_default()
 }
 
@@ -361,6 +363,14 @@ mod score_scale_tests {
                 .await;
         // 0.8*1 + 0.2*0 = 0.8 on the 0-4 scale => 0.2 normalized.
         assert_eq!(judge_for(&base).score("p", "r").await, Some(0.2));
+    }
+
+    #[tokio::test]
+    async fn invalid_levels_do_not_turn_into_a_quality_verdict() {
+        let base =
+            spawn_score_mock(r#"{"answers":{"quality":{"probabilities":{"4":0.5,"NaN":0.5}}}}"#)
+                .await;
+        assert_eq!(judge_for(&base).score("p", "r").await, None);
     }
 
     /// The levels that already exceed 1.0 were normalized correctly; guard

@@ -1,7 +1,9 @@
 #!/bin/bash
 
 # OpenCode2 - Miser Gateway Management Script
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+set -e
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+. "$SCRIPT_DIR/scripts/local_gateway.sh"
 
 case "${1:-start}" in
     start)
@@ -15,20 +17,15 @@ case "${1:-start}" in
     restart)
         echo "🔄 Restarting OpenCode2 background server..."
         "$SCRIPT_DIR/stop_server.sh"
-        sleep 1
         "$SCRIPT_DIR/start_server.sh"
         ;;
     status)
-        if [ -f "$SCRIPT_DIR/server.pid" ]; then
-            PID=$(cat "$SCRIPT_DIR/server.pid")
-            if kill -0 $PID 2>/dev/null; then
-                echo "✅ OpenCode2 server is running (PID: $PID)"
-                echo "🔗 Health: curl http://localhost:8787/health/live"
-            else
-                echo "❌ Server not running (stale PID file)"
-            fi
+        if [ -f "$GATEWAY_PID_FILE" ] && read_gateway_pid; then
+            echo "OpenCode2 server is running (PID: $pid)"
+            echo "Default health endpoint: $GATEWAY_HEALTH_URL"
         else
-            echo "❌ OpenCode2 server is not running"
+            echo "No managed OpenCode2 server is running."
+            exit 1
         fi
         ;;
     logs)

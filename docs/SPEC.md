@@ -1,14 +1,17 @@
 # Miser — formal specification
 
-**This document is the oracle.** Every property below is mechanically checked by a
-named tool, and every check cites its property ID. A property with no
-corresponding check is a wish, not a specification, and is marked as such.
+This specification records **target properties**, the checks used to evaluate
+some of them, and a historical verification log. A model check applies to the
+model; a regression or property test samples the implementation. These are not
+proofs of the entire gateway. In particular, persistent quota reconstruction
+(P1) and model-level capability enforcement (P6) are not implemented. For
+shipped behavior, see [Architecture](./ARCHITECTURE.md) and the
+[Operations Runbook](./OPERATIONS.md).
 
-Scope of the claim: properties here cover the **decision core** — tier
-selection, money, quotas, authorization ordering, cache identity, and the pure
-parsers. The I/O surface (HTTP framing, TLS, SSE transport, filesystem
-persistence, `tokio` scheduling) is **not** covered and cannot be with current
-tools. That boundary is stated rather than implied; see §7.
+Scope: the decision core — tier selection, money, quotas, authorization
+ordering, cache identity, and pure parsers. The checks here do not establish
+correctness of HTTP framing, TLS, SSE transport, filesystem persistence, or
+`tokio` scheduling; see §7.
 
 Notation: `rank(Trivial)=0 … rank(Reasoning)=4`. `∀` over the domain stated.
 
@@ -16,18 +19,18 @@ Notation: `rank(Trivial)=0 … rank(Reasoning)=4`. `∀` over the domain stated.
 
 ## 1. Resolved decisions
 
-These seven were undecided — code and documentation disagreed, and three carried
-money consequences. Each is now fixed, and the property that pins it is listed.
+These design decisions and targets originated in the correctness review. The
+status is called out where the implementation does not meet the target.
 
 | # | Decision | Pinned by |
 |---|---|---|
-| D1 | **Quota state is reconstructed from the usage ledger at boot.** The ledger records `budget_charged_usd` per call — the amount actually charged to the budget — so reconstruction is exact and auditable. A restart must not restore a cap. | P1, P10 |
+| D1 | **Target, not implemented:** reconstruct quota state at boot from persisted charges. The shipped usage ledger is for reporting; enforcement resets on restart. | P1 |
 | D2 | **The budget window is the UTC calendar month.** Field name, the `402 monthly budget exhausted` response, and the docs all say calendar month. | P2 |
-| D3 | **The semantic cache defaults to off.** LLD §6 recorded it as disabled for false-positive hits; `config/miser.toml` contradicted that with `semantic_enabled = true`. When enabled it is partitioned per tenant and gated on the tier allowlist. | P9, P12 |
+| D3 | **The semantic cache defaults to off.** When enabled it is partitioned by tenant and compatible request context, and gated on the tier allowlist. | P9, P12 |
 | D4 | **Price bands are ordered by tier strength.** A `hard_max` band is added so the ladder is trivial ≤ simple ≤ standard ≤ hard ≤ reasoning, replacing the arrangement where the Reasoning band sat *below* Hard. | P4 |
-| D5 | **`max_cost_per_1m` is deleted.** It was parsed and read by nothing. Unimplemented configuration is a trap: an operator sets it and believes it is enforced. | P5 |
-| D6 | **Capability floors are enforced per request.** `vision` and `json_mode` were declared and never checked, and `require_tools` was a config-time all-tiers filter rather than a per-request one. LLD §5 already promised this. Fail-closed: reject rather than serve an incapable model. | P6 |
-| D7 | **Streaming may exceed the cap by the final in-flight request.** A reservation is made before the answer exists; the real `usage` arrives afterwards and is reconciled. Bytes already sent cannot be unsent, so the cap is soft by exactly one request's overrun. Documented, bounded, and asserted. | P8 |
+| D5 | **Target:** remove unused pricing configuration. Do not rely on `max_cost_per_1m` for enforcement; see the runbook for the supported blended-rate cap. | P5 |
+| D6 | **Target, not implemented:** verify model capabilities per request and fail closed if none qualify. Current policy raises tiers but does not verify model-level vision or JSON support. | P6 |
+| D7 | **The cap is not a hard billing ceiling.** Attempts reserve an estimate before dispatch and reconcile reported usage when available; admitted calls can exceed the estimate. | P3, P10 |
 
 ---
 
@@ -45,8 +48,7 @@ The two differ by design: `cost_usd` is the provider's real usage for reporting,
 while the budget is charged an estimate and then reconciled. Reconstructing from
 `cost_usd` would silently under- or over-count the cap.
 
-*Check:* `auth::quota_tests::boot_reconstruction_reproduces_live_spend` (integration,
-real restart of the enforcer against a real ledger), plus P10 at runtime.
+*Check:* none; this is a target for future quota persistence.
 
 ### P2 — The window is the UTC calendar month
 
@@ -73,7 +75,7 @@ under test; plus
 The Kani harness named here was exhaustive over a bounded year range and has been
 removed, so what remains is sampling rather than enumeration.
 
-### P3 — Spend is never negative, and a cap is never exceeded by more than one call
+### P3 — Spend is never negative; cap overrun is bounded by admitted calls
 
 ```
 P3a  ∀ key.  spend(key) ≥ 0
@@ -84,12 +86,12 @@ P3a matters because reconciliation is a *negative* adjustment: a reservation
 followed by a real-usage correction. Without a floor, a key could be handed
 negative credit, which `check_budget` would read as headroom.
 
-P3b is a check-then-act bound, not a bug: the check and the charge are separate
-lock acquisitions. The bound is `concurrency_limit ×` the largest single charge.
+P3b is a target bound expressed in terms of in-flight calls and a maximum
+charge, not a hard provider-spend guarantee. Reservations and the admission
+check now share the same spend lock. Actual usage may exceed its reservation.
 
-*Check:* proptest `spend_is_never_negative` in `properties.rs`; `main`
-integration test asserting
-the cap holds across N concurrent streams.
+*Check:* quota property tests in `properties.rs` and gateway regression tests
+for in-flight requests. See the runbook for operator-facing limitations.
 
 ### P10 — Conservation
 
@@ -99,8 +101,9 @@ the cap holds across N concurrent streams.
 ```
 
 A quality-gate escalation makes a second real call and is charged twice. A
-provider-rejected call is charged zero times. A stream is charged once, at
-reservation, then reconciled.
+provider-rejected call leaves no charge after its reservation is refunded.
+Successful calls, including streams, retain one charge reconciled to the
+provider usage when available.
 
 *Check:* proptest `spend_is_never_negative` (spend is monotone non-negative) and
 `the_cap_is_exceeded_by_at_most_one_charge_per_concurrent_request` in
@@ -130,22 +133,22 @@ allowlist had not.
 where `controls` is the set of authorization and quota decisions applied. A cache
 hit must not be a path around a control that a miss would have applied.
 
-*Check:* TLA+ spec `AuthorizationOrdering.tla` — exhaustively explores the
-handler's control order and asserts no control is reachable only on the miss
-path. This is a *state-space* property, so it covers orderings not enumerated by
-hand.
+*Check:* TLC explores the states of `AuthorizationOrdering.tla` under the
+pinned handler order and asserts that serving a cached response cannot skip
+a binding control. It does not explore other orders or execute the handler.
 
 ### P12 — A cache hit is authorized
 
 ```
-P12a  ∀ hit served to key K.  entry.tenant = K.id
+P12a  ∀ semantic hit served to key K.  entry.tenant = K.id
 P12b  ∀ hit served to key K.  K.allowed_tiers = ∅ ∨ entry.tier ∈ K.allowed_tiers
 P12c  ∀ hit served to key K.  check_rate_limit(K) was evaluated for this request
 P12d  ∀ hit served to key K.  check_budget(K) was evaluated for this request
 ```
 
-P12a is tenant isolation. P12b is the tier gate. P12c/d are already satisfied by
-the current ordering and are asserted so a future reordering cannot lose them.
+P12a is tenant isolation for semantic entries; exact entries may be shared
+across keys. P12b gates both caches on the producing tier. P12c/d refer to
+keys with the respective quota configured.
 
 *Check:* integration tests `a_semantic_hit_never_crosses_api_keys`,
 `a_cached_entry_is_not_served_to_a_key_barred_from_its_tier`, plus the TLA+ spec.
@@ -168,8 +171,8 @@ P14d  revoke(K) → ∀ future q.  ¬served(q)
 ### P4 — The tier ladder is monotone in price
 
 ```
-∀ p.  band(p) = the greatest tier t such that price ≤ bound(t)
-P4a  0 < trivial_max < simple_max < standard_max < hard_max
+∀ p.  band(p) = the first tier t with price ≤ bound(t), else Reasoning
+P4a  0 < trivial_max < simple_max < standard_max < hard_max < reasoning_max
 P4b  ∀ p1 ≤ p2.  rank(band(p1)) ≤ rank(band(p2))
 P4c  ∀ bound.  bound is finite
 ```
@@ -211,9 +214,8 @@ property, and should not be read as one.
 ∀ field f in RoutingConfig ∪ TierModelRouteConfig.  f is read by the gateway
 ```
 
-*Check:* `config::tests::every_routing_config_field_is_read` — a checked-in list
-of field names asserted against the fields the gateway actually consults, so
-re-adding an unread field fails the build.
+*Check:* this is a design requirement, not a verified completeness claim for
+all configuration fields.
 
 ### P11 — No silent under-route
 
@@ -221,7 +223,7 @@ re-adding an unread field fails the build.
 P11a  ∀ q.  effective_tier(q) ≥ classified_tier(q)
 P11b  ∀ q.  confidence(q) < threshold ⟹ effective_tier(q) ≥ Standard
 P11c  ∀ q.  task(q) = Reasoning ⟹ effective_tier(q) = Reasoning
-P11d  ∀ q.  override present ⟹ effective_tier(q) = override tier, unmodified
+P11d  ∀ q.  valid override present ⟹ classified_tier(q) = override tier
 P11e  ∀ q.  effective_tier(q) ≥ cascade_floor(q)
 ```
 
@@ -239,11 +241,11 @@ labelled accuracy.
 ### P9 — A cache key is a fingerprint of the request
 
 ```
-P9a  hit(entry, q) ⟹ embedding_text(entry) = embedding_text(q)
+P9a  semantic_hit(entry, q) ⟹ semantic_context(entry) = semantic_context(q)
 P9b  ∀ p ∈ {max_tokens, max_completion_tokens, temperature, top_p, stop}.  p present in q
-                    ⟹ p ∈ embedding_text(q)
-P9c  hit(entry, q) ⟹ tenant(entry) = tenant(q)
-P9d  lookup never returns an entry whose tenant differs
+                    ⟹ p ∈ semantic_context(q)
+P9c  semantic_hit(entry, q) ⟹ tenant(entry) = tenant(q)
+P9d  semantic lookup never returns an entry whose tenant differs
 P9e  ¬hit(entry, q) when max_entries = 0
 ```
 
@@ -353,8 +355,8 @@ Stated so no reader over-reads the claim.
   bytes *inside* a parsed body are covered by P7; the parser that produced the
   body is not.
 - **Concurrency.** No tool used here verifies `tokio` schedules. The state machines that *drive* concurrency
-  (failover counters, quota maps, cache eviction) are modelled in TLA+ as
-  interleavings, which is an abstraction of the real schedule, not the schedule.
+  are not proven correct by the authorization-ordering TLA+ model, which
+  abstracts request controls rather than the runtime scheduler.
 - **Filesystem persistence.** Atomic rename, torn writes, and crash recovery are
   modelled by construction (write-temp-then-rename) and by the corruption tests
   (`corrupt_key_store_is_rejected_rather_than_silently_emptied`), not proven.
@@ -369,20 +371,24 @@ Stated so no reader over-reads the claim.
 
 | Property | Tool | Blocking |
 |---|---|---|
-| P1, P10 | integration test | PR |
+| P1 | **none — D1 not implemented** | — |
+| P10 | gateway regression tests | PR |
 | P2a–d | proptest (reference calendar) | PR |
 | P3a–b | proptest | PR |
 | P7, P15, P16, P17 | proptest, adversarial generators | PR |
-| P4a–c, P5, P9b, P13b | proptest | PR |
+| P4a–c, P9b, P13b | proptest | PR |
+| P5 | design requirement; no completeness check | — |
 | P6a–e | **none — D6 not implemented** | — |
-| P8, P12a–d, P14 | TLA+/TLC | nightly |
+| P8, P12b–d (abstract control ordering) | TLA+/TLC | nightly |
+| P12a, P12b (gateway cache behavior) | integration | PR |
 | P9a–e, P11a–e, P13a/c/d, P15a/b, P16a–c | proptest | PR |
 | P14b–d | integration | PR |
 | mutation kill rate | `cargo-mutants` | nightly (floor) |
 
 ## 9. Verification status
 
-Recorded so the strength of each claim is visible rather than assumed.
+The table records the **original review snapshot**, not current test counts or
+feature status. See §1 for shipped behavior and the current TLA+ results below.
 
 | Layer | Status | Evidence |
 |---|---|---|
@@ -405,27 +411,13 @@ Recorded so the strength of each claim is visible rather than assumed.
 
 ### What the model checker actually established
 
-Not "the model passes" — the specific result:
-
-- `spec/AuthorizationOrdering.cfg` (`CacheConsultsTierGate = TRUE`, the fixed
-  handler): **no error**, 25 states explored, no violation of any of the four P8
-  invariants.
-- `spec/AuthorizationOrderingPrefix.cfg` (`FALSE`, the defect): **violates
-  `P8_TierGateBeforeCache`**, with the counterexample
-
-  ```text
-  tierAllowed = FALSE          the key is barred from the serving tier
-  consulted   = {Auth, RateLimit, Budget}
-  quotaOk     = TRUE
-  servedFromCache = TRUE
-  ```
-
-  which is the reachable state in which a cache hit is served with the tier
-  gate never consulted. That is defect 3, as a machine-generated witness.
-
-Both configurations are checked in, and CI runs the second one with its result
-**inverted**: a pass there means the model has stopped discriminating, which
-would make the first run meaningless.
+The checked-in TLA+ model considers cached and fresh tier authorization
+separately and terminates when the request has been served. The fixed
+configuration (`spec/AuthorizationOrdering.cfg`) generated 50 states, 40
+of them distinct, without violating the checked invariants. The negative
+control (`spec/AuthorizationOrderingPrefix.cfg`) violated
+`P8_TierGateBeforeCache`. CI requires that specific invariant failure in the
+negative control, rather than accepting an unrelated model-checker error.
 
 ### The vacuous-pass trap
 

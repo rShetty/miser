@@ -1,17 +1,25 @@
 # Install Miser with Jev Classification (copy-paste guide)
 
-Every block below is copy-paste-able, in order. At the end you have the Miser
-gateway running locally with **Jev** (TypeSafe System One) classifying every
-prompt and **auto mode** routing each one to the cheapest capable model.
+This guide runs Miser locally with **Jev** (TypeSafe System One) as the default
+classifier. Send model `auto` to let Miser route; the shipped configuration maps
+complexity tiers to fixed OpenRouter models. Replace the example secrets before
+running the commands.
 
 ## 0. Prerequisites
 
 ```bash
-cargo --version || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+cargo --version
 git --version
+openssl version
+jq --version
+lsof -v
 ```
 
-You also need two API keys:
+Use a current stable Rust toolchain ([install Rust](https://rustup.rs/) if
+needed). The commands below use Bash and `curl`; the startup script also
+uses `lsof`.
+
+You need two provider API keys:
 
 | Key | Where to get it | Used for |
 |---|---|---|
@@ -21,78 +29,91 @@ You also need two API keys:
 ## 1. Clone and build
 
 ```bash
+mkdir -p ~/Work
 git clone https://github.com/rShetty/miser.git ~/Work/miser
-cargo build --release --manifest-path ~/Work/miser/Cargo.toml
+cd ~/Work/miser
+cargo build --locked --release -p miser-gateway
 ```
 
-## 2. Store your keys in ~/.env
+## 2. Configure the environment
+
+For a fresh checkout, create the repository `.env` sourced by the startup
+script. Do not overwrite an existing `.env` or key store.
 
 ```bash
-cat >> ~/.env <<'EOF'
-JEV_API_KEY=paste-your-typesafe-key
-OPENROUTER_API_KEY=paste-your-openrouter-key
-EOF
-chmod 600 ~/.env
-# Admin + key-store paths (repo .env, used by start_server.sh)
 cd ~/Work/miser
-grep -q MISER_ADMIN_KEY .env 2>/dev/null || printf 'MISER_ADMIN_KEY=%s\n' "$(openssl rand -hex 24)" >> .env
-grep -q MISER_KEYS_FILE .env 2>/dev/null || echo 'MISER_KEYS_FILE=/home/'"$(whoami)"'/.config/miser/keys.json' >> .env
-mkdir -p ~/.config/miser
+umask 077
+mkdir -p "$HOME/.config/miser"
+if [ ! -e "$HOME/.config/miser/keys.json" ]; then
+  printf '{"keys":[]}\n' > "$HOME/.config/miser/keys.json"
+fi
+if [ ! -e .env ]; then
+  cp config/miser.env.example .env
+  cat >> .env <<'EOF'
+JEV_API_KEY=paste-your-typesafe-key
+MISER_KEYS_FILE="$HOME/.config/miser/keys.json"
+MISER_USAGE_FILE="$HOME/.config/miser/usage.jsonl"
+MISER_AUDIT_FILE="$HOME/.config/miser/audit.jsonl"
+EOF
+  printf 'MISER_ADMIN_KEY=%s\n' "$(openssl rand -hex 24)" >> .env
+fi
 chmod 600 .env
 ```
 
-> Setting `MISER_ADMIN_KEY` switches the gateway from open access to
-> authenticated: every completion request needs an API key (created in
-> step 3), and admin endpoints (catalog refresh, key management) need the
-> admin key. Leave `MISER_ADMIN_KEY` unset only if you want a fully open
-> local gateway — then `/admin/*` is disabled (always 401).
+Edit `.env` to replace `OPENROUTER_API_KEY` and `JEV_API_KEY` with your keys.
+Set `host = "127.0.0.1"` at the top of `config/miser.toml` for local-only access;
+the shipped config listens on all IPv4 interfaces. A configured admin key
+protects `/admin/*` and disables unauthenticated completions. Use a separate
+client key for everyday requests (step 3b).
 
-Quick check that both keys work (expect `200` from each):
+For **TypeSafe direct** and OpenRouter, check both keys (expect `200`):
 
 ```bash
-set -a; source ~/.env; set +a
+set -a; source .env; set +a
 curl -s -o /dev/null -w 'jev: %{http_code}\n' https://api.typesafe.ai/v1/systemone \
   -H "Authorization: Bearer $JEV_API_KEY" -H "Content-Type: application/json" \
   -d '{"model":"jev-latest","state":{"request":"hi"},"questions":{"t":{"type":"choice","instructions":"tier?","criteria":{"trivial":"t","simple":"s","standard":"m","hard":"h","reasoning":"r"}}}}'
-curl -s -o /dev/null -w 'openrouter: %{http_code}\n' https://openrouter.ai/api/v1/auth/key \
+curl -s -o /dev/null -w 'openrouter: %{http_code}\n' https://openrouter.ai/api/v1/key \
   -H "Authorization: Bearer $OPENROUTER_API_KEY"
 ```
 
-If the OpenRouter check prints `401` — or sourcing `~/.env` prints
-`command not found: sk-or-v1-…` — the key line is malformed. Each line must be
-exactly `KEY=value` with no spaces or prefixes: a line like
-`OPENROUTER_API_KEY=openrouter sk-or-v1-…` silently fails to set the variable
-(the shell instead tries to execute everything after the space).
+If the [OpenRouter key check](https://openrouter.ai/docs/api/api-reference/api-keys/get-current-api-key)
+prints `401`, check that the credential is valid and
+that the assignment contains only the key (no `openrouter` or `Bearer` prefix).
+A sourced `.env` is shell syntax; an unquoted space after a value starts a
+separate word and may cause the shell to try to execute part of the key.
+
+For **Vercel AI Gateway**, skip the TypeSafe-direct curl check and set
+`base_url = "https://ai-gateway.vercel.sh/v1"`, `path = "/evaluate"`, and
+`model = "typesafe-ai/jev"` in both `[classifier.jev]` and `[quality.judge]`.
+The judge uses `JEV_API_KEY` too unless configured with its own key.
 
 ## 3. Start the gateway
 
 ```bash
 cd ~/Work/miser
-cp ~/.env .env                # start_server.sh loads the repo .env
-grep -q MISER_ADMIN_KEY .env || printf 'MISER_ADMIN_KEY=%s\n' "$(openssl rand -hex 24)" >> .env
-grep -q MISER_KEYS_FILE .env || echo "MISER_KEYS_FILE=$HOME/.config/miser/keys.json" >> .env
-mkdir -p ~/.config/miser && chmod 600 .env
 ./start_server.sh
 curl -fsS http://127.0.0.1:8787/health/live
 ```
 
 ## 3b. Create an API key for your clients
 
-With `MISER_ADMIN_KEY` set, completion requests must carry a gateway API key:
+Create a separate gateway bearer key for your clients:
 
 ```bash
 cd ~/Work/miser && set -a && source .env && set +a
-curl -s -X POST http://127.0.0.1:8787/admin/keys \
+curl -fsS -X POST http://127.0.0.1:8787/admin/keys \
   -H "Authorization: Bearer $MISER_ADMIN_KEY" -H "Content-Type: application/json" \
   -d '{"owner":"local","client":"omp"}' | jq -r .key
-# → miser_…  (shown once — store it in ~/.env as MISER_API_KEY=…)
+# The full miser_… key is shown once. Store it in your client environment.
 ```
 
 ## 3c. Catalog routing (model selection)
 
-In `catalog` mode (default in `config/miser.toml`) the gateway splits every
-OpenRouter model into the five complexity tiers by input price, pins one
-model per tier, and **sticks to it** — no per-request model switching:
+The shipped `routing.mode = "fixed"` uses the configured `[tiers.*].model`
+values. To opt into price-based pins, set `routing.mode = "catalog"` in
+`config/miser.toml` and restart. It groups priced OpenRouter models into
+bands and filters candidates by tool support, context length and price:
 
 ```bash
 cd ~/Work/miser && set -a && source .env && set +a
@@ -104,41 +125,36 @@ curl -s http://127.0.0.1:8787/admin/catalog \
   -H "Authorization: Bearer $MISER_ADMIN_KEY" | jq
 ```
 
-Stability rules: pins change only on an explicit refresh and only when a
-candidate is ≥25% cheaper (`routing.switch_saving_ratio`); repeated upstream
-failures (default 3 consecutive 5xx/429/transport errors) fail a tier over
-to its next candidate until restart; the snapshot persists to
-`catalog/models.json` and survives restarts without re-fetching.
+See [Architecture](./ARCHITECTURE.md#catalog-routing) for refresh, failover,
+and snapshot behavior.
 
 ## 4. Prove classification goes through Jev
 
-The `x-miser-classifier` header must say `jev` — if it says `heuristic`, see
-troubleshooting below.
+For a fresh completion without an override, `x-miser-classifier: jev`
+confirms Jev made the classification. Use a new prompt if the response is
+cached, or see troubleshooting if the header says `heuristic`.
 
 ```bash
-set -a; source ~/.env; set +a
-curl -sD - -o /dev/null http://127.0.0.1:8787/v1/chat/completions \
+export MISER_API_KEY='paste-your-gateway-key-from-step-3b'
+curl -fsSD - -o /dev/null http://127.0.0.1:8787/v1/chat/completions \
   -H "Authorization: Bearer $MISER_API_KEY" -H "Content-Type: application/json" \
   -d '{"model":"auto","messages":[{"role":"user","content":"explain database indexes"}]}' \
   | grep -iE 'x-miser-tier|x-miser-classifier'
 ```
 
-Expected:
-
-```text
-x-miser-tier: simple
-x-miser-classifier: jev
-```
+Expect `x-miser-classifier: jev`. `x-miser-tier` shows the tier actually used,
+which can differ from the classifier's tier after policy or quality checks.
 
 ## 5. (Optional) Verify classification quality
 
 ```bash
-cd ~/Work/miser && set -a && source ~/.env && set +a
+cd ~/Work/miser && set -a && source .env && set +a
 scripts/classifier_benchmark.sh evals/classifier_cases.jsonl heuristic jev
 ```
 
-Expected: Jev exact ≥ 0.87, adjacent ≥ 0.99, zero failures (methodology and
-tuned numbers in [EVALUATION.md](EVALUATION.md)).
+This runs live Jev evaluations and incurs provider charges. See
+[Evaluation Methodology](EVALUATION.md) for historical results and how to
+interpret them; live accuracy is not a guaranteed threshold.
 
 ## 6. Point your coding agent at Miser (auto mode)
 
@@ -162,8 +178,8 @@ from step 3b):
 }
 ```
 
-OMP — `~/.omp/agent/models.yml` (`MISER_API_KEY` lives in `~/.env`; omp
-resolves env-var names in `apiKey`):
+OMP — `~/.omp/agent/models.yml` (export `MISER_API_KEY` before launching OMP;
+OMP resolves environment variable names in `apiKey`):
 
 ```yaml
 providers:
@@ -175,7 +191,7 @@ providers:
     models:
       - id: auto
         name: Miser Auto
-        contextWindow: 200000 # largest routed tier (claude-sonnet-4)
+        contextWindow: 65536 # set to a limit all of your routed models support
         maxTokens: 8192
 ```
 
@@ -184,27 +200,28 @@ Only **new** sessions pick this up — running sessions keep their startup
 catalog.
 
 Any OpenAI-compatible client works the same way: `baseURL` =
-`http://127.0.0.1:8787/v1`, model `auto`. Every request is classified by Jev
-(~340 ms p50, ≈ $0.05 per 1,000 prompts) and routed to the cheapest capable
-tier — `trivial` prompts stop paying frontier-model prices.
+`http://127.0.0.1:8787/v1`, model `auto`, with your gateway key. Fresh requests
+without an override are classified by Jev in the shipped configuration.
 
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|
 | `x-miser-classifier: heuristic` under mode `jev` | missing/invalid key, endpoint down, timeout too tight | re-run the step-2 check, inspect `server.log`, raise `[classifier.jev].timeout_ms` (default 3000) |
-| OpenRouter key check prints `401` or sourcing `~/.env` errors `command not found: sk-or-v1-…` | key line has a space or stray prefix (e.g. `OPENROUTER_API_KEY=openrouter sk-or-v1-…`) | fix the line to exactly `OPENROUTER_API_KEY=sk-or-v1-…`, re-source, re-check |
+| OpenRouter key check prints `401` or sourcing `.env` reports a shell error | invalid credential or malformed assignment | check the key and assign it without a prefix in `.env`, re-source, re-check |
+| `MISER_KEYS_FILE` is not set or does not exist | missing `.env` setting or missing store file | follow step 2; do not overwrite an existing store |
 | Gateway exits: "provider API key is required" | `OPENROUTER_API_KEY` not set | add it to `.env`, rerun `./start_server.sh` |
 | Port 8787 already in use | previous instance | `kill $(cat server.pid) && rm server.pid`, rerun `./start_server.sh` |
 | 401 from typesafe.ai | key revoked or wrong surface | direct keys are TypeSafe Console keys; Vercel keys need `base_url = "https://ai-gateway.vercel.sh/v1"`, `path = "/evaluate"`, `model = "typesafe-ai/jev"` in `config/miser.toml` |
 
-A missing or failing Jev key never takes the gateway down — classification
-degrades to the built-in zero-cost heuristic and `x-miser-classifier` flips to
-`heuristic`, which is how you detect it.
+A missing or failing Jev key degrades classification to the built-in heuristic
+rather than stopping the gateway. The classifier header on fresh completions
+and the gateway log make this visible.
 
 ## What was installed
 
 - `~/Work/miser` — the gateway (release binary at `target/release/miser-gateway`)
-- `~/.env` / `~/Work/miser/.env` — your keys (never committed)
+- `~/Work/miser/.env` — server credentials (never committed)
+- `~/.config/miser/` — key store, usage ledger, and audit log
 - `server.log`, `server.pid` in `~/Work/miser` — runtime artifacts
-- Stop: `kill $(cat ~/Work/miser/server.pid)`; restart: `./start_server.sh`
+- From `~/Work/miser`, stop with `./stop_server.sh`; start again with `./start_server.sh`

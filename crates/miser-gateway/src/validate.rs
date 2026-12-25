@@ -1,4 +1,4 @@
-use miser_types::{ClassifierEndpointConfig, GatewayConfig};
+use miser_types::{ClassifierEndpointConfig, ComplexityTier, GatewayConfig};
 
 /// Classifier stages the gateway knows how to execute. Anything else is a
 /// config typo that would silently disable part of the pipeline.
@@ -23,16 +23,30 @@ pub fn validate_config(config: &GatewayConfig) -> Result<(), String> {
     if let Err(message) = miser_dlp::DlpEngine::compile(&config.dlp) {
         errors.push(message);
     }
-    if config.dlp.sentiel.enabled && config.dlp.sentiel.url.trim().is_empty() {
-        errors.push("dlp.sentiel.url must not be empty when dlp.sentiel.enabled is true".into());
+    if config.dlp.sentiel.enabled {
+        validate_base_url(
+            "dlp.sentiel.url",
+            &config.dlp.sentiel.url,
+            true,
+            &mut errors,
+        );
     }
 
-    if config.tiers.is_empty() {
-        errors.push("no tiers configured".to_string());
-    }
-    for (tier, route) in &config.tiers {
-        if route.model.trim().is_empty() {
-            errors.push(format!("tiers.{tier:?}.model must not be empty"));
+    // Every tier is reachable, including from session continuity or a quality
+    // retry. Catalog mode also reads generation options from these routes.
+    for tier in [
+        ComplexityTier::Trivial,
+        ComplexityTier::Simple,
+        ComplexityTier::Standard,
+        ComplexityTier::Hard,
+        ComplexityTier::Reasoning,
+    ] {
+        match config.tiers.get(&tier) {
+            None => errors.push(format!("tiers.{tier:?} must be configured")),
+            Some(route) if route.model.trim().is_empty() => {
+                errors.push(format!("tiers.{tier:?}.model must not be empty"));
+            }
+            Some(_) => {}
         }
     }
 
@@ -64,6 +78,38 @@ pub fn validate_config(config: &GatewayConfig) -> Result<(), String> {
     validate_endpoint("classifier.jev", &config.classifier.jev, &mut errors);
     if let Some(judge) = &config.quality.judge {
         validate_endpoint("quality.judge", judge, &mut errors);
+    }
+
+    for (field, value) in [
+        (
+            "classifier.confidence_threshold",
+            config.classifier.confidence_threshold,
+        ),
+        (
+            "classifier.cascade.verify_below",
+            config.classifier.cascade.verify_below,
+        ),
+        (
+            "classifier.cascade.verify_confidence",
+            config.classifier.cascade.verify_confidence,
+        ),
+        (
+            "classifier.security.threshold",
+            config.classifier.security.threshold,
+        ),
+        ("quality.minimum_score", config.quality.minimum_score),
+        (
+            "cache.similarity_threshold",
+            config.cache.similarity_threshold,
+        ),
+        (
+            "cache.semantic_candidate_threshold",
+            config.cache.semantic_candidate_threshold,
+        ),
+    ] {
+        if !(0.0..=1.0).contains(&value) {
+            errors.push(format!("{field} must be between 0 and 1"));
+        }
     }
 
     validate_base_url(
@@ -120,9 +166,7 @@ pub fn validate_config(config: &GatewayConfig) -> Result<(), String> {
 }
 
 fn validate_endpoint(prefix: &str, endpoint: &ClassifierEndpointConfig, errors: &mut Vec<String>) {
-    // Derived `Default` leaves disabled endpoints with timeout_ms = 0, which
-    // is harmless while no traffic can reach them; only fail-fast on
-    // endpoints that are actually enabled.
+    // A zero timeout is harmless for an endpoint that cannot receive traffic.
     if endpoint.enabled {
         if endpoint.timeout_ms == 0 {
             errors.push(format!("{prefix}.timeout_ms must be greater than 0"));
@@ -157,6 +201,9 @@ fn validate_base_url(key: &str, value: &str, required: bool, errors: &mut Vec<St
     }
     match reqwest::Url::parse(value) {
         Ok(url) => match url.scheme() {
+            "http" | "https" if url.query().is_some() || url.fragment().is_some() => {
+                errors.push(format!("{key} must not contain a query or fragment"));
+            }
             "http" | "https" => {}
             scheme => errors.push(format!("{key} must use http or https (found '{scheme}')")),
         },
@@ -167,7 +214,6 @@ fn validate_base_url(key: &str, value: &str, required: bool, errors: &mut Vec<St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use miser_types::ComplexityTier;
     use serde_json::json;
 
     fn base_config() -> GatewayConfig {
@@ -214,6 +260,26 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_missing_route_and_invalid_thresholds() {
+        let mut config = base_config();
+        config.tiers.remove(&ComplexityTier::Hard);
+        config.quality.minimum_score = f32::NAN;
+        config.cache.similarity_threshold = 1.5;
+        let error = validate_config(&config).unwrap_err();
+        assert!(error.contains("tiers.Hard must be configured"), "{error}");
+        assert!(error.contains("quality.minimum_score"), "{error}");
+        assert!(error.contains("cache.similarity_threshold"), "{error}");
+    }
+
+    #[test]
+    fn rejects_a_base_url_that_cannot_be_extended_with_a_path() {
+        let mut config = base_config();
+        config.provider.base_url = "https://example.com/api?tenant=test".to_owned();
+        let error = validate_config(&config).unwrap_err();
+        assert!(error.contains("provider.base_url must not contain a query or fragment"));
+    }
+
+    #[test]
     fn rejects_unknown_classifier_stage() {
         let mut config = base_config();
         config.classifier.stages = vec!["override".to_string(), "vibes".to_string()];
@@ -245,10 +311,7 @@ mod tests {
     }
 
     #[test]
-    fn allows_derived_default_timeout_on_disabled_endpoint() {
-        // `ClassifierEndpointConfig::default()` yields timeout_ms = 0; a
-        // disabled endpoint never issues requests so this must not block
-        // startup.
+    fn allows_zero_timeout_on_disabled_endpoint() {
         let mut config = base_config();
         config.classifier.local_llm.timeout_ms = 0;
         assert_eq!(validate_config(&config), Ok(()));

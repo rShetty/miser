@@ -15,10 +15,12 @@ does not talk to the network.
 import hashlib
 import json
 import os
-import subprocess
+from pathlib import Path
+import shlex
 import sys
+import time
 
-GATEWAY = "http://127.0.0.1:8787"
+PROJECT = Path(__file__).resolve().parent.parent
 
 
 def sha(text: str) -> str:
@@ -39,66 +41,46 @@ def classify(candidate: str | None, keys: list) -> tuple[str, str]:
     if candidate is None:
         return "absent", "no key to test"
 
-    hashes = {key.get("key_hash"): key for key in keys}
-    # The gateway strips a `miser_` prefix before hashing, so both forms are
-    # tried -- sending the wrong one is an easy mistake and looks identical.
-    for label, secret in (
-        ("as-is", candidate),
-        ("miser_ prefix stripped", candidate[len("miser_"):] if candidate.startswith("miser_") else "miser_" + candidate),
-    ):
-        match = hashes.get(sha(secret))
-        if match is None:
+    candidate_hash = sha(candidate.removeprefix("miser_"))
+    for key in keys:
+        if key.get("key_hash") != candidate_hash:
             continue
-        if not match.get("active", True):
-            return "revoked", f"{match['id']} matches but active=false -> 403"
-        expires = match.get("expires_at")
-        if expires:
-            import time
-
-            if expires < int(time.time()):
-                return "expired", f"{match['id']} expired at {expires} -> 403"
-        return "valid", f"{label} matches {match['id']} (owner={match.get('owner')!r})"
+        if not key.get("active", True):
+            return "revoked", f"{key['id']} matches but active=false -> 403"
+        expires = key.get("expires_at")
+        if expires is not None and int(time.time()) >= expires:
+            return "expired", f"{key['id']} expired at {expires} -> 403"
+        return "valid", f"matches {key['id']} (owner={key.get('owner')!r})"
     return "unknown", "matches no key_hash in the store"
 
 
-def read_env_value(name: str) -> tuple[str | None, str]:
-    """Where is `name` defined, if anywhere? Never prints the value."""
-    found = []
-    for candidate in ("~/.env", ".env"):
-        path = os.path.expanduser(candidate)
-        if not os.path.isfile(path):
-            continue
-        for line in open(path):
-            if line.strip().startswith(f"{name}="):
-                found.append((candidate, line.split("=", 1)[1].strip()))
-    if not found:
-        return None, ""
-    return found[0][1], ", ".join(where for where, _ in found)
+def read_assignment(path: Path, name: str) -> str | None:
+    """Read literal assignments without sourcing the file or printing values."""
+    value = None
+    if path.is_file():
+        for line in path.read_text().splitlines():
+            line = line.lstrip().removeprefix("export ").lstrip()
+            if line.startswith(f"{name}="):
+                words = shlex.split(line, comments=True)
+                if len(words) != 1:
+                    raise ValueError(f"unsupported {name} assignment in {path}")
+                value = words[0].split("=", 1)[1]
+    return value
 
 
 def main() -> int:
-    store_path = os.environ.get("MISER_KEYS_FILE")
-    if not store_path:
-        for candidate in ("~/.env", ".env"):
-            path = os.path.expanduser(candidate)
-            if os.path.isfile(path):
-                for line in open(path):
-                    if line.strip().startswith("MISER_KEYS_FILE="):
-                        store_path = line.split("=", 1)[1].strip()
-                        break
-            if store_path:
-                break
+    store_path = read_assignment(PROJECT / ".env", "MISER_KEYS_FILE")
+    if store_path is None:
+        store_path = os.environ.get("MISER_KEYS_FILE", "/etc/miser/keys.json")
 
     print("1. which store would the gateway read?")
     if not store_path:
-        print("   MISER_KEYS_FILE is unset -> the gateway falls back to")
-        print("   /etc/miser/keys.json. If that is empty or absent, EVERY key")
-        print("   is rejected with exactly this 401, and it looks like a bad key.")
-        print("   THIS IS THE MOST COMMON CAUSE.")
+        print("   MISER_KEYS_FILE is set but empty; the startup script will refuse it.")
         return 1
-    print(f"   {os.path.expanduser(store_path)}")
+    store_file = PROJECT / Path(store_path).expanduser()
+    print(f"   {store_file}")
 
-    keys, error = load_store(store_path)
+    keys, error = load_store(str(store_file))
     if keys is None:
         print(f"   cannot read it: {error}")
         return 1
@@ -111,7 +93,13 @@ def main() -> int:
 
     print()
     print("2. does the client's key authenticate against THAT store?")
-    candidate, where = read_env_value("MISER_API_KEY")
+    candidate = os.environ.get("MISER_API_KEY")
+    where = "process environment"
+    for path in (Path.home() / ".env", PROJECT / ".env"):
+        if candidate is not None:
+            break
+        candidate = read_assignment(path, "MISER_API_KEY")
+        where = str(path)
     if candidate is None:
         print("   MISER_API_KEY is not defined in ~/.env or .env.")
         print("   The client then sends an empty or literal value, which the")
@@ -122,43 +110,11 @@ def main() -> int:
         print(f"   defined in: {where}")
         print(f"   verdict:    {verdict} -- {detail}")
 
-    print()
-    print("3. is the gateway even up, and which process is it?")
-    try:
-        out = subprocess.run(
-            ["pgrep", "-af", "miser-gateway"], capture_output=True, text=True, timeout=10
-        ).stdout.strip()
-        print("   " + (out.replace("\n", "\n   ") if out else "not running"))
-        if out:
-            binary = out.split()[1]
-            mtime = subprocess.run(
-                ["stat", "-c", "%y", binary], capture_output=True, text=True, timeout=10
-            ).stdout.strip()
-            print(f"   binary: {binary}")
-            print(f"   built:  {mtime}")
-            print("   (a binary older than your source is running the old code)")
-    except Exception as error:  # noqa: BLE001
-        print(f"   could not check: {error}")
-
-    print()
-    print("4. live check with the key the gateway will actually see")
-    try:
-        out = subprocess.run(
-            [
-                "curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}",
-                "-X", "POST", f"{GATEWAY}/v1/chat/completions",
-                "-H", f"Authorization: Bearer {candidate}",
-                "-H", "Content-Type: application/json",
-                "-d", '{"model":"auto","messages":[{"role":"user","content":"hi"}]}',
-            ],
-            capture_output=True, text=True, timeout=60,
-        ).stdout.strip()
-        print(f"   HTTP {out}  (200 = the key is fine and the fault is elsewhere)")
-    except Exception as error:  # noqa: BLE001
-        print(f"   could not reach {GATEWAY}: {error}")
-
-    return 0
+    return 0 if candidate is not None and verdict == "valid" else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (OSError, ValueError):
+        sys.exit("Unable to read a literal local configuration; check the environment and .env files.")

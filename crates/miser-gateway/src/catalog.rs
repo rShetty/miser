@@ -202,13 +202,8 @@ impl CatalogRouter {
         if state.active.get(&tier).map(String::as_str) != Some(model) {
             return None;
         }
-        // Resolve the successor *before* touching the counter. A tier whose
-        // active model is absent from its own candidate list has no successor,
-        // and incrementing first would leave a count that only ever grows and
-        // can never be cleared or promoted past -- an unbounded, permanently
-        // un-clearable figure that `summary_json` would report.
         let count = state.failures.entry(tier).or_insert(0);
-        *count += 1;
+        *count = count.saturating_add(1);
         if *count < threshold.max(1) {
             return None;
         }
@@ -280,33 +275,6 @@ impl CatalogRouter {
             return Err("catalog fetch returned no models; keeping the current pins".to_owned());
         }
         let mut snapshot = partition(&models, routing, &self.current_pins());
-
-        // A tier whose filtered pool is empty keeps its previous pin — the
-        // gateway can still route to it even though this refresh saw no
-        // viable candidates.
-        {
-            let state = self.state.lock().map_err(|_| "catalog lock poisoned")?;
-            for tier in ALL_TIERS {
-                if let Some(previous) = state.snapshot.pins.get(&tier) {
-                    snapshot
-                        .pins
-                        .entry(tier)
-                        .or_insert_with(|| previous.clone());
-                }
-            }
-        }
-        // ...but the *candidate list* it kept was validated against the
-        // catalog this refresh just superseded. Carrying it forward verbatim
-        // let `report_failure` promote a successor that this refresh proved is
-        // not in the catalog at all — a delisted or delisted-by-filter id. And
-        // because a 404 from a delisted model is classed as a *client* error,
-        // `report_failure` is never called again, so the tier stayed wedged on
-        // the stale pin with no route out. Keeping the pin is deliberate; the
-        // stale candidates are not.
-        for pin in snapshot.pins.values_mut() {
-            pin.candidates
-                .retain(|id| snapshot.model_tiers.contains_key(id));
-        }
         snapshot.fetched_at = Some(unix_now());
         snapshot.source = "openrouter".to_owned();
 
@@ -458,7 +426,8 @@ impl CatalogRouter {
 
 /// Splits the catalog into the five tiers by input price and picks sticky
 /// pins with hysteresis. Every model lands in `model_tiers` (the full
-/// split); only filter-passing models become candidates.
+/// split); only filter-passing models become candidates. A tier with no
+/// candidates keeps its previous pin but has nowhere to fail over.
 pub fn partition(
     models: &[CatalogModel],
     routing: &RoutingConfig,
@@ -513,6 +482,15 @@ pub fn partition(
                 .then(a.id.cmp(&b.id))
         });
         if pool.is_empty() {
+            if let Some(previous) = previous_pins.get(&tier) {
+                pins.insert(
+                    tier,
+                    TierPin {
+                        model: previous.model.clone(),
+                        candidates: Vec::new(),
+                    },
+                );
+            }
             continue;
         }
         let chosen = match previous_pins.get(&tier) {
@@ -644,12 +622,12 @@ fn pin_choice<'a>(
 
 /// Normalizes the provider's `/models` payload into [`CatalogModel`]s.
 pub fn parse_catalog(data: &Value) -> Vec<CatalogModel> {
-    let entries = data
-        .get("data")
+    data.get("data")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    entries.iter().filter_map(parse_model).collect()
+        .into_iter()
+        .flatten()
+        .filter_map(parse_model)
+        .collect()
 }
 
 fn parse_model(entry: &Value) -> Option<CatalogModel> {
@@ -659,7 +637,7 @@ fn parse_model(entry: &Value) -> Option<CatalogModel> {
         .and_then(Value::as_str)
         .unwrap_or(&id)
         .to_owned();
-    let pricing = entry.get("pricing").cloned().unwrap_or(Value::Null);
+    let pricing = entry.get("pricing").unwrap_or(&Value::Null);
     // A price that is present but not a finite number ("NaN", "inf", "1e400")
     // means the provider is telling us nothing usable about this model, so the
     // model is dropped rather than given a substitute price. Both substitutes
@@ -1936,6 +1914,28 @@ mod tests {
         assert!(
             parse_catalog(&json!({})).is_empty(),
             "missing data array yields no models"
+        );
+    }
+
+    #[test]
+    fn empty_tier_does_not_fail_over_to_a_model_that_changed_bands() {
+        let previous = BTreeMap::from([(
+            ComplexityTier::Simple,
+            TierPin {
+                model: "incumbent/model".into(),
+                candidates: vec!["incumbent/model".into(), "backup/model".into()],
+            },
+        )]);
+        let models = [model("incumbent/model", 0.2), model("backup/model", 0.3)];
+        let snapshot = partition(&models, &routing(), &previous);
+        let router = router_with_pins(snapshot.pins);
+        assert_eq!(
+            router.report_failure(ComplexityTier::Simple, "incumbent/model", 1),
+            None
+        );
+        assert_eq!(
+            router.active_model(ComplexityTier::Simple).as_deref(),
+            Some("incumbent/model")
         );
     }
 

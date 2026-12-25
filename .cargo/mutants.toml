@@ -84,6 +84,6 @@ skip_calls = [
     "push",
 ]
 
-# Treat a mutant that times out as killed. Without this, any test that runs a
-# real HTTP server is scored as a survivor, which is noise rather than signal.
+# When deriving the timeout from the baseline, allow at least 30 seconds.
+# CI's explicit --timeout 300 takes precedence and timeouts fail the shard.
 minimum_test_timeout = 30

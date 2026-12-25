@@ -1,5 +1,5 @@
-use clap::Parser;
-use miser_classifier::Classifier;
+use clap::{Parser, ValueEnum};
+use miser_classifier::create_classifier;
 use miser_types::{ChatCompletionRequest, ClassifierConfig, ClassifierMode, ComplexityTier};
 use serde::Deserialize;
 mod dlp;
@@ -15,8 +15,8 @@ use std::{
 struct Args {
     #[arg(long, default_value = "evals/cases.jsonl")]
     corpus: String,
-    #[arg(long)]
-    mode: Option<String>,
+    #[arg(long, value_enum)]
+    mode: Option<EvalMode>,
     /// TOML gateway config supplying classifier endpoint settings
     /// (defaults to built-in empty config; heuristic-only runs need none).
     #[arg(long)]
@@ -31,17 +31,16 @@ struct Args {
     /// USD per 1M output tokens for the classifier model (Jev default 0.16).
     #[arg(long, default_value_t = default_price_out())]
     price_out: f64,
-    /// USD per 1M input tokens for the strongest model, used only for the
-    /// counterfactual "what if everything went to the top tier" baseline.
+    /// USD per 1M input tokens for repricing classification at frontier rates.
     #[arg(long, default_value_t = 3.0)]
     frontier_price_in: f64,
-    /// USD per 1M output tokens for the strongest model (baseline only).
+    /// USD per 1M output tokens for repricing classification at frontier rates.
     #[arg(long, default_value_t = 15.0)]
     frontier_price_out: f64,
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["dlp", "dlp_eval"])]
     quality: Option<String>,
     /// Run the offline DLP policy simulator instead of the classifier eval.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "dlp_eval")]
     dlp: bool,
     /// Policy name to simulate (default: standard).
     #[arg(long, default_value = "standard")]
@@ -58,6 +57,28 @@ struct Args {
     /// Run a labelled DLP detector corpus and report precision/recall per detector.
     #[arg(long)]
     dlp_eval: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+#[value(rename_all = "snake_case")]
+enum EvalMode {
+    Heuristic,
+    LocalLlm,
+    CloudLlm,
+    Jev,
+    Hybrid,
+}
+
+impl From<EvalMode> for ClassifierMode {
+    fn from(mode: EvalMode) -> Self {
+        match mode {
+            EvalMode::Heuristic => Self::Heuristic,
+            EvalMode::LocalLlm => Self::LocalLlm,
+            EvalMode::CloudLlm => Self::CloudLlm,
+            EvalMode::Jev => Self::Jev,
+            EvalMode::Hybrid => Self::Hybrid,
+        }
+    }
 }
 
 fn default_price_in() -> f64 {
@@ -109,17 +130,24 @@ async fn main() -> anyhow::Result<()> {
     if let Some(path) = args.quality.as_deref() {
         return quality::run(path);
     }
-    let mode = args.mode.as_deref().map(|mode| match mode {
-        "heuristic" => ClassifierMode::Heuristic,
-        "local_llm" => ClassifierMode::LocalLlm,
-        "cloud_llm" => ClassifierMode::CloudLlm,
-        "jev" => ClassifierMode::Jev,
-        _ => ClassifierMode::Hybrid,
-    });
+    for (name, price) in [
+        ("price-in", args.price_in),
+        ("price-out", args.price_out),
+        ("frontier-price-in", args.frontier_price_in),
+        ("frontier-price-out", args.frontier_price_out),
+    ] {
+        anyhow::ensure!(
+            price.is_finite() && price >= 0.0,
+            "--{name} must be finite and nonnegative"
+        );
+    }
+    let mode = args.mode.map(ClassifierMode::from);
     let mut config = match args.config.as_deref() {
         Some(path) => {
             let raw = std::fs::read_to_string(path)?;
-            let gateway: miser_types::GatewayConfig = toml::from_str(&raw)?;
+            let gateway: miser_types::GatewayConfig = toml::from_str(&raw).map_err(|error| {
+                anyhow::anyhow!("invalid gateway config {path}: {}", error.message())
+            })?;
             gateway.classifier
         }
         None => {
@@ -156,20 +184,23 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     }
-    let classifier = Classifier::new(config)?;
-    let classifier = std::sync::Arc::new(classifier);
-    let mode_name = classifier.mode_name();
     let reader = BufReader::new(File::open(&args.corpus)?);
     let mut cases: Vec<Case> = Vec::new();
-    for line in reader.lines() {
+    for (index, line) in reader.lines().enumerate() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
-        cases.push(serde_json::from_str(&line)?);
+        cases.push(
+            serde_json::from_str(&line)
+                .map_err(|error| anyhow::anyhow!("{}:{}: {error}", args.corpus, index + 1))?,
+        );
     }
-    let concurrency = args.concurrency.max(1);
-    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency));
+    anyhow::ensure!(!cases.is_empty(), "classifier corpus contains no cases");
+    let classifier = create_classifier(config)?;
+    let mode_name = classifier.mode_name();
+    let n = cases.len();
+    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(args.concurrency.clamp(1, n)));
     let mut handles = Vec::with_capacity(cases.len());
     for case in cases {
         let classifier = classifier.clone();
@@ -180,21 +211,16 @@ async fn main() -> anyhow::Result<()> {
             output.map(|output| (case, output))
         }));
     }
-    let mut indexed: Vec<Option<(Case, miser_types::ClassificationResult)>> =
-        Vec::with_capacity(handles.len());
-    for handle in handles {
-        indexed.push(Some(handle.await??));
-    }
-    let mut outcomes: Vec<(ComplexityTier, ComplexityTier)> = Vec::with_capacity(indexed.len());
-    let mut latency_ms: Vec<u64> = Vec::new();
+    let mut outcomes: Vec<(ComplexityTier, ComplexityTier)> = Vec::with_capacity(n);
+    let mut latency_ms: Vec<u64> = Vec::with_capacity(n);
     let mut fallbacks = 0usize;
     let mut input_tokens = 0u64;
     let mut output_tokens = 0u64;
     let mut matrix: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     let mut escalated = 0usize;
     let mut cascaded = 0usize;
-    for slot in indexed.iter_mut() {
-        let (case, output) = slot.take().expect("all results collected");
+    for handle in handles {
+        let (case, output) = handle.await??;
         latency_ms.push(output.latency_ms);
         // Escalation is the cost side of the trade-off. Accuracy on its own
         // cannot distinguish a well-tuned router from one that sends everything
@@ -231,8 +257,13 @@ async fn main() -> anyhow::Result<()> {
             .entry(format!("{:?}", output.tier))
             .or_default() += 1;
         println!(
-            "{} expected={:?} predicted={:?} confidence={:.2} classifier={}",
-            case.id, case.expected_tier, output.tier, output.confidence, output.classifier
+            "{} expected={:?} predicted={:?} confidence={} classifier={} latency_ms={}",
+            case.id,
+            case.expected_tier,
+            output.tier,
+            output.confidence,
+            output.classifier,
+            output.latency_ms,
         );
         outcomes.push((case.expected_tier, output.tier));
     }
@@ -247,67 +278,33 @@ async fn main() -> anyhow::Result<()> {
         total_cases = metrics.total,
         fallbacks = fallbacks,
     );
-    if !latency_ms.is_empty() {
-        let (avg, p50, p95, p99) = latency_stats(&latency_ms);
-        println!(
-            "latency_ms_avg={avg:.1} latency_ms_p50={p50} latency_ms_p95={p95} latency_ms_p99={p99}"
-        );
-    }
+    let (avg, p50, p95, p99, max) = latency_stats(&mut latency_ms);
+    println!(
+        "latency_ms_avg={avg:.1} latency_ms_p50={p50} latency_ms_p95={p95} latency_ms_p99={p99}"
+    );
+    println!(
+        "escalation_rate={:.4} cascaded_rate={:.4} latency_p50_ms={p50} latency_p95_ms={p95} latency_mean_ms={avg:.1} latency_max_ms={max}",
+        escalated as f64 / n as f64,
+        cascaded as f64 / n as f64,
+    );
+
+    // Reprice the measured classifier token volume at frontier rates; this
+    // does not estimate the cost of generating completions for these requests.
     if input_tokens > 0 || output_tokens > 0 {
-        let cost =
-            input_tokens as f64 / 1e6 * args.price_in + output_tokens as f64 / 1e6 * args.price_out;
-        let per_1k = if metrics.total > 0 {
-            cost / metrics.total as f64 * 1000.0
-        } else {
-            0.0
-        };
+        let cost = input_tokens as f64 / 1_000_000.0 * args.price_in
+            + output_tokens as f64 / 1_000_000.0 * args.price_out;
+        let per_1k = cost / n as f64 * 1000.0;
         println!(
             "tokens_in={input_tokens} tokens_out={output_tokens} classification_cost_usd={cost:.4} cost_per_1k_classifications_usd={per_1k:.4}"
         );
-    }
-    // Latency percentiles. p95 rather than the mean: routing latency is
-    // tail-dominated, and a mean hides the requests that actually stall a user.
-    let mut sorted = latency_ms.clone();
-    sorted.sort_unstable();
-    let pct = |p: usize| -> u64 {
-        if sorted.is_empty() {
-            return 0;
-        }
-        let idx = (sorted.len() - 1) * p / 100;
-        sorted[idx]
-    };
-    let n = indexed.len().max(1);
-    let mean_latency: u64 = if sorted.is_empty() {
-        0
-    } else {
-        sorted.iter().sum::<u64>() / sorted.len() as u64
-    };
-    println!(
-        "escalation_rate={:.4} cascaded_rate={:.4} latency_p50_ms={} latency_p95_ms={} latency_mean_ms={} latency_max_ms={}",
-        escalated as f64 / n as f64,
-        cascaded as f64 / n as f64,
-        pct(50),
-        pct(95),
-        mean_latency,
-        sorted.last().copied().unwrap_or(0),
-    );
-
-    // Counterfactual: what the same traffic would have cost had every request
-    // been sent to the strongest model. A *counterfactual estimate*, not an
-    // invoice -- it ignores tokenisation differences, caching and streaming.
-    if input_tokens > 0 || output_tokens > 0 {
-        let routed = input_tokens as f64 / 1_000_000.0 * args.price_in
-            + output_tokens as f64 / 1_000_000.0 * args.price_out;
-        let top_tier = args.frontier_price_in.max(args.price_in);
-        let top_tier_out = args.frontier_price_out.max(args.price_out);
-        let frontier = input_tokens as f64 / 1_000_000.0 * top_tier
-            + output_tokens as f64 / 1_000_000.0 * top_tier_out;
+        let frontier = input_tokens as f64 / 1_000_000.0 * args.frontier_price_in
+            + output_tokens as f64 / 1_000_000.0 * args.frontier_price_out;
         if frontier > 0.0 {
             println!(
                 "classifier_cost_usd={:.8} frontier_cost_usd={:.8} cost_ratio={:.4}",
-                routed,
+                cost,
                 frontier,
-                routed / frontier
+                cost / frontier
             );
         }
     }
@@ -316,17 +313,12 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn latency_stats(latency_ms: &[u64]) -> (f64, u64, u64, u64) {
-    let mut sorted = latency_ms.to_vec();
-    sorted.sort_unstable();
-    let pct = |rank: usize| sorted[rank.min(sorted.len() - 1)];
-    let avg = sorted.iter().sum::<u64>() as f64 / sorted.len() as f64;
-    (
-        avg,
-        pct(sorted.len() / 2),
-        pct(sorted.len() * 95 / 100),
-        pct(sorted.len() * 99 / 100),
-    )
+fn latency_stats(latency_ms: &mut [u64]) -> (f64, u64, u64, u64, u64) {
+    latency_ms.sort_unstable();
+    let n = latency_ms.len();
+    let pct = |p: usize| latency_ms[(n * p).div_ceil(100) - 1];
+    let avg = latency_ms.iter().sum::<u64>() as f64 / n as f64;
+    (avg, pct(50), pct(95), pct(99), latency_ms[n - 1])
 }
 
 /// Ordinal tier metrics over (expected, predicted) pairs.
@@ -419,10 +411,9 @@ mod metrics_tests {
 
     #[test]
     fn latency_percentiles() {
-        let stats = super::latency_stats(&[10, 20, 30, 40, 50, 60, 70, 80, 90, 100]);
-        assert_eq!(stats.0, 55.0);
-        assert_eq!(stats.1, 60);
-        assert_eq!(stats.2, 100);
-        assert_eq!(stats.3, 100);
+        assert_eq!(
+            super::latency_stats(&mut [100, 10, 20, 30, 40, 50, 60, 70, 80, 90]),
+            (55.0, 50, 100, 100, 100)
+        );
     }
 }

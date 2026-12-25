@@ -1,6 +1,6 @@
 # Ecosystem and addons
 
-[PERSON_NAME] integrations with the wider AI governance ecosystem and optional UI addons.
+Miser integrations with the wider AI governance ecosystem and optional UI addons.
 
 ## Ecosystem
 
@@ -18,15 +18,11 @@ Miser is part of the AI governance ecosystem governed through Governance Hub:
 | **Forge** | Supply chain trust & package signing | [rShetty/forge](https://github.com/rShetty/forge) |
 | **Governance Hub** | Unified admin console and sole product UI | [rShetty/governance-hub](https://github.com/rShetty/governance-hub) |
 
-Hive agents route LLM calls through Miser by setting `OPENROUTER_BASE_URL` to
-Miser's endpoint. Miser classifies each request's complexity and routes to the
-cheapest capable model, reducing LLM costs by 80%+. Cost data flows to Sentiel
-for budget tracking and anomaly detection.
-
-Run the full ecosystem:
-```bash
-~/patroclus/scripts/start-ecosystem.sh start  # Starts all 6 services
-```
+Hive agents can point their OpenRouter-compatible client at Miser. See
+[Setup](./SETUP.md) for the gateway API address and client credentials.
+Routing costs depend on the workload and configured models. Miser exposes
+usage reports via its admin API; its optional Sentiel sink sends
+[DLP finding metadata](./DLP.md#9-sentiel-integration).
 
 See the [ecosystem documentation](https://github.com/rShetty/patroclus/blob/main/docs/ECOSYSTEM.md)
 for the complete integration guide.

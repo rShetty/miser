@@ -14,11 +14,10 @@ curl -fsS http://127.0.0.1:8787/health/ready
 
 Miser's default classifier is Jev, TypeSafe's System One evaluation model, reached at `https://api.typesafe.ai/v1/systemone` with model `jev-latest` (config: `[classifier.jev]`). Operationally it behaves like a dependency of the request path:
 
-- **Key**: `JEV_API_KEY` from the environment (env file loaded by the service unit). Rotate by issuing a new key in the TypeSafe Console, updating the env file, and `systemctl restart miser`. A missing, empty, or invalid key does **not** take the gateway down — classification silently falls back to the zero-cost heuristic.
-- **Detecting fallback**: the per-request classifier that decided the tier is returned in `x-miser-classifier` (values `jev`, `heuristic`, `override`, …) and in the response's routing metadata. Sustained `classifier=heuristic` traffic while `classifier.mode = "jev"` means the Jev endpoint is unreachable, the key is invalid, or the 3s timeout (`[classifier.jev].timeout_ms`) is too tight for your network.
-- **Timeout**: p50 is ~340 ms, p99 ~1.2 s from a datacenter network. Raise `timeout_ms` before raising alert thresholds if your egress is slow.
-- **Cost**: Jev usage tokens are returned per call and surfaced by the evaluator (`classification_cost_usd`). At default prices ($0.04/M in, $0.16/M out) classification costs ≈ $0.05 per 1,000 requests — compare with the tier-routing savings it enables.
-- **Latency budget**: the classification call is inside the request path (before upstream model selection). If p95 request latency regresses, first check whether the increase is in the classifier (`x-miser-*` timing) or upstream.
+- **Key**: `JEV_API_KEY` comes from the service environment. Rotate it in the TypeSafe Console, update the env file, and restart `miser`. Missing, empty or invalid credentials cause fallback to the heuristic and a warning in the logs.
+- **Detecting fallback**: check `x-miser-classifier` on fresh completions and the gateway log. `heuristic` in Jev mode can indicate a disabled endpoint, bad or missing credentials, a timeout, or a failed or malformed provider response.
+- **Timeout**: `[classifier.jev].timeout_ms` is 3000 in the shipped config. Measure classifier-only latency with the evaluator and compare it with request and upstream latency. The gateway does not expose a per-stage timing header.
+- **Cost**: the evaluator estimates `classification_cost_usd` from provider token counts and its `--price-in` / `--price-out` settings. Estimates are not an invoice and exclude any separate quality or equivalence judge calls.
 
 ## Metrics
 
@@ -34,8 +33,8 @@ curl -fsS http://127.0.0.1:8787/metrics
 | `miser_request_duration_seconds` | `route` | Request latency histogram |
 | `miser_tier_requests_total` | `tier` | Requests served per effective classification tier |
 | `miser_cache_hits_total` / `miser_cache_misses_total` | — | Exact-match response cache outcomes |
-| `miser_quality_escalations_total` | — | Responses the Jev quality gate rejected and retried one tier up |
-| `miser_tier_floors_total` | — | Requests whose tier was raised by a pre-flight floor (tools, low confidence, structured output, agentic task, tool history); no quality check runs |
+| `miser_quality_escalations_total` | — | Quality-gate escalations, separate from pre-flight floor changes |
+| `miser_tier_floors_total` | — | Initial tiers raised by pre-flight floors (tools, low confidence, structured output, agentic task, tool history) |
 | `miser_upstream_errors_total` | — | Failed or errored upstream provider responses |
 
 Scrape example for Prometheus:
@@ -51,24 +50,45 @@ Alert suggestions: sustained `rate(miser_upstream_errors_total[5m]) > 0`, 5xx sh
 
 ## API key store
 
-Keys live in `/var/lib/miser/keys.json` as SHA-256 hashes. The hashing scheme changed from a legacy FNV-based digest to real SHA-256; **pre-existing `keys.json` entries are invalidated by this change** and must be regenerated:
-
-1. Stop the gateway or pick a low-traffic window.
-2. Back up `/var/lib/miser/keys.json` (mode 600, never to source control).
-3. Remove the stale entries (`echo '{"keys":[]}' > /var/lib/miser/keys.json`).
-4. Re-issue keys via `POST /admin/keys` and redistribute them to clients.
+The systemd deployment stores keys in `/var/lib/miser/keys.json`. See
+[Authentication](./AUTH.md) for the standalone default and legacy migration.
+Back up the store with restricted permissions; do not commit it.
 
 Keys support an optional `expires_at` (Unix seconds) set at creation time via `POST /admin/keys`; validation rejects expired keys with `403 API key expired`. To rotate a key, call `POST /admin/keys/{id}/rotate` with the admin key: the response contains the new secret exactly once and the previous secret stops working immediately (owner, quotas, tier allowlist and expiry are preserved).
 
+With `price_per_1k_usd` configured, `monthly_budget_usd` is a per-process
+UTC-calendar-month cap. Miser reserves the estimated charge before each
+upstream attempt and reconciles successful calls when provider usage is
+available. The last admitted call can put spend over the cap. Reservations
+are refunded on upstream rejection or failure before response headers. A
+restart resets this counter; the persistent usage ledger is for reporting,
+not enforcement. Without a configured price, these caps have no effect.
+
 ## Deployment
 
-Push to `main` after CI passes. The GitHub Actions deployment builds on the VPS architecture, stages binaries/configuration, restarts systemd, and checks liveness.
+The deployment workflow runs on pushes to `main` and can also be dispatched
+manually. It builds on the VPS, installs binaries and config, restarts
+systemd, and checks liveness. It updates `OPENROUTER_API_KEY` in
+`/etc/miser/miser.env` and preserves other existing settings; provision
+`MISER_ADMIN_KEY` and `JEV_API_KEY` separately.
+
+For a manual systemd deployment, install the binary at
+`/usr/local/bin/miser-gateway`, the config at `/etc/miser/miser.toml`, and the
+[unit](../deploy/miser.service) in the systemd unit directory. Use a mode-600
+`/etc/miser/miser.env` and a `/var/lib/miser` state directory writable by the
+`miser` service account. The service and container both run from
+`/var/lib/miser` and default `MISER_KEYS_FILE` to `keys.json` there. The
+relative catalog snapshot path is resolved from that directory;
+`MISER_CATALOG_FILE` can override it. For the container, mount a volume
+writable by UID 10001 at `/var/lib/miser` if state must survive replacement.
 
 Required GitHub secrets:
 
 - `VPS_HOST`
 - `VPS_USER`
 - `VPS_SSH_KEY`
+- `TS_OAUTH_CLIENT_ID`
+- `TS_OAUTH_SECRET`
 - `OPENROUTER_API_KEY`
 
 ## Failure diagnosis
@@ -77,10 +97,13 @@ Required GitHub secrets:
 
 ```bash
 journalctl -u miser -n 50 --no-pager -o cat
-/usr/local/bin/miser-gateway --config /etc/miser/miser.toml
+systemctl cat miser
 ```
 
-Check TOML validity, required tier routes, environment-file permissions, and the binary architecture.
+Check TOML validity, all five required tier routes, probability thresholds
+between 0 and 1, environment-file permissions, and the binary architecture.
+Provider, classifier, and Sentiel base URLs must not contain a query or
+fragment; the gateway appends endpoint paths to base URLs.
 
 ### Requests return 401
 
@@ -96,7 +119,7 @@ Compare heuristic classification latency with local/cloud classifier latency. On
 
 ### Cost is high
 
-Inspect selected tier/model headers and OpenRouter activity. Verify that heuristic confidence is not systematically low, route models are correctly priced, and provider `sort = price` is active. Add representative production prompts to the evaluation corpus before changing thresholds.
+Inspect selected tier/model headers and OpenRouter activity. Check for low-confidence floors and quality retries, and look up actual prices for the configured tier models. `provider.sort = "price"` orders providers for the chosen model; it does not change which model is routed. Add representative production prompts to the evaluation corpus before changing thresholds.
 
 ## Backups and rollback
 
@@ -104,10 +127,12 @@ Keep the last known-good binary, configuration, and commit reference. Roll back 
 
 ## Capacity
 
-Monitor CPU, memory, open file descriptors, upstream latency, and active requests. Scale horizontally behind a TLS reverse proxy when one VPS is insufficient. Keep model selection and classifier policy identical across replicas.
+Monitor CPU, memory, open file descriptors, upstream latency, and active requests. Scale horizontally behind a TLS reverse proxy when one VPS is insufficient. Keep model selection and classifier policy identical across replicas. Caches,
+sessions, and quota enforcement are per process; separate replicas do not
+combine their allowance into a global cap.
 
 ## Supply chain
 
-- All third-party GitHub Actions are pinned to full commit SHAs (tags kept as comments).
+- The deployment workflow pins its top-level action references to commit SHAs; the separate verification workflow also uses version tags and branches.
 - An SBOM (SPDX JSON) is generated per run via `cargo sbom` and uploaded as a workflow artifact (`miser-sbom-spdx`).
 - Artifact promotion plan: near-term goal is building the release binary in CI, generating its SBOM, signing it (cosign keyless), and promoting that exact artifact to the VPS instead of building ad hoc on the host. Until then, the VPS build is reproducible via the committed `Cargo.lock` (`--locked`).

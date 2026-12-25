@@ -10,8 +10,8 @@ Every request is assigned a minimum capability tier:
 trivial  →  simple  →  standard  →  hard  →  reasoning
 ```
 
-Miser routes to the cheapest model that can answer at the chosen tier. Two error
-directions, and they are not symmetric:
+Miser uses the model configured for that tier in fixed mode, or its active
+catalog pin in catalog mode. Two routing errors have different consequences:
 
 - **Under-routing** — demanding work sent to a weak model. The answer comes back
   wrong, and you pay twice: once for the call, once for the retry.
@@ -24,11 +24,10 @@ directions anyway.
 
 ### 1. `@route:` override
 
-An explicit `@route:<tier>` on the user turn wins outright and is reported as
-`classifier = "override"`, so a caller can tell it took effect. Matched
-case-insensitively, read from the **most recent** user turn (a chat request is
-oldest-first, so scanning from the wrong end silently dropped it on every
-multi-turn request).
+Put `@route:<tier>` on its own first line of the most recent user turn. It is
+matched case-insensitively and reported as `classifier = "override"`.
+It wins at classification time; session continuity, capability floors and
+post-response quality escalation can still affect which tier is served.
 
 ### 2. Heuristic
 
@@ -43,7 +42,6 @@ Signals that adjust the tier after the patterns:
 | `operational-lookup` | +10 Standard when a lookup matches but the Trivial table did not |
 | `coding-task` | +10 Standard, withheld when Hard or Reasoning already matched |
 | `agentic-tools`, `tool-history`, `tools-present` | context, withheld when Reasoning already matched |
-| `form-fixed` | see the known issue — currently not implemented |
 
 Every context signal is withheld when a higher tier has already matched on its
 own patterns. Otherwise a context signal can *outvote* the text, which once
@@ -51,12 +49,11 @@ meant a read-only tool silently downgraded a formal proof from Reasoning to Hard
 
 ### 3. Jev (`mode = "jev"`)
 
-The tier and task are asked as typed questions in **one** request — Jev answers
-independent questions in parallel, so a second question costs a round trip, not
-latency.
+Jev answers typed tier and task questions in **one** request, without an
+additional gateway-to-classifier round trip for the second question.
 
-Primitives in use: `choice` (tier, task), `noul` (security screen, cascade
-verification). `score` is available and unused.
+Classification uses `choice`, and screening and cascade verification use
+`noul`. The completion quality gate separately uses a typed `score` question.
 
 A response carrying neither `confidence` nor a usable `probabilities` entry is a
 **format error**, not a default. Defaulting it to 0.70 put it above the 0.65
@@ -135,16 +132,10 @@ would read 1.0; one that never escalated would read 0.0.
 
 ## The live model ladder
 
-Measured by driving the running gateway on `:8787` with real prompts and reading
-back the model that served each one. Tiers are not abstract: they resolve to a
-monotonically more capable — and more expensive — model per step.
-
-> **The tier-to-model mapping below is stable** — it comes from
-> `config/miser.toml`, not from classifier code. The *classification decisions*
-> observed while probing were made by a **stale binary**: the running gateway
-> predates the current classifier work and its `target/release` artefact no
-> longer exists on disk. Re-run the probe against a freshly built gateway before
-> quoting any per-prompt decision from it.
+The shipped [fixed routes](../config/miser.toml) are shown below. Hard and
+Reasoning use the same model; tiers are not necessarily distinct models or
+strictly increasing prices. The prompts are illustrative, not an assertion
+about a current live classification result.
 
 | tier | model | example prompt |
 |---|---|---|
@@ -155,35 +146,25 @@ monotonically more capable — and more expensive — model per step.
 | reasoning | `z-ai/glm-5.3` | `Prove that a distributed counter with CRDT merge converges` |
 
 
-Two things this end-to-end probe showed that the unit tests cannot:
-
-* **The over-routing in [#51](https://github.com/rShetty/miser/issues/51) is a
-  fallback-only problem.** `hello! no need to do anything with kubernetes today,
-  just checking` routes to the *cheapest* model under Jev, even though the
-  heuristic mis-tiers it. The heuristic bug is real but only reachable when the
-  Jev path is unavailable.
-* **`@route:` works end to end.** `@route:hard` on the prompt `hello` serves
-  `z-ai/glm-5.3`, and `@ROUTE:HARD` does the same, so both the override and its
-  case-insensitivity hold in the live path.
-
-  One open question: `@route:trivial` on a long technical prompt served the
-  *simple* model, not the trivial one. That is consistent with a policy floor in
-  `miser-policy` deliberately raising the tier, but it was **not verified** and
-  is worth confirming before anyone relies on `@route:trivial` as a cost lever.
+Use a fresh gateway build and the returned routing headers to measure the
+actual decision. An override is not a spending cap.
 
 ## Configuration
 
-Both new stages are **opt-in and default off**:
+The security screen and verification cascade are **opt-in and default off**.
+Screening can run during Jev classification or as part of a Jev cascade call
+on an uncertain non-Jev decision. Cache hits and overrides bypass
+classification, so this is not a separate per-request ingress filter.
 
 ```toml
 [classifier.security]
-enabled = true          # costs input tokens on every request
+enabled = true          # adds a question to Jev classification or verification calls
 threshold = 0.5
 on_detect = "tag"       # tag | escalate | refuse
 
 [classifier.cascade]
 enabled = true
-verify_below = 0.70     # only verify where the cheap answer is unsure
+verify_below = 0.70     # verify at or below this confidence
 verify_confidence = 0.80
 on_unverified = "escalate"
 

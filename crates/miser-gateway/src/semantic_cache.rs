@@ -1,3 +1,5 @@
+use serde_json::Value;
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -13,6 +15,7 @@ pub struct SemanticHit {
     /// The tier whose route produced this entry. A hit skips classification,
     /// so the handler needs this to enforce a per-key tier allowlist.
     pub tier: String,
+    pub model: String,
 }
 
 pub struct SemanticCache {
@@ -29,19 +32,8 @@ struct SemanticEntry {
     status: axum::http::StatusCode,
     headers: axum::http::HeaderMap,
     tier: String,
-    /// The API key this entry belongs to.
-    ///
-    /// The cache is process-global, and similarity is computed over message
-    /// text only, so two different tenants asking *nearly* the same question
-    /// matched each other at 0.96 while their system prompts -- the part that
-    /// says whose data the answer is about -- were outvoted by the shared
-    /// question. One tenant's answer, generated under its own system prompt,
-    /// was then served to another. Partitioning by key is what makes a hit mean
-    /// "the same tenant asked the same thing again".
-    ///
-    /// The exact cache does not need this: its key is a hash of the whole
-    /// request body, so a hit there is a byte-identical request and the shared
-    /// answer is the right answer to the question actually asked.
+    model: String,
+    /// The API key, DLP scope, and exact request context for this entry.
     tenant: String,
     inserted: Instant,
 }
@@ -60,6 +52,7 @@ pub struct StoredResponse {
     pub status: axum::http::StatusCode,
     pub headers: axum::http::HeaderMap,
     pub tier: String,
+    pub model: String,
     pub tenant: String,
 }
 
@@ -74,7 +67,7 @@ impl SemanticCache {
     }
 
     /// Best embedding match above the candidate threshold, restricted to
-    /// `tenant`. The caller must validate equivalence (Jev) before serving.
+    /// `tenant`. The caller must validate equivalence before serving.
     pub fn lookup(&self, embedding: &[f32], tenant: &str) -> Option<SemanticHit> {
         let mut entries = self.entries.lock().ok()?;
         let now = Instant::now();
@@ -96,38 +89,28 @@ impl SemanticCache {
             status: entry.status,
             headers: entry.headers.clone(),
             tier: entry.tier.clone(),
+            model: entry.model.clone(),
         })
     }
 
     pub fn store(&self, embedding: Vec<f32>, stored: StoredResponse) {
+        if self.max_entries == 0 || self.ttl.is_zero() {
+            return;
+        }
         let StoredResponse {
             prompt_text,
             body,
             status,
             headers,
             tier,
+            model,
             tenant,
         } = stored;
         if let Ok(mut entries) = self.entries.lock() {
-            // A capacity of zero is the documented way to switch this cache
-            // off (LLD section 6), so it has to mean "hold nothing" rather
-            // than "hold one entry and serve it back". `ResponseCache` gets
-            // that for free because it is keyed and a stale key simply never
-            // matches again; here a stored entry is reachable by cosine
-            // similarity from any near-duplicate prompt, so a lone survivor
-            // would keep answering.
-            if self.max_entries == 0 {
-                return;
-            }
+            // Entries are appended in insertion order, and lookup retains
+            // that order when expiring them.
             if entries.len() >= self.max_entries {
-                entries.sort_by_key(|e| e.inserted);
-                // `max_entries >= 1` and `len >= max_entries` together mean
-                // the vector is non-empty, but index anyway rather than rely
-                // on that: the panic took the whole process down through the
-                // poisoned lock, and the invariant is one config edit away.
-                if !entries.is_empty() {
-                    entries.remove(0);
-                }
+                entries.remove(0);
             }
             entries.push(SemanticEntry {
                 embedding,
@@ -136,6 +119,7 @@ impl SemanticCache {
                 status,
                 headers,
                 tier,
+                model,
                 tenant,
                 inserted: Instant::now(),
             });
@@ -199,51 +183,27 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if denom > 0.0 { dot / denom } else { 0.0 }
 }
 
-/// The text whose embedding decides whether two requests are "the same
-/// question".
-///
-/// Message text alone is not a fingerprint of the request. It used to be the
-/// only input, so `max_tokens`, `temperature`, `top_p` and `stop` were
-/// invisible to the cache: a request for 8 tokens was served the cached body of
-/// an otherwise identical request that was allowed 4096, together with the
-/// first request's `usage` and `model` fields. `request_hash` keeps every one of
-/// those in its key, so the comment claiming the no-judge fallback "mirrors the
-/// exact-match safety bar" was simply false.
-///
-/// The parameters are appended rather than hashed in separately, because the
-/// judge that validates a hit is handed this same text and should see what it is
-/// being asked to compare.
-pub fn request_text_for_embedding(body: &serde_json::Value) -> String {
-    let mut text = match body.get("messages").and_then(|m| m.as_array()) {
-        Some(messages) => messages
-            .iter()
-            .filter_map(|msg| {
-                msg.get("content")
-                    .and_then(|c| c.as_str())
-                    .map(|s| s.to_string())
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
-        None => body.to_string(),
-    };
-    // Only parameters that change the answer. `stream` is excluded because a
-    // streamed response is never stored, and `user`/`seed` because the exact
-    // cache excludes them too.
-    for field in [
-        "max_tokens",
-        "max_completion_tokens",
-        "temperature",
-        "top_p",
-        "stop",
-    ] {
-        if let Some(value) = body.get(field) {
-            text.push(' ');
-            text.push_str(field);
-            text.push('=');
-            text.push_str(&value.to_string());
-        }
+/// Only the final user message's plain text can vary between semantic hits.
+/// Keep the rest of the request in an exact-match context key, rather than
+/// letting similar wording outvote a changed system message or constraint.
+pub fn semantic_request(body: &Value) -> Option<(&str, String)> {
+    let fields = body.as_object()?;
+    let (last, history) = fields.get("messages")?.as_array()?.split_last()?;
+    let last = last.as_object()?;
+    if last.get("role")?.as_str()? != "user" {
+        return None;
     }
-    text
+    let prompt = last.get("content")?.as_str()?;
+    let options: BTreeMap<_, _> = fields
+        .iter()
+        .filter(|(key, _)| key.as_str() != "messages")
+        .collect();
+    let metadata: BTreeMap<_, _> = last
+        .iter()
+        .filter(|(key, _)| key.as_str() != "content")
+        .collect();
+    let context = serde_json::to_string(&(options, history, metadata)).ok()?;
+    Some((prompt, context))
 }
 
 #[cfg(test)]
@@ -263,6 +223,7 @@ mod tests {
             status: axum::http::StatusCode::OK,
             headers: axum::http::HeaderMap::new(),
             tier: "trivial".into(),
+            model: "provider/model".into(),
             tenant: "acme".into(),
         }
     }
@@ -368,6 +329,7 @@ mod tests {
                 status,
                 headers: headers.clone(),
                 tier: "trivial".into(),
+                model: "provider/model".into(),
                 tenant: "acme".into(),
             },
         );
@@ -526,49 +488,34 @@ mod tests {
         assert!(cache.lookup(&embed_prompt("!! ??"), "acme").is_none());
     }
 
-    /// The embedding text is a fingerprint of the request, not just of its
-    /// prose. Message text alone made `max_tokens`, `temperature`, `top_p` and
-    /// `stop` invisible to the cache, so a request capped at 8 tokens was served
-    /// the cached body of an otherwise identical request allowed 4096 --
-    /// including the first request's `usage` and `model` fields. The claim that
-    /// the no-judge fallback "mirrors the exact-match safety bar" was false:
-    /// `request_hash` keeps all of these in its key.
     #[test]
-    fn generation_parameters_are_part_of_the_embedding_text() {
-        let base = json!({
-            "messages": [{"role": "user", "content": "list the first three prime numbers"}]
+    fn semantic_context_isolates_options_and_the_conversation_history() {
+        let cache = cache();
+        let mut request = json!({
+            "max_tokens": 8,
+            "messages": [
+                {"role": "system", "content": "Answer in English"},
+                {"role": "user", "content": "list the first three prime numbers"}
+            ]
         });
-        let mut capped = base.clone();
-        capped["max_tokens"] = json!(8);
-        let mut roomy = base.clone();
-        roomy["max_tokens"] = json!(4096);
-        let mut hot = base.clone();
-        hot["temperature"] = json!(0.9);
+        let (prompt, context) = semantic_request(&request).unwrap();
+        let mut response = stored(prompt, b"original");
+        response.tenant = context;
+        cache.store(embed_prompt(prompt), response);
 
-        let text = request_text_for_embedding(&base);
-        for (label, body) in [
-            ("max_tokens=8", &capped),
-            ("max_tokens=4096", &roomy),
-            ("temperature=0.9", &hot),
-        ] {
-            assert_ne!(
-                request_text_for_embedding(body),
-                text,
-                "{label} must change the embedding text, or a cached answer \
-                 crosses a generation-parameter boundary"
-            );
-        }
-        // ...and they must actually separate the two in cosine space, not just
-        // add a token that the shared prose outvotes.
-        let a = embed_prompt(&request_text_for_embedding(&capped));
-        let b = embed_prompt(&request_text_for_embedding(&roomy));
-        let short_prompt = "list the first three prime numbers";
-        let plain_a = embed_prompt(short_prompt);
-        let plain_b = embed_prompt(short_prompt);
-        assert!(
-            cosine_similarity(&a, &b) < cosine_similarity(&plain_a, &plain_b),
-            "a max_tokens difference must reduce similarity"
-        );
+        request["messages"][1]["content"] = json!("list the first  three prime numbers");
+        let (prompt, context) = semantic_request(&request).unwrap();
+        let hit = cache.lookup(&embed_prompt(prompt), &context).unwrap();
+        assert_eq!(hit.model, "provider/model");
+
+        request["max_tokens"] = json!(4096);
+        let (prompt, context) = semantic_request(&request).unwrap();
+        assert!(cache.lookup(&embed_prompt(prompt), &context).is_none());
+
+        request["max_tokens"] = json!(8);
+        request["messages"][0]["content"] = json!("Answer in Spanish");
+        let (prompt, context) = semantic_request(&request).unwrap();
+        assert!(cache.lookup(&embed_prompt(prompt), &context).is_none());
     }
 
     /// Two tenants must never share a semantic entry, however similar their
@@ -588,6 +535,7 @@ mod tests {
                 status: axum::http::StatusCode::OK,
                 headers: axum::http::HeaderMap::new(),
                 tier: "trivial".into(),
+                model: "provider/model".into(),
                 tenant: "key_acme".into(),
             },
         );
@@ -611,24 +559,14 @@ mod tests {
     }
 
     #[test]
-    fn request_text_joins_message_contents() {
+    fn final_multimodal_message_is_not_semantically_cacheable() {
         let body = json!({
-            "messages": [
-                {"role": "user", "content": "first part"},
-                {"role": "assistant", "content": "second part"},
-                {"role": "user", "content": {"structured": true}}
-            ]
+            "messages": [{
+                "role": "user",
+                "content": [{"type": "text", "text": "Describe this image"},
+                            {"type": "image_url", "image_url": {"url": "https://example.com/image.png"}}]
+            }]
         });
-        assert_eq!(
-            request_text_for_embedding(&body),
-            "first part second part",
-            "string contents join; non-string contents are skipped"
-        );
-        let no_messages = json!({"prompt": "bare"});
-        assert_eq!(
-            request_text_for_embedding(&no_messages),
-            no_messages.to_string(),
-            "bodies without a messages array fall back to full serialization"
-        );
+        assert!(semantic_request(&body).is_none());
     }
 }

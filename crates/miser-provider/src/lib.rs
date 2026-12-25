@@ -185,8 +185,8 @@ pub fn safe_response_headers(headers: &HeaderMap) -> HeaderMap {
     let mut safe = HeaderMap::new();
     for name in SAFE_RESPONSE_HEADERS {
         let name = HeaderName::from_static(name);
-        if let Some(value) = headers.get(&name) {
-            safe.insert(name, value.clone());
+        for value in headers.get_all(&name) {
+            safe.append(name.clone(), value.clone());
         }
     }
     safe
@@ -252,9 +252,16 @@ mod tests {
             "content-type",
             HeaderValue::from_static("text/event-stream"),
         );
+        headers.append("cache-control", HeaderValue::from_static("private"));
+        headers.append("cache-control", HeaderValue::from_static("no-store"));
         headers.insert("set-cookie", HeaderValue::from_static("secret"));
-        assert!(safe_response_headers(&headers).contains_key("content-type"));
-        assert!(!safe_response_headers(&headers).contains_key("set-cookie"));
+        let safe = safe_response_headers(&headers);
+        assert!(safe.contains_key("content-type"));
+        assert!(!safe.contains_key("set-cookie"));
+        assert_eq!(
+            safe.get_all("cache-control").iter().collect::<Vec<_>>(),
+            vec!["private", "no-store"]
+        );
     }
 }
 

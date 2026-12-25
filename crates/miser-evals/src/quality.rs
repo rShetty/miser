@@ -9,7 +9,6 @@ use std::{
 struct QualityCase {
     id: String,
     task: String,
-    prompt: String,
     required: Vec<String>,
 }
 
@@ -20,9 +19,18 @@ pub fn run(path: &str) -> anyhow::Result<()> {
         .map(|line| Ok(serde_json::from_str(&line?)?))
         .collect::<anyhow::Result<_>>()?;
     let mut total = 0.0;
+    let mut scored = 0;
     for case in &cases {
-        let content = std::env::var(format!("MISER_QUALITY_OUTPUT_{}", case.id))
-            .unwrap_or_else(|_| case.prompt.clone());
+        let key = format!("MISER_QUALITY_OUTPUT_{}", case.id);
+        let content = match std::env::var(&key) {
+            Ok(content) => content,
+            Err(std::env::VarError::NotPresent) => {
+                println!("{} unscored (set {key} to supply a completion)", case.id);
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        scored += 1;
         let normalized = content.to_lowercase();
         let covered = case
             .required
@@ -42,10 +50,14 @@ pub fn run(path: &str) -> anyhow::Result<()> {
             case.required.len()
         );
     }
-    println!(
-        "quality_score={:.4} cases={}",
-        total / cases.len().max(1) as f32,
-        cases.len()
-    );
+    if scored == 0 {
+        println!("quality_score=n/a cases={} scored=0", cases.len());
+    } else {
+        println!(
+            "quality_score={:.4} cases={} scored={scored}",
+            total / scored as f32,
+            cases.len()
+        );
+    }
     Ok(())
 }

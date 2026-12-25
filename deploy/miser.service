@@ -7,6 +7,9 @@ Wants=network-online.target
 Type=simple
 User=miser
 Group=miser
+StateDirectory=miser
+WorkingDirectory=/var/lib/miser
+Environment=MISER_KEYS_FILE=/var/lib/miser/keys.json
 EnvironmentFile=/etc/miser/miser.env
 ExecStart=/usr/local/bin/miser-gateway --config /etc/miser/miser.toml
 Restart=always
@@ -15,7 +18,6 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/miser
 LimitNOFILE=65536
 
 [Install]

@@ -4,7 +4,7 @@
 
 use miser_classifier::create_classifier;
 use miser_types::{ChatCompletionRequest, ClassificationResult, ClassifierConfig};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn load_corpus() -> Vec<(String, ChatCompletionRequest)> {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../evals/cases.jsonl");
@@ -22,11 +22,52 @@ fn load_corpus() -> Vec<(String, ChatCompletionRequest)> {
 }
 
 fn config(engine: &str) -> ClassifierConfig {
-    serde_json::from_value(serde_json::json!({
+    serde_json::from_value(json!({
         "mode": "heuristic",
         "engine": engine,
     }))
     .expect("classifier config")
+}
+
+#[tokio::test]
+async fn blood_accepts_null_or_omitted_content_in_tool_turns() {
+    let rust = create_classifier(config("rust")).unwrap();
+    let blood = match create_classifier(config("blood")) {
+        Ok(classifier) => classifier,
+        Err(error) => {
+            eprintln!("skipping: Blood classifier library unavailable: {error}");
+            return;
+        }
+    };
+    let mut raw = json!({
+        "model": "auto",
+        "messages": [
+            {"role":"user", "content":"Hello"},
+            {
+                "role":"assistant",
+                "content":null,
+                "tool_calls":[{
+                    "id":"call_1", "type":"function",
+                    "function":{"name":"lookup", "arguments":"{}"}
+                }]
+            }
+        ]
+    });
+    for content_omitted in [false, true] {
+        if content_omitted {
+            raw["messages"][1]
+                .as_object_mut()
+                .unwrap()
+                .remove("content");
+        }
+        let request = serde_json::from_value(raw.clone()).unwrap();
+        let expected = rust.classify(&request).await.unwrap();
+        let actual = blood.classify(&request).await.unwrap();
+        assert_eq!(
+            actual.tier, expected.tier,
+            "content omitted: {content_omitted}"
+        );
+    }
 }
 
 #[tokio::test]

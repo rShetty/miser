@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,7 @@ struct CacheEntry {
     /// same footing as the rate-limit and budget checks, which are already
     /// applied before the lookup.
     tier: String,
+    model: String,
     inserted: Instant,
 }
 
@@ -41,6 +43,7 @@ impl ResponseCache {
         axum::http::StatusCode,
         axum::http::HeaderMap,
         String,
+        String,
     )> {
         let mut entries = self.entries.lock().ok()?;
         if let Some(entry) = entries.get(&key) {
@@ -50,6 +53,7 @@ impl ResponseCache {
                     entry.status,
                     entry.headers.clone(),
                     entry.tier.clone(),
+                    entry.model.clone(),
                 ));
             }
             entries.remove(&key);
@@ -64,12 +68,13 @@ impl ResponseCache {
         status: axum::http::StatusCode,
         headers: axum::http::HeaderMap,
         tier: String,
+        model: String,
     ) {
-        if self.max_entries == 0 {
+        if self.max_entries == 0 || self.ttl.is_zero() {
             return;
         }
         if let Ok(mut entries) = self.entries.lock() {
-            if entries.len() >= self.max_entries {
+            if entries.len() >= self.max_entries && !entries.contains_key(&key) {
                 if let Some(&oldest_key) = entries
                     .iter()
                     .min_by_key(|(_, e)| e.inserted)
@@ -85,6 +90,7 @@ impl ResponseCache {
                     status,
                     headers,
                     tier,
+                    model,
                     inserted: Instant::now(),
                 },
             );
@@ -98,41 +104,18 @@ impl ResponseCache {
     }
 }
 
-pub fn request_hash(body: &serde_json::Value) -> u64 {
-    let normalized = if let serde_json::Value::Object(map) = body {
-        let mut filtered = serde_json::Map::new();
-        for (key, value) in map {
-            if key != "model" && key != "user" && key != "seed" {
-                filtered.insert(key.clone(), value.clone());
-            }
-        }
-        serde_json::Value::Object(filtered)
-    } else {
-        body.clone()
-    };
-    let text = serde_json::to_string(&normalized).unwrap_or_default();
-    let mut hash: u64 = 14695981039346656037;
-    for byte in text.as_bytes() {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(1099511628211);
-    }
-    hash
+#[cfg(test)]
+fn request_hash(body: &serde_json::Value) -> u64 {
+    scoped_request_hash(body, None)
 }
 
-/// Namespace a request hash when the stored body may have been altered by DLP.
-/// Keep policy identity and generation in the key, not in the response body.
+/// Hash the complete request, including routing inputs and the sampling seed.
+/// Include the DLP policy identity and generation when it governs the output.
 pub fn scoped_request_hash(body: &serde_json::Value, scope: Option<(&str, u64)>) -> u64 {
-    let mut hash = request_hash(body);
-    if let Some((policy, generation)) = scope {
-        for byte in std::iter::once(0)
-            .chain(generation.to_le_bytes())
-            .chain(policy.bytes())
-        {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(1099511628211);
-        }
-    }
-    hash
+    let mut hasher = DefaultHasher::new();
+    body.hash(&mut hasher);
+    scope.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[cfg(test)]
@@ -151,6 +134,7 @@ mod tests {
                 axum::http::StatusCode::OK,
                 axum::http::HeaderMap::new(),
                 "trivial".into(),
+                "provider/model".into(),
             );
         }
     }
@@ -164,6 +148,7 @@ mod tests {
             axum::http::StatusCode::OK,
             Default::default(),
             "trivial".into(),
+            "provider/model".into(),
         );
         assert!(cache.get(1).is_none());
     }
@@ -190,8 +175,11 @@ mod tests {
             axum::http::StatusCode::OK,
             headers.clone(),
             "trivial".into(),
+            "provider/model".into(),
         );
-        let (body, status, got_headers, tier) = cache.get(key).expect("just-stored entry hits");
+        let (body, status, got_headers, tier, model) =
+            cache.get(key).expect("just-stored entry hits");
+        assert_eq!(model, "provider/model");
         assert_eq!(body, bytes::Bytes::from_static(b"{\"answer\":42}"));
         assert_eq!(status, axum::http::StatusCode::OK);
         assert_eq!(got_headers, headers, "headers must survive the round trip");
@@ -211,6 +199,7 @@ mod tests {
             axum::http::StatusCode::OK,
             axum::http::HeaderMap::new(),
             "trivial".into(),
+            "provider/model".into(),
         );
         assert!(cache.get(key).is_none(), "ttl=0 entries must not be served");
         assert!(
@@ -237,14 +226,17 @@ mod tests {
 
     #[test]
     fn re_store_overwrites_entry_without_growing() {
-        let cache = ResponseCache::new(10, 60);
+        let cache = ResponseCache::new(2, 60);
         let key = request_hash(&json!({"messages": []}));
+        let other_key = request_hash(&json!({"messages": ["other"]}));
+        store_all(&cache, &[(other_key, "other")]);
         cache.store(
             key,
             bytes::Bytes::from_static(b"old"),
             axum::http::StatusCode::OK,
             axum::http::HeaderMap::new(),
             "trivial".into(),
+            "provider/model".into(),
         );
         cache.store(
             key,
@@ -252,39 +244,35 @@ mod tests {
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             axum::http::HeaderMap::new(),
             "trivial".into(),
+            "provider/model".into(),
         );
-        let (body, status, _, tier) = cache.get(key).unwrap();
+        let (body, status, _, tier, _) = cache.get(key).unwrap();
         assert_eq!(body, bytes::Bytes::from_static(b"new"));
         assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(cache.stats().0, 1, "overwrite must not add a second entry");
+        assert!(cache.get(other_key).is_some(), "overwrite must not evict");
         assert_eq!(tier, "trivial", "overwrite must not clear the stored tier");
     }
 
     #[test]
-    fn request_hash_ignores_model_user_and_seed() {
+    fn response_cache_separates_sampling_seeds_and_routing_inputs() {
+        let cache = ResponseCache::new(10, 60);
         let base = json!({
             "model": "a", "user": "u", "seed": 1,
             "messages": [{"role": "user", "content": "hi"}],
-            "temperature": 0.5
         });
-        // Same routing-relevant body under different model/user/seed and
-        // different key order in the JSON source.
-        let variant = json!({
-            "temperature": 0.5,
-            "messages": [{"role": "user", "content": "hi"}],
-            "model": "b", "user": "v", "seed": 2
-        });
-        assert_eq!(
-            request_hash(&base),
-            request_hash(&variant),
-            "model/user/seed must not change the cache key"
-        );
-        let different = json!({
-            "model": "a", "user": "u", "seed": 1,
-            "messages": [{"role": "user", "content": "bye"}],
-            "temperature": 0.5
-        });
-        assert_ne!(request_hash(&base), request_hash(&different));
+        store_all(&cache, &[(request_hash(&base), "answer")]);
+        for (field, value) in [
+            ("model", json!("b")),
+            ("user", json!("v")),
+            ("seed", json!(2)),
+        ] {
+            let mut variant = base.clone();
+            variant[field] = value;
+            assert!(
+                cache.get(request_hash(&variant)).is_none(),
+                "different {field}"
+            );
+        }
     }
 
     #[test]

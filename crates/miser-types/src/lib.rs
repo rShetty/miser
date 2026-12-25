@@ -4,11 +4,15 @@ use std::collections::BTreeMap;
 
 pub type ExtraFields = BTreeMap<String, Value>;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(untagged)]
 pub enum MessageContent {
     Text(String),
     Parts(Vec<ContentPart>),
+    Null,
+    #[default]
+    #[serde(skip_deserializing)]
+    Missing,
 }
 
 /// One entry of a structured `content` array.
@@ -50,13 +54,29 @@ pub enum ContentPart {
 #[serde(tag = "type")]
 pub enum KnownContentPart {
     #[serde(rename = "text")]
-    Text { text: String },
+    Text {
+        text: String,
+        #[serde(flatten)]
+        extra: ExtraFields,
+    },
     #[serde(rename = "image_url")]
-    ImageUrl { image_url: ImageUrl },
+    ImageUrl {
+        image_url: ImageUrl,
+        #[serde(flatten)]
+        extra: ExtraFields,
+    },
     #[serde(rename = "input_audio")]
-    InputAudio { input_audio: Value },
+    InputAudio {
+        input_audio: Value,
+        #[serde(flatten)]
+        extra: ExtraFields,
+    },
     #[serde(rename = "refusal")]
-    Refusal { refusal: String },
+    Refusal {
+        refusal: String,
+        #[serde(flatten)]
+        extra: ExtraFields,
+    },
 }
 
 impl<'de> Deserialize<'de> for ContentPart {
@@ -89,13 +109,17 @@ impl KnownContentPart {
     /// The text of this part, if it carries any.
     pub fn text(&self) -> Option<&str> {
         match self {
-            KnownContentPart::Text { text } => Some(text.as_str()),
+            KnownContentPart::Text { text, .. } => Some(text.as_str()),
             _ => None,
         }
     }
 }
 
 impl MessageContent {
+    fn is_missing(&self) -> bool {
+        matches!(self, Self::Missing)
+    }
+
     /// The text of this content, ignoring non-text parts.
     ///
     /// Lives here rather than at each call site so a second copy cannot drift
@@ -105,16 +129,19 @@ impl MessageContent {
     pub fn to_text(&self) -> String {
         match self {
             MessageContent::Text(text) => text.clone(),
-            MessageContent::Parts(parts) => parts
-                .iter()
-                .filter_map(|part| match part {
-                    ContentPart::Known(known) => known.text().map(str::to_string),
-                    // An unmodelled part may still be textual, but this build
-                    // cannot tell, so it contributes nothing to the text.
+            MessageContent::Parts(parts) => {
+                let mut texts = parts.iter().filter_map(|part| match part {
+                    ContentPart::Known(known) => known.text(),
                     ContentPart::Other(_) => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
+                });
+                let mut text = texts.next().unwrap_or_default().to_owned();
+                for part in texts {
+                    text.push('\n');
+                    text.push_str(part);
+                }
+                text
+            }
+            MessageContent::Null | MessageContent::Missing => String::new(),
         }
     }
 }
@@ -128,28 +155,11 @@ pub struct ImageUrl {
     pub extra: ExtraFields,
 }
 
-/// OpenAI-compatible clients send `content: null` on assistant messages that
-/// carry only `tool_calls`. `MessageContent` has no null variant, so axum's
-/// `Json` extractor rejected the whole request with 422 before any routing
-/// happened. Treat null and an absent `content` as empty text.
-fn default_content() -> MessageContent {
-    MessageContent::Text(String::new())
-}
-
-fn deserialize_content<'de, D>(deserializer: D) -> Result<MessageContent, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    match Option::<serde_json::Value>::deserialize(deserializer)? {
-        None | Some(serde_json::Value::Null) => Ok(default_content()),
-        Some(value) => serde_json::from_value(value).map_err(serde::de::Error::custom),
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ChatMessage {
     pub role: String,
-    #[serde(default = "default_content", deserialize_with = "deserialize_content")]
+    // A tool-only assistant turn can omit content or explicitly send null.
+    #[serde(default, skip_serializing_if = "MessageContent::is_missing")]
     pub content: MessageContent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -462,7 +472,7 @@ pub enum ClassifierMode {
     Hybrid,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ClassifierEndpointConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -484,6 +494,20 @@ pub struct ClassifierEndpointConfig {
 
 fn default_timeout_ms() -> u64 {
     30_000
+}
+
+impl Default for ClassifierEndpointConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model: String::new(),
+            base_url: String::new(),
+            api_key: None,
+            path: None,
+            timeout_ms: default_timeout_ms(),
+            extra: ExtraFields::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -568,7 +592,7 @@ pub struct CostLimit {
     pub extra: ExtraFields,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProviderConfig {
     pub api_key: String,
     #[serde(default = "default_openrouter_url")]
@@ -583,6 +607,18 @@ pub struct ProviderConfig {
 
 fn default_openrouter_url() -> String {
     "https://openrouter.ai/api/v1".into()
+}
+
+impl Default for ProviderConfig {
+    fn default() -> Self {
+        Self {
+            api_key: String::new(),
+            base_url: default_openrouter_url(),
+            provider_preferences: None,
+            headers: None,
+            extra: ExtraFields::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -1151,7 +1187,7 @@ impl Default for CacheConfig {
             max_entries: 10_000,
             similarity_threshold: 0.92,
             semantic_enabled: false,
-            semantic_candidate_threshold: 0.75,
+            semantic_candidate_threshold: default_semantic_candidate_threshold(),
             embedding_model: None,
             extra: ExtraFields::new(),
         }
@@ -1277,7 +1313,10 @@ mod tests {
     /// representation would make every part unparseable to the provider.
     #[test]
     fn a_known_content_part_keeps_its_type_tag_when_re_encoded() {
-        let original = json!([{"type":"text","text":"hello"}]);
+        let original = json!([
+            {"type":"text","text":"hello","cache_control":{"type":"ephemeral"}},
+            {"type":"image_url","image_url":{"url":"https://x/img.png"},"extension":null}
+        ]);
         let parts: Vec<ContentPart> = serde_json::from_value(original.clone()).unwrap();
         assert_eq!(serde_json::to_value(&parts).unwrap(), original);
     }
@@ -1309,7 +1348,7 @@ mod tests {
             ContentPart::Known(KnownContentPart::Text { .. })
         ));
         match &parts[1] {
-            ContentPart::Known(KnownContentPart::ImageUrl { image_url }) => {
+            ContentPart::Known(KnownContentPart::ImageUrl { image_url, .. }) => {
                 assert_eq!(image_url.url, "https://x/img.png");
                 assert_eq!(image_url.detail.as_deref(), Some("high"));
                 assert_eq!(image_url.extra["dpi"], 144);
@@ -1332,7 +1371,7 @@ mod tests {
     }
 
     #[test]
-    fn assistant_tool_call_message_with_null_content_decodes() {
+    fn assistant_tool_call_content_round_trips_when_null_or_absent() {
         // OpenCode, Claude Code, and other OpenAI-compatible clients send
         // `content: null` when an assistant turn carries only tool_calls.
         // Before this was accepted, axum's Json extractor rejected the whole
@@ -1353,19 +1392,18 @@ mod tests {
                 {"role": "tool", "tool_call_id": "call_1", "content": "file body"}
             ]
         });
-        let request: ChatCompletionRequest =
-            serde_json::from_value(raw).expect("null content must decode");
-        assert_eq!(request.messages.len(), 3);
-        assert_eq!(
-            request.messages[1].content,
-            MessageContent::Text(String::new())
-        );
-        assert!(request.messages[1].tool_calls.is_some());
-        assert_eq!(request.messages[2].role, "tool");
+        let request: ChatCompletionRequest = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(request.messages[1].content, MessageContent::Null);
+        assert_eq!(serde_json::to_value(request).unwrap(), raw);
 
-        // An absent content key is equally valid.
-        let absent: ChatMessage = serde_json::from_value(json!({"role": "assistant"})).unwrap();
-        assert_eq!(absent.content, MessageContent::Text(String::new()));
+        let mut raw = raw;
+        raw["messages"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("content");
+        let request: ChatCompletionRequest = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(request.messages[1].content, MessageContent::Missing);
+        assert_eq!(serde_json::to_value(request).unwrap(), raw);
     }
 
     #[test]
@@ -1681,6 +1719,7 @@ mod tests {
         assert_eq!(classifier.confidence_threshold, 0.55);
         let endpoint: ClassifierEndpointConfig = toml::from_str("").unwrap();
         assert_eq!(endpoint.timeout_ms, 30_000);
+        assert_eq!(endpoint, ClassifierEndpointConfig::default());
 
         let routing: RoutingConfig = toml::from_str("").unwrap();
         assert_eq!(routing.mode, RoutingMode::Fixed);
@@ -1704,8 +1743,9 @@ mod tests {
         assert!(filters.prefer_reasoning_pin);
         assert_eq!(filters, RoutingFilters::default());
 
-        let provider: ProviderConfig = toml::from_str("api_key = \"k\"").unwrap();
+        let provider: ProviderConfig = toml::from_str("api_key = \"\"").unwrap();
         assert_eq!(provider.base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(provider, ProviderConfig::default());
 
         let quality: QualityConfig = toml::from_str("").unwrap();
         assert_eq!(quality.minimum_score, 0.7);
@@ -1716,6 +1756,7 @@ mod tests {
         assert_eq!(cache.max_entries, 10_000);
         assert_eq!(cache.similarity_threshold, 0.92);
         assert_eq!(cache.semantic_candidate_threshold, 0.65);
+        assert_eq!(cache, CacheConfig::default());
 
         let session: SessionConfig = toml::from_str("").unwrap();
         assert!(session.enabled);

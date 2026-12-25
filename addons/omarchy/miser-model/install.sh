@@ -3,12 +3,10 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-PLUGIN_DIR="$HOME/.config/omarchy/plugins/miser.model"
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+PLUGIN_DIR="$CONFIG_HOME/omarchy/plugins/miser.model"
 
 echo "==> Installing miser.model omarchy widget"
-
-# Create plugins directory if needed
-mkdir -p "$HOME/.config/omarchy/plugins"
 
 # Copy plugin files
 if [ -d "$PLUGIN_DIR" ]; then
@@ -24,9 +22,8 @@ cp "$SCRIPT_DIR/README.md" "$PLUGIN_DIR/"
 
 # Validate against the omarchy plugin manifest schema (best effort)
 if command -v omarchy >/dev/null 2>&1; then
-  if ! omarchy plugin validate "$PLUGIN_DIR" >/dev/null 2>&1; then
-    echo "    Note: omarchy plugin validate reported issues:"
-    omarchy plugin validate "$PLUGIN_DIR" || true
+  if ! validation=$(omarchy plugin validate "$PLUGIN_DIR" 2>&1); then
+    printf '    Note: omarchy plugin validate reported issues:\n%s\n' "$validation"
   fi
 fi
 
@@ -43,7 +40,7 @@ echo "    or read access). For a user-run dev gateway:"
 echo ""
 echo "      MISER_USAGE_FILE=~/.local/state/miser/usage.jsonl ./start_server.sh"
 echo ""
-echo "      # and in ~/.config/omarchy/shell.json:"
+echo "      # and in $CONFIG_HOME/omarchy/shell.json:"
 echo '      { "miser.model": { "usageFile": "~/.local/state/miser/usage.jsonl" } }'
 echo ""
 echo "==> If the shell does not pick the plugin up, run:"

@@ -276,7 +276,8 @@ async fn main() -> anyhow::Result<()> {
     let address = format!("{}:{}", state.config.host, state.config.port);
     let app = build_router(state);
     let listener = TcpListener::bind(&address).await?;
-    tracing::info!(address = %address, "miser gateway listening");
+    let bound_address = listener.local_addr()?;
+    tracing::info!(address = %bound_address, "miser gateway listening");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
@@ -355,6 +356,125 @@ impl AppState {
                 "upstream provider failures exceeded threshold; failing over to next catalog candidate"
             );
         }
+    }
+
+    async fn forward_completion(
+        &self,
+        body: Value,
+        tier: ComplexityTier,
+        model: &str,
+        key: Option<&auth::ApiKey>,
+        estimate: u64,
+    ) -> Result<(reqwest::Response, Option<BudgetReservation>), (StatusCode, Json<Value>)> {
+        let reservation = if let (Some(key), Some(price)) = (key, price_per_1k(self)) {
+            let amount = estimate as f64 / 1000.0 * price;
+            let window = self
+                .quotas
+                .reserve_spend(&key.id, key.monthly_budget_usd, amount)
+                .ok_or_else(|| {
+                    auth::json_error(
+                        "monthly budget exhausted for this API key",
+                        StatusCode::PAYMENT_REQUIRED,
+                    )
+                })?;
+            Some(BudgetReservation {
+                window,
+                amount,
+                price,
+            })
+        } else {
+            None
+        };
+        match self.provider.forward(body, None).await {
+            Ok(response) if response.status().is_success() => Ok((response, reservation)),
+            Ok(response) => {
+                self.settle_budget(key, reservation, 0.0);
+                self.metrics.upstream_errors_total.inc();
+                self.report_upstream_outcome(tier, model, Some(response.status()));
+                Ok((response, None))
+            }
+            Err(error) => {
+                self.settle_budget(key, reservation, 0.0);
+                self.metrics.upstream_errors_total.inc();
+                self.report_upstream_outcome(tier, model, None);
+                Err(internal(error))
+            }
+        }
+    }
+
+    fn settle_budget(
+        &self,
+        key: Option<&auth::ApiKey>,
+        reservation: Option<BudgetReservation>,
+        tokens: f64,
+    ) {
+        if let (Some(key), Some(reserved)) = (key, reservation) {
+            let actual = tokens / 1000.0 * reserved.price;
+            self.quotas
+                .adjust_spend(&key.id, actual - reserved.amount, reserved.window);
+        }
+    }
+
+    async fn read_completion(
+        &self,
+        mut response: reqwest::Response,
+        tier: ComplexityTier,
+        model: &str,
+        limit: Option<usize>,
+    ) -> Result<bytes::Bytes, (StatusCode, Json<Value>)> {
+        let status = response.status();
+        let result = if let Some(limit) = limit {
+            let mut body = bytes::BytesMut::new();
+            loop {
+                match response.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if chunk.len() > limit - body.len() {
+                            return Err(dlp_error_response(DlpError::TooLarge));
+                        }
+                        body.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break Ok(body.freeze()),
+                    Err(error) => break Err(error),
+                }
+            }
+        } else {
+            response.bytes().await
+        };
+        match result {
+            Ok(body) => {
+                self.report_upstream_outcome(tier, model, Some(status));
+                Ok(body)
+            }
+            Err(error) => {
+                self.metrics.upstream_errors_total.inc();
+                self.report_upstream_outcome(tier, model, None);
+                Err(internal(error))
+            }
+        }
+    }
+
+    async fn score_completion(
+        &self,
+        request: &ChatCompletionRequest,
+        classification: &miser_types::ClassificationResult,
+        payload: &[u8],
+    ) -> QualityScore {
+        let body = serde_json::from_slice::<Value>(payload).unwrap_or(Value::Null);
+        let message = &body["choices"][0]["message"];
+        let content = message["content"].as_str().unwrap_or_default();
+        // Tool-only or empty turns have no prose for the judge to score.
+        if !content.trim().is_empty() {
+            if let Some(judge) = &self.quality_judge {
+                if let Some(score) = judge.score(&judge::last_user_text(request), content).await {
+                    return QualityScore {
+                        score,
+                        passed: score >= self.config.quality.minimum_score,
+                        reason: "jev-judge",
+                    };
+                }
+            }
+        }
+        deterministic_quality(request, &body, classification, &self.config.quality)
     }
 
     /// Resolve the acting admin identity for audit records: the admin key
@@ -518,7 +638,7 @@ fn dlp_blocked_with(code: &'static str, message: &'static str) -> Response {
 }
 
 struct DlpScan {
-    payload: Vec<u8>,
+    payload: bytes::Bytes,
     blocked: bool,
 }
 
@@ -526,24 +646,24 @@ fn scan_response_payload(
     state: &AppState,
     engine: &DlpEngine,
     policy: &str,
-    payload: &[u8],
+    payload: &bytes::Bytes,
     verdict: &mut DlpVerdict,
     ctx: &DlpEventContext,
 ) -> Result<DlpScan, (StatusCode, Json<Value>)> {
-    if !engine.is_enabled() {
+    if !engine.is_enabled() || !engine.has_output_rules(policy) {
         return Ok(DlpScan {
-            payload: payload.to_vec(),
+            payload: payload.clone(),
             blocked: false,
         });
     }
     let mut value = match serde_json::from_slice::<Value>(payload) {
         Ok(value) if value.is_object() => value,
-        _ if engine.mode() == DlpMode::Enforce && engine.has_output_rules(policy) => {
+        _ if engine.mode() == DlpMode::Enforce => {
             return Err(dlp_uninspectable_output());
         }
         _ => {
             return Ok(DlpScan {
-                payload: payload.to_vec(),
+                payload: payload.clone(),
                 blocked: false,
             });
         }
@@ -561,14 +681,14 @@ fn scan_response_payload(
     }
     if outcome.is_blocked() {
         return Ok(DlpScan {
-            payload: payload.to_vec(),
+            payload: bytes::Bytes::new(),
             blocked: true,
         });
     }
     let payload = if outcome.changed {
-        serde_json::to_vec(&value).map_err(internal)?
+        bytes::Bytes::from(serde_json::to_vec(&value).map_err(internal)?)
     } else {
-        payload.to_vec()
+        payload.clone()
     };
     Ok(DlpScan {
         payload,
@@ -718,9 +838,7 @@ async fn completions_inner(
     let (authenticated_key, dlp_engine, dlp_generation) = {
         let _bindings = state.dlp_bindings.read().unwrap_or_else(|e| e.into_inner());
         let mut authenticated_key: Option<auth::ApiKey> = None;
-        if state.admin_key.is_empty()
-            && state.auth.list_keys().map(|k| k.is_empty()).unwrap_or(true)
-        {
+        if state.admin_key.is_empty() && matches!(state.auth.is_empty(), Ok(true)) {
             // No auth configured — open access for initial setup
         } else {
             match state.auth.validate(&bearer) {
@@ -833,13 +951,25 @@ async fn completions_inner(
             request = serde_json::from_value(value).map_err(internal)?;
         }
     }
-    let body = serde_json::to_value(&request).map_err(internal)?;
+    let session_key = state
+        .config
+        .session
+        .enabled
+        .then(|| {
+            let tenant = authenticated_key
+                .as_ref()
+                .map_or("-", |key| key.id.as_str());
+            session::session_key(&request, tenant)
+        })
+        .flatten();
+    let session_floor = session_key.as_ref().and_then(|key| state.session.get(key));
+    let mut body = serde_json::to_value(&request).map_err(internal)?;
     let cache_key = state
         .config
         .cache
         .enabled
         .then(|| cache::scoped_request_hash(&body, cache_scope));
-    if let Some((cached_body, cached_status, cached_headers, cached_tier)) =
+    if let Some((cached_body, cached_status, cached_headers, cached_tier, cached_model)) =
         cache_key.and_then(|key| state.cache.get(key))
     {
         // A hit short-circuits classification, so the per-key tier allowlist
@@ -849,13 +979,13 @@ async fn completions_inner(
         // entry another tenant created. A disallowed tier is treated as a
         // miss rather than a 403: the request still gets classified and routed
         // normally below, where an allowed tier can serve it.
-        if tier_permitted(authenticated_key.as_ref(), &cached_tier) {
+        if cached_tier_permitted(authenticated_key.as_ref(), &cached_tier, session_floor) {
             state.metrics.cache_hits_total.inc();
             let cache_ctx = DlpEventContext::output(
                 &request_id,
                 &dlp_policy,
                 dlp_key_id.as_deref(),
-                None,
+                Some(&cached_model),
                 Some(&cached_tier),
             );
             let cache_scan = scan_response_payload(
@@ -869,11 +999,11 @@ async fn completions_inner(
             if cache_scan.blocked {
                 return Ok(dlp_blocked_output_response());
             }
-            let cached_body = bytes::Bytes::from(cache_scan.payload);
+            let cached_body = cache_scan.payload;
             record_usage(
                 &state,
                 authenticated_key.as_ref(),
-                &request.model,
+                &cached_model,
                 &requested_model,
                 &cached_tier,
                 0,
@@ -905,67 +1035,47 @@ async fn completions_inner(
             "exact cache entry skipped: tier not permitted for this API key"
         );
     }
-    // Semantic cache: embedding retrieval flags a candidate, the Jev
-    // equivalence judge decides whether the cached response actually
-    // answers this request. Two-stage, so bag-of-words similarity alone
-    // never serves an answer. Structured-output requests are excluded:
-    // a cached response built for a different response_format contract
-    // could break the client's parser.
-    //
-    // Tool-bearing requests are excluded for the same reason, and the
-    // exclusion has to be explicit because neither stage of the pipeline can
-    // see a tool contract: `request_text_for_embedding` hashes only
-    // `messages[].content`, and `QualityJudge::equivalent` compares only the
-    // two last user messages. So a tool-less prompt and the identical prompt
-    // with a tool attached are indistinguishable -- same embedding, and the
-    // judge is asked the same question about the same text. Serving the
-    // cached response then hands the client a body with no `tool_calls`, so
-    // its agentic loop has nothing to dispatch. Because the cache answers
-    // before classification, the tool-capable tier floor in `effective_tier`
-    // is skipped too, so the cheap model would have served it anyway.
-    //
-    // Tool *history* counts too, not just a declared `tools` array: a client
-    // resuming an agentic loop commonly replays the transcript without
-    // re-declaring its tools, and `has_tool_history` treats exactly that as
-    // agentic and floors the tier to Hard. Folding the tool-result text into
-    // the embedding makes those look similar, so without this the same bug
-    // reaches us one axis over.
-    //
-    // The exact-match cache still covers these requests -- `request_hash`
-    // keeps `tools` and the full transcript in the key -- so only genuinely
-    // different prompts miss.
-    let semantic_partition = (state.config.cache.enabled
+    // Only the final user text may vary. System messages, prior turns,
+    // generation options, and the tenant and DLP scope must match exactly.
+    let semantic_request = (state.config.cache.enabled
         && state.config.cache.semantic_enabled
         && request.response_format.is_none()
         && request.tools.as_ref().is_none_or(Vec::is_empty)
         && request.tool_choice.is_none()
         && !miser_policy::has_tool_history(&request)
         && !stream_requested)
-        .then(|| semantic_tenant(authenticated_key.as_ref(), cache_scope));
-    if let Some(tenant) = &semantic_partition {
-        let embedding_text = semantic_cache::request_text_for_embedding(&body);
-        let candidate = state
+        .then(|| semantic_cache::semantic_request(&body))
+        .flatten()
+        .map(|(prompt, context)| {
+            let scope = semantic_tenant(authenticated_key.as_ref(), cache_scope);
+            let partition = format!("{}:{scope}{context}", scope.len());
+            let embedding = semantic_cache::embed_prompt(prompt);
+            (prompt, partition, embedding)
+        });
+    if let Some((prompt, partition, embedding)) = &semantic_request {
+        if let Some(hit) = state
             .semantic_cache
-            .lookup(&semantic_cache::embed_prompt(&embedding_text), tenant);
-        if let Some(hit) = candidate {
-            let new_prompt = judge::last_user_text(&request);
+            .lookup(embedding, partition)
+            .filter(|hit| {
+                cached_tier_permitted(authenticated_key.as_ref(), &hit.tier, session_floor)
+            })
+        {
             let validated = match state.quality_judge.as_ref() {
-                Some(judge) => judge.equivalent(&new_prompt, &hit.prompt_text).await == Some(true),
-                // No judge configured: fall back to near-duplicate text
-                // only, mirroring the exact-match safety bar.
-                None => hit.similarity >= state.config.cache.similarity_threshold,
+                Some(judge) => judge.equivalent(prompt, &hit.prompt_text).await == Some(true),
+                None => {
+                    hit.similarity >= state.config.cache.similarity_threshold
+                        && prompt
+                            .split_whitespace()
+                            .eq(hit.prompt_text.split_whitespace())
+                }
             };
-            // Same reason as the exact cache: a hit never classifies, so a key
-            // restricted away from the producing tier must not be served this
-            // body. Checked before the judge round-trip so a disallowed key
-            // cannot even probe the cache by observing judge latency.
-            if validated && tier_permitted(authenticated_key.as_ref(), &hit.tier) {
+            if validated {
                 state.metrics.semantic_hits_total.inc();
                 let semantic_ctx = DlpEventContext::output(
                     &request_id,
                     &dlp_policy,
                     dlp_key_id.as_deref(),
-                    None,
+                    Some(&hit.model),
                     Some(&hit.tier),
                 );
                 let semantic_scan = scan_response_payload(
@@ -979,11 +1089,11 @@ async fn completions_inner(
                 if semantic_scan.blocked {
                     return Ok(dlp_blocked_output_response());
                 }
-                let hit_body = bytes::Bytes::from(semantic_scan.payload);
+                let hit_body = semantic_scan.payload;
                 record_usage(
                     &state,
                     authenticated_key.as_ref(),
-                    &request.model,
+                    &hit.model,
                     &requested_model,
                     &hit.tier,
                     0,
@@ -1015,29 +1125,25 @@ async fn completions_inner(
             }
         }
     }
+    let semantic_store = semantic_request
+        .map(|(prompt, partition, embedding)| (prompt.to_owned(), partition, embedding));
     state.metrics.cache_misses_total.inc();
-    let mut classification = state
-        .classifier
-        .classify(&request)
-        .await
-        .map_err(internal)?;
-    // Session continuity is scoped to the authenticated API key: the session
-    // key is built from client-supplied data, so without the tenant prefix two
-    // keys sharing a `user` (or a first message) would share a session, and
-    // since a session only ever moves up in tier, one tenant's expensive
-    // conversation would drag the other onto that tier.
-    let session_tenant = authenticated_key
-        .as_ref()
-        .map(|key| key.id.as_str())
-        .unwrap_or("-");
-    if state.config.session.enabled {
-        if let Some(key) = session::session_key(&request, session_tenant) {
-            if let Some(session_tier) = state.session.get(&key) {
-                if session_tier > classification.tier {
-                    classification.tier = session_tier;
-                    classification.reasons.push("session-continuity".into());
-                }
-            }
+    let mut classification =
+        state
+            .classifier
+            .classify(&request)
+            .await
+            .map_err(|error| match error {
+                miser_classifier::ClassifierError::SecurityRefused { .. } => auth::json_error(
+                    "request declined by classifier policy",
+                    StatusCode::FORBIDDEN,
+                ),
+                error => internal(error),
+            })?;
+    if let Some(session_tier) = session_floor {
+        if session_tier > classification.tier {
+            classification.tier = session_tier;
+            classification.reasons.push("session-continuity".into());
         }
     }
     let mut route = state
@@ -1076,54 +1182,27 @@ async fn completions_inner(
             ));
         }
     }
-    if state.config.session.enabled {
-        if let Some(key) = session::session_key(&request, session_tenant) {
-            state.session.update(&key, effective_tier);
-        }
+    if let Some(key) = session_key {
+        state.session.update(&key, effective_tier);
     }
-    request.model = route.model.clone();
-    if request.max_tokens.is_none() {
-        if let Some(max_tokens) = route.max_tokens {
-            request.max_tokens = Some(max_tokens);
-        }
-    }
-    if request.temperature.is_none() {
-        if let Some(temperature) = route.temperature {
-            request.temperature = Some(temperature);
-        }
-    }
-    let body = serde_json::to_value(&request).map_err(internal)?;
-    let upstream = match state.provider.forward(body.clone(), None).await {
-        Ok(upstream) => upstream,
-        Err(error) => {
-            state.metrics.upstream_errors_total.inc();
-            state.report_upstream_outcome(effective_tier, &route.model, None);
-            return Err(internal(error));
-        }
-    };
-    let upstream_status = upstream.status();
-    if !upstream_status.is_success() {
-        state.metrics.upstream_errors_total.inc();
-    }
-    state.report_upstream_outcome(effective_tier, &route.model, Some(upstream_status));
+    let estimated_tokens = apply_route(&mut body, &request, &route);
+    let key = authenticated_key.as_ref();
+    let (upstream, reservation) = state
+        .forward_completion(body, effective_tier, &route.model, key, estimated_tokens)
+        .await?;
+    let buffer_limit = (dlp_enabled && dlp_engine.has_output_rules(&dlp_policy)).then(|| {
+        // SSE framing and JSON escaping add overhead beyond scanned field bytes.
+        dlp_engine.max_scan_bytes().saturating_mul(8).max(64 * 1024)
+    });
     let selected_route = route.clone();
     if !stream_requested && upstream.status().is_success() {
-        // Charge the first upstream call to the key's budget. An escalation
-        // below issues a second real call and is charged again, so a
-        // quality-gated request is never silently free.
-        if let Some(key) = &authenticated_key {
-            charge_budget(&state, key, estimated_call_tokens(&request));
-        }
-        // The status and pass-through headers of whichever response is
-        // ultimately served. Renamed from `original_*` because a quality-gate
-        // escalation replaces both along with the body.
         let mut settled_status = upstream.status();
         let mut settled_headers = safe_response_headers(upstream.headers());
-        let payload = upstream.bytes().await.map_err(internal)?;
-        // Captured now, before the quality gate can replace `payload` with an
-        // escalated response. Every successful upstream call is billed, so
-        // the discarded attempt's tokens must not be lost.
-        let mut settled_usage = usage_tokens(&payload);
+        let payload = state
+            .read_completion(upstream, effective_tier, &route.model, buffer_limit)
+            .await?;
+        let mut settled_usage = usage_from_json(&payload).unwrap_or((0, estimated_tokens));
+        state.settle_budget(key, reservation, token_total(settled_usage));
         let initial_tier = format_tier(effective_tier);
         let mut output_dlp_ctx = DlpEventContext::output(
             &request_id,
@@ -1162,218 +1241,88 @@ async fn completions_inner(
             );
             return Ok(dlp_blocked_output_response());
         }
-        let payload = bytes::Bytes::from(first_scan.payload);
-        // Quality gate: deterministic checks first, then the Jev judge
-        // when configured ("Jev decides"), then one bounded escalation to
-        // the next tier when the score is below threshold. The better of
-        // the two responses is returned and cached.
-        let mut payload = payload;
+        let mut payload = first_scan.payload;
         let mut selected_route = selected_route;
         let mut effective_tier = effective_tier;
         let mut escalated = false;
         if state.config.quality.enabled {
-            let parsed = serde_json::from_slice::<Value>(&payload).ok();
-            let response_text = parsed
-                .as_ref()
-                .and_then(|body| body["choices"][0]["message"]["content"].as_str())
-                .unwrap_or_default()
-                .to_owned();
-            // A tool-calling turn carries no prose, so there is nothing for
-            // the judge to grade. Scoring the empty string against the prompt
-            // failed every agentic turn and triggered a needless escalation.
-            let tool_call_only = response_text.trim().is_empty()
-                && parsed
-                    .as_ref()
-                    .and_then(|body| body["choices"][0]["message"]["tool_calls"].as_array())
-                    .is_some_and(|calls| !calls.is_empty());
-            let mut check = deterministic_quality(
-                &request,
-                &parsed.unwrap_or(Value::Null),
-                &classification,
-                &state.config.quality,
-            );
-            if !tool_call_only {
-                if let Some(judge) = state.quality_judge.as_ref() {
-                    if let Some(score) = judge
-                        .score(&judge::last_user_text(&request), &response_text)
-                        .await
-                    {
-                        check = QualityScore {
-                            score,
-                            passed: score >= state.config.quality.minimum_score,
-                            reason: "jev-judge",
-                        };
-                    }
-                }
-            }
+            let check = state
+                .score_completion(&request, &classification, &payload)
+                .await;
             if !check.passed && state.config.quality.escalate_on_failure {
                 if let Some(escalated_tier) = state.policy.escalated_tier(&request, &classification)
                 {
-                    // Tier gating mirrors the pre-flight gate: never hand a
-                    // key a tier it is not allowed to see.
-                    let tier_allowed = authenticated_key
-                        .as_ref()
-                        .map(|key| {
-                            key.allowed_tiers.is_empty()
-                                || key
-                                    .allowed_tiers
-                                    .iter()
-                                    .any(|t| t.eq_ignore_ascii_case(&format_tier(escalated_tier)))
-                        })
-                        .unwrap_or(true);
-                    if tier_allowed {
-                        // Compare the models that would actually be called. A
-                        // catalog pin may replace either configured model.
+                    if tier_permitted(key, &format_tier(escalated_tier)) {
                         let next_route = state
                             .policy
                             .next(&request, &classification)
                             .ok()
                             .flatten()
-                            .and_then(|mut route| {
+                            .and_then(|mut next| {
                                 if state.catalog.enabled() {
                                     if let Some(model) = state.catalog.active_model(escalated_tier)
                                     {
-                                        route.model = model;
+                                        next.model = model;
                                     }
                                 }
-                                (route.model != selected_route.model).then_some(route)
+                                (next.model != selected_route.model).then_some(next)
                             });
                         if let Some(next_route) = next_route {
-                            let escalated_model = &next_route.model;
-                            let mut escalated_body =
-                                serde_json::to_value(&request).map_err(internal)?;
-                            escalated_body["model"] = Value::String(escalated_model.clone());
-                            if let Ok(escalated_upstream) =
-                                state.provider.forward(escalated_body, None).await
+                            let model = &next_route.model;
+                            let mut body = serde_json::to_value(&request).map_err(internal)?;
+                            let estimate = apply_route(&mut body, &request, &next_route);
+                            if let Ok((retry, reservation)) = state
+                                .forward_completion(body, escalated_tier, model, key, estimate)
+                                .await
                             {
-                                // The retry's status and headers are read
-                                // before the success guard, not inside it: a
-                                // failing retry previously fell out of this
-                                // block entirely, so nothing about it was
-                                // reported. The retry is a real upstream call
-                                // against a *different* tier's active model, so
-                                // without this the model the gateway escalated
-                                // to could never accumulate failures and never
-                                // fail over, however many escalating requests it
-                                // broke -- every one of them burning a first
-                                // attempt plus a failing escalation.
-                                let escalated_status = escalated_upstream.status();
-                                let escalated_headers =
-                                    safe_response_headers(escalated_upstream.headers());
-                                state.report_upstream_outcome(
-                                    escalated_tier,
-                                    escalated_model,
-                                    Some(escalated_status),
-                                );
-                                if escalated_status.is_success() {
-                                    if let Ok(escalated_payload) = escalated_upstream.bytes().await
+                                let status = retry.status();
+                                let headers = safe_response_headers(retry.headers());
+                                if status.is_success() {
+                                    if let Ok(retried) = state
+                                        .read_completion(retry, escalated_tier, model, buffer_limit)
+                                        .await
                                     {
-                                        // The retry was really made and really
-                                        // billed, whether or not its answer is
-                                        // the one we end up serving, so charge
-                                        // and accumulate it here rather than
-                                        // inside the keep-or-discard branch.
-                                        if let Some(key) = &authenticated_key {
-                                            charge_budget(
-                                                &state,
-                                                key,
-                                                estimated_call_tokens(&request),
-                                            );
-                                        }
-                                        let (escalated_prompt, escalated_completion) =
-                                            usage_tokens(&escalated_payload);
-                                        settled_usage.0 += escalated_prompt;
-                                        settled_usage.1 += escalated_completion;
-                                        output_dlp_ctx.model = Some(escalated_model.clone());
+                                        let usage =
+                                            usage_from_json(&retried).unwrap_or((0, estimate));
+                                        state.settle_budget(key, reservation, token_total(usage));
+                                        settled_usage.0 = settled_usage.0.saturating_add(usage.0);
+                                        settled_usage.1 = settled_usage.1.saturating_add(usage.1);
+                                        output_dlp_ctx.model = Some(model.clone());
                                         output_dlp_ctx.tier = Some(format_tier(escalated_tier));
-                                        let mut retry_dlp_verdict = input_dlp_verdict;
-                                        let escalated_scan = scan_response_payload(
+                                        let mut retry_verdict = input_dlp_verdict;
+                                        // An unservable retry does not invalidate the
+                                        // already inspected first response.
+                                        if let Ok(scan) = scan_response_payload(
                                             &state,
                                             &dlp_engine,
                                             &dlp_policy,
-                                            &escalated_payload,
-                                            &mut retry_dlp_verdict,
+                                            &retried,
+                                            &mut retry_verdict,
                                             &output_dlp_ctx,
-                                        )?;
-                                        let escalated_blocked = escalated_scan.blocked;
-                                        let escalated_payload =
-                                            bytes::Bytes::from(escalated_scan.payload);
-                                        if escalated_blocked {
-                                            tracing::warn!(
-                                                request_id = %request_id,
-                                                policy = %dlp_policy,
-                                                "DLP blocked escalated model output; discarding it"
-                                            );
-                                        }
-                                        let escalated_score = if escalated_blocked {
-                                            None
-                                        } else if let Some(judge) = state.quality_judge.as_ref() {
-                                            let escalated_text =
-                                                serde_json::from_slice::<Value>(&escalated_payload)
-                                                    .ok()
-                                                    .and_then(|body| {
-                                                        body["choices"][0]["message"]["content"]
-                                                            .as_str()
-                                                            .map(str::to_owned)
-                                                    })
-                                                    .unwrap_or_default();
-                                            judge
-                                                .score(
-                                                    &judge::last_user_text(&request),
-                                                    &escalated_text,
-                                                )
-                                                .await
-                                        } else {
-                                            None
-                                        };
-                                        // Keep the escalated response unless the
-                                        // judge scored it strictly worse.
-                                        if !escalated_blocked
-                                            && escalated_score
-                                                .map(|score| score >= check.score)
-                                                .unwrap_or(true)
-                                        {
-                                            payload = escalated_payload;
-                                            dlp_verdict = retry_dlp_verdict;
-                                            // The body is now the retry's, so the
-                                            // response the client sees -- and the
-                                            // pair both cache layers persist --
-                                            // must describe the retry rather than
-                                            // the discarded attempt.
-                                            settled_status = escalated_status;
-                                            settled_headers = escalated_headers;
-                                            selected_route = next_route;
-                                            effective_tier = escalated_tier;
-                                            escalated = true;
-                                            state.metrics.quality_escalations_total.inc();
+                                        ) {
+                                            if !scan.blocked
+                                                && state
+                                                    .score_completion(
+                                                        &request,
+                                                        &classification,
+                                                        &scan.payload,
+                                                    )
+                                                    .await
+                                                    .score
+                                                    >= check.score
+                                            {
+                                                payload = scan.payload;
+                                                dlp_verdict = retry_verdict;
+                                                settled_status = status;
+                                                settled_headers = headers;
+                                                selected_route = next_route;
+                                                effective_tier = escalated_tier;
+                                                escalated = true;
+                                                state.metrics.quality_escalations_total.inc();
+                                            }
                                         }
                                     }
                                 }
-                            } else {
-                                // The transport case. Everything else about a
-                                // failed escalation is reported -- the status
-                                // path above calls `report_upstream_outcome`
-                                // with the escalated tier's own model, and a
-                                // 5xx is counted from there -- but a connection
-                                // that never completed had no arm at all, so a
-                                // model that reliably dies on escalated requests
-                                // could never accumulate the failures
-                                // `failover_threshold` needs. That is the
-                                // opposite of the intent recorded above: the
-                                // model is the one being escalated *to*, so it is
-                                // the one that should be retired.
-                                tracing::warn!(
-                                    request_id = %request_id,
-                                    tier = %format_tier(escalated_tier),
-                                    model = %escalated_model,
-                                    "quality gate escalation failed at the transport level"
-                                );
-                                state.metrics.upstream_errors_total.inc();
-                                state.report_upstream_outcome(
-                                    escalated_tier,
-                                    escalated_model,
-                                    None,
-                                );
                             }
                         }
                     }
@@ -1419,6 +1368,7 @@ async fn completions_inner(
                 settled_status,
                 settled_headers.clone(),
                 served_tier.clone(),
+                selected_route.model.clone(),
             );
         }
         // Semantic cache gets the final (quality-gated, possibly escalated)
@@ -1430,27 +1380,33 @@ async fn completions_inner(
         // a plain, tool-free turn, and the client would act on a `tool_calls`
         // entry for tools it never declared. A response that cannot be served
         // to anything is not worth caching.
-        let response_has_tool_calls = serde_json::from_slice::<Value>(&payload)
-            .ok()
-            .and_then(|body| {
-                body["choices"][0]["message"]["tool_calls"]
-                    .as_array()
-                    .map(|calls| !calls.is_empty())
-            })
-            .unwrap_or(false);
-        if let Some(tenant) = semantic_partition.filter(|_| !response_has_tool_calls) {
-            let embedding_text = semantic_cache::request_text_for_embedding(&body);
-            state.semantic_cache.store(
-                semantic_cache::embed_prompt(&embedding_text),
-                semantic_cache::StoredResponse {
-                    prompt_text: embedding_text,
-                    body: payload.clone(),
-                    status: settled_status,
-                    headers: settled_headers.clone(),
-                    tier: served_tier,
-                    tenant,
-                },
-            );
+        if let Some((prompt_text, tenant, embedding)) = semantic_store {
+            let cacheable = serde_json::from_slice::<Value>(&payload)
+                .ok()
+                .is_some_and(|body| {
+                    body["choices"].as_array().is_some_and(|choices| {
+                        !choices.is_empty()
+                            && choices.iter().all(|choice| {
+                                let message = &choice["message"];
+                                message.get("function_call").is_none_or(Value::is_null)
+                                    && message["tool_calls"].as_array().is_none_or(Vec::is_empty)
+                            })
+                    })
+                });
+            if cacheable {
+                state.semantic_cache.store(
+                    embedding,
+                    semantic_cache::StoredResponse {
+                        prompt_text,
+                        body: payload.clone(),
+                        status: settled_status,
+                        headers: settled_headers.clone(),
+                        tier: served_tier,
+                        model: selected_route.model.clone(),
+                        tenant,
+                    },
+                );
+            }
         }
         let mut response = Response::builder().status(settled_status);
         for (name, value) in &settled_headers {
@@ -1493,11 +1449,7 @@ async fn completions_inner(
     // delta chunks, and a block cannot retract bytes already on the wire.
     // Buffer the upstream stream, scan the reassembled fields, then replay
     // sanitized SSE frames (or return 403 before any headers are sent).
-    if stream_requested
-        && upstream.status().is_success()
-        && dlp_enabled
-        && dlp_engine.has_output_rules(&dlp_policy)
-    {
+    if stream_requested && upstream.status().is_success() && buffer_limit.is_some() {
         let status = upstream.status();
         let safe_headers = safe_response_headers(upstream.headers());
         let content_type = safe_headers
@@ -1505,38 +1457,12 @@ async fn completions_inner(
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
             .to_string();
-        let estimated_tokens = estimated_call_tokens(&request);
-        let reserved_window = auth::QuotaEnforcer::current_window();
-        let price = price_per_1k(&state);
-        if let (Some(key), Some(price)) = (&authenticated_key, price) {
-            state
-                .quotas
-                .adjust_spend(&key.id, estimated_tokens / 1000.0 * price, reserved_window);
-        }
-        let payload = match upstream.bytes().await {
-            Ok(payload) => payload,
-            Err(error) => {
-                state.metrics.upstream_errors_total.inc();
-                state.report_upstream_outcome(effective_tier, &route.model, None);
-                return Err(internal(error));
-            }
-        };
-        let reported_usage = if miser_dlp::stream::is_sse_content_type(&content_type) {
-            usage_from_sse(&payload)
-        } else {
-            usage_from_json(&payload)
-        };
-        if let (Some(key), Some(price), Some((prompt, completion))) =
-            (&authenticated_key, price, reported_usage)
-        {
-            state.quotas.adjust_spend(
-                &key.id,
-                (prompt as f64 + completion as f64 - estimated_tokens) / 1000.0 * price,
-                reserved_window,
-            );
-        }
-        let (prompt_tokens, completion_tokens) =
-            reported_usage.unwrap_or((0, estimated_tokens as u64));
+        let payload = state
+            .read_completion(upstream, effective_tier, &route.model, buffer_limit)
+            .await?;
+        let usage = response_usage(&content_type, &payload).unwrap_or((0, estimated_tokens));
+        state.settle_budget(key, reservation, token_total(usage));
+        let (prompt_tokens, completion_tokens) = usage;
         let tier_name = format_tier(effective_tier);
         record_usage(
             &state,
@@ -1620,97 +1546,60 @@ async fn completions_inner(
     }
     let status = upstream.status();
     let safe_headers = safe_response_headers(upstream.headers());
-    // The stream is observed as it is relayed. Failover used to be decided from
-    // the response headers alone, so a model that answered `200` and then
-    // dropped the connection mid-SSE was recorded as a success every time: it
-    // could never accumulate failures and so never failed over, and clients
-    // kept receiving truncated streams from a model the failover logic was
-    // supposed to have retired. Long generations and provider-side read
-    // timeouts make mid-stream death the common streaming failure, not the rare
-    // one.
-    //
-    // A promotion can only affect the *next* request, since these headers are
-    // already on the wire by the time the body fails. That is the best
-    // available once bytes have been sent.
-    let stream_model = selected_route.model.clone();
-    let report_state = Arc::clone(&state);
-    let report_tier = effective_tier;
-    // Streaming: the real token counts only exist once the provider's final
-    // `usage` frame has been relayed, so accounting is finalised when the
-    // stream ends rather than before it. The budget is still *reserved* up
-    // front on the `max_tokens` estimate, because a cap has to hold before the
-    // answer exists -- otherwise N concurrent streams would each pass
-    // `check_budget` and then all spend. The reservation is reconciled to the
-    // real cost on completion.
-    //
-    // Guarded on a successful status, because this block is also the
-    // non-streaming *error* path: a plain request whose upstream answered 4xx
-    // or 5xx falls straight through to here. Charging those would let a client
-    // drain its own monthly budget with requests the provider rejected, and
-    // would keep a key 402'd for the rest of the month after a transient
-    // upstream incident had already recovered.
-    let estimated_tokens = estimated_call_tokens(&request);
-    let reserved_window = auth::QuotaEnforcer::current_window();
-    let reserved_usd = if status.is_success() {
-        price_per_1k(&state).map(|price| estimated_tokens / 1000.0 * price)
-    } else {
-        None
-    };
-    let finalizer = {
+    let body = if status.is_success() {
+        let content_type = safe_headers
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
         let state = Arc::clone(&state);
-        let key = authenticated_key.clone();
         let model = selected_route.model.clone();
-        let requested_model = requested_model.clone();
-        let tier = format_tier(effective_tier);
-        let status = status.as_u16();
-        let price = price_per_1k(&state);
         let request_id = request_id.clone();
-        // `started` and `estimated_tokens` are `Copy`, so they are captured by
-        // the closure without a rebinding.
-        move |body: &[u8]| {
-            // Fall back to the estimate when the provider sent no usage frame
-            // (the client did not ask for one, or it was cut off). Recording a
-            // confident zero would under-report spend, so the conservative
-            // estimate stands in.
-            let (prompt_tokens, completion_tokens) =
-                usage_from_sse(body).unwrap_or((0, estimated_tokens as u64));
-            let resolved = (prompt_tokens + completion_tokens) as f64;
-
-            if let (Some(key), Some(price)) = (key.as_ref(), price) {
-                // Give back the overestimate. Bounded below by `adjust_spend`.
-                state.quotas.adjust_spend(
-                    &key.id,
-                    (resolved - estimated_tokens) / 1000.0 * price,
-                    reserved_window,
-                );
+        let finalizer = move |body: &[u8], end| {
+            match end {
+                StreamEnd::Complete => {
+                    state.report_upstream_outcome(effective_tier, &model, Some(status))
+                }
+                StreamEnd::UpstreamError => {
+                    state.metrics.upstream_errors_total.inc();
+                    state.report_upstream_outcome(effective_tier, &model, None);
+                }
+                StreamEnd::ClientDropped => {}
             }
+            let usage = response_usage(&content_type, body).unwrap_or((0, estimated_tokens));
+            state.settle_budget(authenticated_key.as_ref(), reservation, token_total(usage));
             record_usage(
                 &state,
-                key.as_ref(),
+                authenticated_key.as_ref(),
                 &model,
                 &requested_model,
-                &tier,
-                prompt_tokens,
-                completion_tokens,
+                &format_tier(effective_tier),
+                usage.0,
+                usage.1,
                 started.elapsed(),
                 false,
-                status,
+                status.as_u16(),
                 &request_id,
             );
-        }
+        };
+        axum::body::Body::from_stream(MeteredStream::new(upstream.bytes_stream(), finalizer))
+    } else {
+        // HTTP rejections do not spend generation tokens.
+        record_usage(
+            &state,
+            key,
+            &selected_route.model,
+            &requested_model,
+            &format_tier(effective_tier),
+            0,
+            0,
+            started.elapsed(),
+            false,
+            status.as_u16(),
+            &request_id,
+        );
+        axum::body::Body::from_stream(upstream.bytes_stream())
     };
-    let relayed = futures_util::StreamExt::map(upstream.bytes_stream(), move |chunk| {
-        if chunk.is_err() {
-            report_state.report_upstream_outcome(report_tier, &stream_model, None);
-        }
-        chunk
-    });
-    let stream = MeteredStream::new(relayed, finalizer);
-    if let (Some(key), Some(reserved)) = (&authenticated_key, reserved_usd) {
-        state
-            .quotas
-            .adjust_spend(&key.id, reserved, reserved_window);
-    }
     let mut response = Response::builder().status(status);
     for (name, value) in &safe_headers {
         response = response.header(name, value);
@@ -1740,9 +1629,7 @@ async fn completions_inner(
     if dlp_enabled {
         response = response.header("x-miser-dlp", dlp_verdict.as_str());
     }
-    response
-        .body(axum::body::Body::from_stream(stream))
-        .map_err(internal)
+    response.body(body).map_err(internal)
 }
 
 /// The cache partition a semantic entry belongs to.
@@ -1787,6 +1674,20 @@ fn tier_permitted(key: Option<&auth::ApiKey>, tier: &str) -> bool {
     }
 }
 
+fn cached_tier_permitted(
+    key: Option<&auth::ApiKey>,
+    tier: &str,
+    floor: Option<ComplexityTier>,
+) -> bool {
+    tier_permitted(key, tier)
+        && floor.is_none_or(|floor| {
+            let deserializer =
+                serde::de::value::StrDeserializer::<serde::de::value::Error>::new(tier);
+            <ComplexityTier as serde::Deserialize>::deserialize(deserializer)
+                .is_ok_and(|tier| tier >= floor)
+        })
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1795,8 +1696,8 @@ fn unix_now() -> u64 {
 }
 
 /// Attribute one settled request to its key in the usage ledger. Cost uses
-/// the same blended `price_per_1k_usd` the budget enforcer applies. Calls
-/// without an authenticated key (admin/anonymous setup) are not recorded.
+/// the same blended `price_per_1k_usd` the budget enforcer applies. Anonymous
+/// setup requests are not recorded; the admin key has a synthetic key id.
 #[allow(clippy::too_many_arguments)]
 fn record_usage(
     state: &AppState,
@@ -1812,12 +1713,8 @@ fn record_usage(
     request_id: &str,
 ) {
     let Some(key) = key else { return };
-    let total_tokens = (prompt_tokens + completion_tokens) as f64;
-    let cost_usd = state
-        .config
-        .extra
-        .get("price_per_1k_usd")
-        .and_then(Value::as_f64)
+    let total_tokens = token_total((prompt_tokens, completion_tokens));
+    let cost_usd = price_per_1k(state)
         .map(|price| total_tokens / 1000.0 * price)
         .unwrap_or(0.0);
     state.usage.record(&usage::UsageRecord {
@@ -1837,14 +1734,11 @@ fn record_usage(
     });
 }
 
-/// `usage.prompt_tokens` / `usage.completion_tokens` from a provider payload,
-/// defaulting to 0 when the provider reported no usage block.
-fn usage_tokens(payload: &[u8]) -> (u64, u64) {
-    usage_from_json(payload).unwrap_or((0, 0))
+fn usage_from_json(payload: &[u8]) -> Option<(u64, u64)> {
+    usage_fields(&serde_json::from_slice(payload).ok()?)
 }
 
-fn usage_from_json(payload: &[u8]) -> Option<(u64, u64)> {
-    let body: Value = serde_json::from_slice(payload).ok()?;
+fn usage_fields(body: &Value) -> Option<(u64, u64)> {
     let usage = body.get("usage")?;
     let prompt = usage.get("prompt_tokens").and_then(Value::as_u64);
     let completion = usage.get("completion_tokens").and_then(Value::as_u64);
@@ -1852,29 +1746,49 @@ fn usage_from_json(payload: &[u8]) -> Option<(u64, u64)> {
         .then(|| (prompt.unwrap_or(0), completion.unwrap_or(0)))
 }
 
-/// Conservative token estimate for one upstream call, used for budget
-/// enforcement. Real usage is not available until the body has been read, and
-/// a budget cap is a safety mechanism that should over- rather than
-/// under-charge, so this mirrors the long-standing `max_tokens` convention.
-fn estimated_call_tokens(request: &ChatCompletionRequest) -> f64 {
-    request.max_tokens.unwrap_or(512) as f64
+fn response_usage(content_type: &str, body: &[u8]) -> Option<(u64, u64)> {
+    if miser_dlp::stream::is_sse_content_type(content_type) {
+        usage_from_sse(body)
+    } else {
+        usage_from_json(body)
+    }
 }
 
-/// Charge one upstream call against a key's monthly budget. No-op unless the
-/// operator configured a blended `price_per_1k_usd`.
-///
-/// Called once per *successful upstream call*, not once per client request: a
-/// quality-gate escalation issues a second real call, and that money is spent
-/// whether or not the escalated answer is the one served.
-fn charge_budget(state: &AppState, key: &auth::ApiKey, tokens: f64) {
-    if let Some(price) = state
-        .config
-        .extra
-        .get("price_per_1k_usd")
-        .and_then(Value::as_f64)
-    {
-        state.quotas.record_spend(&key.id, tokens / 1000.0 * price);
+fn token_total((prompt, completion): (u64, u64)) -> f64 {
+    prompt as f64 + completion as f64
+}
+
+/// Apply the selected tier's defaults without overriding either client token-limit field.
+fn apply_route(
+    body: &mut Value,
+    request: &ChatCompletionRequest,
+    route: &miser_types::TierModelRouteConfig,
+) -> u64 {
+    body["model"] = Value::String(route.model.clone());
+    if request.max_tokens.is_none() && request.max_completion_tokens.is_none() {
+        if let Some(max_tokens) = route.max_tokens {
+            body["max_tokens"] = json!(max_tokens);
+        }
     }
+    if request.temperature.is_none() {
+        if let Some(temperature) = route.temperature {
+            body["temperature"] = json!(temperature);
+        }
+    }
+    u64::from(
+        request
+            .max_completion_tokens
+            .or(request.max_tokens)
+            .or(route.max_tokens)
+            .unwrap_or(512),
+    )
+}
+
+#[derive(Clone, Copy)]
+struct BudgetReservation {
+    window: u32,
+    amount: f64,
+    price: f64,
 }
 
 /// Per-1k price, or `None` when the operator set none.
@@ -1913,48 +1827,28 @@ fn usage_from_sse(body: &[u8]) -> Option<(u64, u64)> {
         let Ok(value) = serde_json::from_str::<Value>(payload) else {
             continue;
         };
-        let Some(usage) = value.get("usage").filter(|u| u.is_object()) else {
-            continue;
-        };
-        let prompt = usage
-            .get("prompt_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let completion = usage
-            .get("completion_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        if prompt == 0 && completion == 0 {
-            continue;
+        if let Some(usage) = usage_fields(&value) {
+            return Some(usage);
         }
-        return Some((prompt, completion));
     }
     None
 }
 
-/// Relays the upstream stream and, once it ends, finalises accounting from the
-/// real `usage` frame.
-///
-/// Streaming used to record `prompt_tokens: 0` and the `max_tokens` estimate
-/// as completion tokens, which is not what the client was billed and is not
-/// what LLD section 2 says `/admin/usage/*` reports. With the shipped
-/// `hard` tier at `max_tokens = 8192`, a 200-token answer was reported as
-/// 8,192 -- 41x, and the monthly cap was consumed at the same rate.
-///
-/// Accounting happens on the *end* of the stream, not before it, because the
-/// real figure does not exist until then. The budget is still reserved up
-/// front (see the caller) so the cap cannot be overrun by concurrent streams;
-/// this reconciles the reservation once the truth is known.
+/// Relays an upstream success and settles accounting exactly once, including
+/// when the client drops the response before the provider reports usage.
 struct MeteredStream<S> {
     inner: S,
-    /// Bounded tail of the body. The usage frame is always among the last
-    /// frames, so the whole body is never retained.
     tail: Vec<u8>,
     finalize: Option<StreamFinalizer>,
 }
 
-/// Called once, with the tail of a finished stream, to settle its accounting.
-type StreamFinalizer = Box<dyn FnOnce(&[u8]) + Send>;
+enum StreamEnd {
+    Complete,
+    UpstreamError,
+    ClientDropped,
+}
+
+type StreamFinalizer = Box<dyn FnOnce(&[u8], StreamEnd) + Send>;
 
 /// Bytes of relayed body kept for usage extraction. An SSE frame carrying a
 /// `usage` block is well under a kilobyte, so this is generous while staying
@@ -1962,12 +1856,24 @@ type StreamFinalizer = Box<dyn FnOnce(&[u8]) + Send>;
 const USAGE_TAIL_BYTES: usize = 8 * 1024;
 
 impl<S> MeteredStream<S> {
-    fn new(inner: S, finalize: impl FnOnce(&[u8]) + Send + 'static) -> Self {
+    fn new(inner: S, finalize: impl FnOnce(&[u8], StreamEnd) + Send + 'static) -> Self {
         Self {
             inner,
             tail: Vec::new(),
             finalize: Some(Box::new(finalize)),
         }
+    }
+
+    fn finish(&mut self, end: StreamEnd) {
+        if let Some(finalize) = self.finalize.take() {
+            finalize(&self.tail, end);
+        }
+    }
+}
+
+impl<S> Drop for MeteredStream<S> {
+    fn drop(&mut self) {
+        self.finish(StreamEnd::ClientDropped);
     }
 }
 
@@ -1985,28 +1891,20 @@ where
         let polled = std::pin::Pin::new(&mut this.inner).poll_next(cx);
         match polled {
             std::task::Poll::Ready(Some(item)) => {
-                let ended = item.is_err();
-                if let Ok(bytes) = &item {
-                    this.tail.extend_from_slice(bytes);
-                    if this.tail.len() > USAGE_TAIL_BYTES {
-                        let excess = this.tail.len() - USAGE_TAIL_BYTES;
+                match &item {
+                    Ok(bytes) => {
+                        let suffix = &bytes[bytes.len().saturating_sub(USAGE_TAIL_BYTES)..];
+                        let excess =
+                            (this.tail.len() + suffix.len()).saturating_sub(USAGE_TAIL_BYTES);
                         this.tail.drain(..excess);
+                        this.tail.extend_from_slice(suffix);
                     }
-                }
-                if ended {
-                    // A transport failure ends the body too. Finalise on the
-                    // bytes seen so far: the client got a partial answer, so
-                    // the spend is real even though it is not the full one.
-                    if let Some(finalize) = this.finalize.take() {
-                        finalize(&this.tail);
-                    }
+                    Err(_) => this.finish(StreamEnd::UpstreamError),
                 }
                 std::task::Poll::Ready(Some(item))
             }
             std::task::Poll::Ready(None) => {
-                if let Some(finalize) = this.finalize.take() {
-                    finalize(&this.tail);
-                }
+                this.finish(StreamEnd::Complete);
                 std::task::Poll::Ready(None)
             }
             std::task::Poll::Pending => std::task::Poll::Pending,
@@ -2644,7 +2542,7 @@ async fn get_key(
 }
 
 /// Strictly read one optional admin-supplied field into the absent / clear /
-/// set trichotomy that `AuthManager::update_key_quotas` expects.
+/// set trichotomy that `AuthManager::update_key` expects.
 ///
 /// `Value::as_*` cannot express that trichotomy: it maps a wrong-typed value to
 /// `None`, which the store then assigns, so `{"monthly_budget_usd": "10.00"}`
@@ -2721,17 +2619,18 @@ async fn update_key(
             ));
         }
     }
-    let outcome = state
-        .auth
-        .update_key_quotas(
-            &id,
+    let outcome = state.auth.update_key(
+        &id,
+        auth::KeyUpdate {
             client,
             allowed_tiers,
             rate_limit_rpm,
             monthly_budget_usd,
-        )
-        .and_then(|()| state.auth.update_key_dlp_policy(&id, dlp_policy))
-        .and_then(|()| state.auth.update_key_status(&id, active, expires_at));
+            dlp_policy,
+            active,
+            expires_at,
+        },
+    );
     match outcome {
         Ok(()) => Ok(Json(json!({"id": id, "updated": true}))),
         Err(auth::AuthError::NotFound) => {
@@ -3863,9 +3762,45 @@ mod integration_tests {
         assert_eq!(upstream.requests().await.len(), 1);
     }
 
-    /// The two bodies differ only in whitespace, so `request_hash` (which
-    /// keeps `messages` in the key) misses the exact-match cache, while
-    /// `embed_prompt` normalizes the token bag and lands on cosine 1.0.
+    #[tokio::test]
+    async fn semantic_cache_keeps_context_and_attributes_the_served_model() {
+        let upstream =
+            spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
+        let mut state = test_state_with_upstream("", upstream.base_url.clone());
+        state.config.cache.semantic_enabled = true;
+        let key = state
+            .auth
+            .create_key_with_quotas("tenant", "client", vec![], None, None, None)
+            .unwrap();
+        let ledger = Arc::clone(&state.usage);
+        let app = build_router(state);
+        for (system, prompt, expected) in [
+            ("Original context", "compare apples and pears", "miss"),
+            ("Original context", "compare apples and pears", "hit-exact"),
+            (
+                "Original context",
+                "compare  apples and pears",
+                "hit-semantic",
+            ),
+            ("Other context", "compare  apples and pears", "miss"),
+            ("Original context", "compare pears and apples", "miss"),
+        ] {
+            let (status, headers, _) = send_raw(app.clone(), "POST", "/v1/chat/completions", Some(&key), Some(json!({
+                "model": "auto", "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+            }))).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(response_header(&headers, "x-miser-cache"), Some(expected));
+        }
+        assert_eq!(upstream.requests().await.len(), 3);
+        let usage = ledger.summarize(None, None, None);
+        assert_eq!(usage.requests, 5);
+        assert!(
+            !usage.by_model.contains_key("auto"),
+            "cache hits must be attributed to the served model"
+        );
+    }
+
+    /// Exact matching misses the whitespace rewrite; semantic matching may serve it.
     #[tokio::test]
     async fn tool_less_rewrite_is_served_from_the_semantic_cache() {
         let upstream = spawn_mock_upstream(
@@ -4044,11 +3979,11 @@ mod integration_tests {
             "the discarded first call's completion tokens must still be billed"
         );
 
-        // Each call is charged the conservative max_tokens estimate, so the
-        // key's recorded spend must have doubled. A cap above one call's
-        // charge but below two must therefore now read as exhausted.
+        // Reported usage settles both reservations. The recorded spend should
+        // exceed the price of one call, but not retain either token estimate.
+        assert!(quotas.check_budget(&key_id, 0.000020));
         assert!(
-            !quotas.check_budget(&key_id, 0.0008),
+            !quotas.check_budget(&key_id, 0.000012),
             "the escalated call was not charged to the budget"
         );
     }
@@ -4377,6 +4312,51 @@ mod integration_tests {
     /// allow-list, so axum recomputes it -- but the response stops describing
     /// itself, and the mislabelled pair is persisted.
     #[tokio::test]
+    async fn escalation_applies_retry_defaults_without_overriding_client_settings() {
+        let upstream =
+            spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
+        let app = build_router(test_state_with("", upstream.base_url.clone(), |config| {
+            for (tier, tokens, temperature) in [
+                (ComplexityTier::Trivial, 16, 0.1),
+                (ComplexityTier::Simple, 64, 0.5),
+            ] {
+                let route = config.tiers.get_mut(&tier).unwrap();
+                route.max_tokens = Some(tokens);
+                route.temperature = Some(temperature);
+            }
+            config.quality.enabled = true;
+            config.quality.minimum_score = 0.99;
+            config.quality.escalate_on_failure = true;
+        }));
+        for overrides in [false, true] {
+            let mut payload = user_prompt("hi");
+            if overrides {
+                payload["max_completion_tokens"] = json!(32);
+                payload["temperature"] = json!(0.25);
+            }
+            let (status, _, _) = send_raw(
+                app.clone(),
+                "POST",
+                "/v1/chat/completions",
+                None,
+                Some(payload),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let requests = upstream.requests().await;
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[0]["max_tokens"], 16);
+        assert_eq!(requests[1]["max_tokens"], 64);
+        assert_eq!(requests[1]["temperature"], 0.5);
+        for request in &requests[2..] {
+            assert!(request.get("max_tokens").is_none());
+            assert_eq!(request["max_completion_tokens"], 32);
+            assert_eq!(request["temperature"], 0.25);
+        }
+    }
+
+    #[tokio::test]
     async fn escalated_response_ships_the_escalated_calls_headers() {
         let upstream =
             spawn_mock_upstream_tagged(Duration::ZERO, StatusCode::OK, "application/json", None)
@@ -4410,6 +4390,8 @@ mod integration_tests {
     async fn dlp_reports_the_verdict_of_the_served_quality_attempt() {
         for (initial, retry, content, escalated) in [
             ("original reply", "block-marker", "original reply", "false"),
+            ("original reply", "malformed", "original reply", "false"),
+            ("original reply", "", "original reply", "false"),
             ("redact-marker", "retry reply", "retry reply", "true"),
         ] {
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -4424,7 +4406,11 @@ mod integration_tests {
                         } else {
                             retry
                         };
-                        Json(json!({"choices":[{"message":{"content":content}}]}))
+                        if content == "malformed" {
+                            return ([("content-type", "application/json")], "invalid JSON")
+                                .into_response();
+                        }
+                        Json(json!({"choices":[{"message":{"content":content}}]})).into_response()
                     }
                 }),
             );
@@ -4545,7 +4531,7 @@ mod integration_tests {
     ///
     /// The handler built `Option<Option<T>>` with `body.get(..).map(Value::as_*)`,
     /// so a value of the wrong JSON type produced `Some(None)`, and
-    /// `update_key_quotas` assigns that inner `None` -- clearing the field --
+    /// `update_key` assigns that inner `None` -- clearing the field --
     /// while the handler answers `200 {"updated": true}`. So
     /// `{"monthly_budget_usd": "10.00"}` (a stringified number, which is what a
     /// shell-quoted curl or a client that stringifies numerics sends) silently
@@ -5020,9 +5006,10 @@ mod integration_tests {
             .config
             .extra
             .insert("price_per_1k_usd".into(), json!(0.001));
+        let cap = 0.000007;
         let (id, raw) = state
             .auth
-            .create_key_full("ephemeral", "-", vec![], None, Some(0.0001), None)
+            .create_key_full("ephemeral", "-", vec![], None, Some(cap), None)
             .unwrap();
         let quotas = Arc::clone(&state.quotas);
         let app = build_router(state);
@@ -5039,10 +5026,11 @@ mod integration_tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(
-            !quotas.check_budget(&id, 0.0001),
+            !quotas.check_budget(&id, cap),
             "the cap should be exhausted before the delete"
         );
 
+        let window = quotas.reserve_spend(&id, None, cap).unwrap();
         let (status, _, body) = send_raw(
             app,
             "DELETE",
@@ -5052,8 +5040,9 @@ mod integration_tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        quotas.adjust_spend(&id, cap, window);
         assert!(
-            quotas.check_budget(&id, 0.0001),
+            quotas.check_budget(&id, cap),
             "a deleted key must not keep its spend on the books forever"
         );
     }
@@ -5155,7 +5144,7 @@ mod integration_tests {
 
         let state = test_state_with("secret-admin", format!("http://{addr}"), |config| {
             config.routing.mode = miser_types::RoutingMode::Catalog;
-            config.routing.failover_threshold = 1;
+            config.routing.failover_threshold = 2;
             // Without this the router loads the relative, gitignored
             // `catalog/models.json`, i.e. whatever snapshot happens to exist in
             // the working directory. That file is developer-local, so the test
@@ -5172,47 +5161,31 @@ mod integration_tests {
 
         let payload =
             json!({"model":"auto","stream":true,"messages":[{"role":"user","content":"hi"}]});
-        // Not `send_raw`: it unwraps the collected body, and the whole point of
-        // this test is that collecting the body fails.
-        let request = axum::http::Request::builder()
-            .method("POST")
-            .uri("/v1/chat/completions")
-            .header("Content-Type", "application/json")
-            .header("Authorization", "Bearer secret-admin")
-            .body(Body::from(payload.to_string()))
-            .unwrap();
-        let response = app.oneshot(request).await.unwrap();
-        assert_eq!(
-            response.status(),
-            StatusCode::OK,
-            "headers arrive before the failure"
-        );
-        // Draining surfaces the error to the client, and by then the failure
-        // must have been counted.
-        let _ = response.into_body().collect().await;
-
-        // The body error surfaces while the client is reading, and by then the
-        // failure must have been counted.
-        let mut counted = false;
-        for _ in 0..50 {
-            if catalog.summary_json()["tiers"]
-                .as_array()
-                .is_some_and(|tiers| {
-                    tiers
-                        .iter()
-                        .any(|tier| tier["consecutive_failures"] != json!(0))
-                })
-            {
-                counted = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        for failures in 1..=2 {
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("Content-Type", "application/json")
+                .header("Authorization", "Bearer secret-admin")
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "headers arrive before the failure"
+            );
+            assert!(response.into_body().collect().await.is_err());
+            let status = catalog.summary_json();
+            assert!(
+                status["tiers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tier| { tier["consecutive_failures"] == json!(failures) }),
+                "a successful status must not reset the streak before the body completes: {status}"
+            );
         }
-        assert!(
-            counted,
-            "a stream that dies mid-flight must be reported to the failover counter: {}",
-            catalog.summary_json()
-        );
     }
 
     /// A rejected upstream call must not be billed to the key's budget.
@@ -5624,7 +5597,7 @@ mod integration_tests {
             .insert("price_per_1k_usd".into(), json!(0.001));
         let raw = state
             .auth
-            .create_key_with_quotas("budgeted", "-", vec![], None, Some(0.0001), None)
+            .create_key_with_quotas("budgeted", "-", vec![], None, Some(0.000007), None)
             .unwrap();
         let app = build_router(state);
         let payload = json!({"model":"auto","messages":[{"role":"user","content":"hi"}]});
@@ -6895,6 +6868,44 @@ mod integration_tests {
             assert_eq!(response_header(&headers, "x-miser-dlp"), Some("blocked"));
         }
         assert_eq!(upstream.requests().await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn dlp_rejects_buffered_wire_bytes_before_scanning_envelope() {
+        let upstream = spawn_mock_upstream(
+            Duration::ZERO,
+            StatusCode::OK,
+            "application/json",
+            Some(
+                json!({"choices":[{"message":{"content":"ok"}}],"metadata":"x".repeat(65_536)})
+                    .to_string(),
+            ),
+        )
+        .await;
+        let app = build_router(test_state_with("", upstream.base_url.clone(), |config| {
+            config.dlp = dlp_config(
+                "enforce",
+                "output",
+                json!({"output": {
+                    "direction":"output", "rules":{"email":{"action":"block"}}
+                }}),
+            );
+            config.dlp.max_scan_bytes = 64;
+        }));
+        for stream in [false, true] {
+            let mut request = user_prompt("hi");
+            request["stream"] = json!(stream);
+            let (status, body) = send(
+                app.clone(),
+                "POST",
+                "/v1/chat/completions",
+                None,
+                Some(request),
+            )
+            .await;
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(body["error"]["code"], "dlp_scan_limit_exceeded");
+        }
     }
 
     #[tokio::test]

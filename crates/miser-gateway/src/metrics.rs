@@ -23,7 +23,7 @@ pub struct Metrics {
     pub tier_requests_total: IntCounterVec,
     /// Exact-match response cache hits.
     pub cache_hits_total: IntCounter,
-    /// Semantic cache hits validated by the Jev equivalence judge.
+    /// Semantic cache hits whose prompts passed equivalence validation.
     pub semantic_hits_total: IntCounter,
     /// Response cache misses.
     pub cache_misses_total: IntCounter,
@@ -92,7 +92,7 @@ impl Metrics {
         let cache_misses_total = IntCounter::new("miser_cache_misses_total", "Cache misses.")?;
         let semantic_hits_total = IntCounter::new(
             "miser_semantic_hits_total",
-            "Semantic cache hits validated by the Jev equivalence judge.",
+            "Semantic cache hits whose prompts passed equivalence validation.",
         )?;
         let quality_escalations_total = IntCounter::new(
             "miser_quality_escalations_total",

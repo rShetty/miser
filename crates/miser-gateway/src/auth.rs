@@ -33,6 +33,19 @@ pub struct ApiKey {
     pub dlp_policy: Option<String>,
 }
 
+/// Changes to one credential, persisted together. Outer `None` leaves a
+/// field unchanged; `Some(None)` clears a nullable field.
+#[derive(Default)]
+pub struct KeyUpdate {
+    pub client: Option<String>,
+    pub allowed_tiers: Option<Vec<String>>,
+    pub rate_limit_rpm: Option<Option<u32>>,
+    pub monthly_budget_usd: Option<Option<f64>>,
+    pub dlp_policy: Option<Option<String>>,
+    pub active: Option<bool>,
+    pub expires_at: Option<Option<u64>>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct KeyStore {
     keys: Vec<ApiKey>,
@@ -88,11 +101,17 @@ impl AuthManager {
     /// would quietly leave the gateway wide open. A missing file is a fresh
     /// install and is fine.
     pub fn new(path: PathBuf) -> Result<Self, AuthError> {
-        let store = if path.exists() {
-            let text = fs::read_to_string(&path).map_err(|_| AuthError::StoreError)?;
-            serde_json::from_str(&text).map_err(|_| AuthError::StoreError)?
-        } else {
-            KeyStore { keys: vec![] }
+        let store = match fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|_| AuthError::StoreError)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match fs::symlink_metadata(&path) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        KeyStore { keys: vec![] }
+                    }
+                    _ => return Err(AuthError::StoreError),
+                }
+            }
+            Err(_) => return Err(AuthError::StoreError),
         };
         Ok(Self {
             store: Mutex::new(store),
@@ -203,7 +222,10 @@ impl AuthManager {
         let mut store = self.store.lock().map_err(|_| AuthError::StoreError)?;
         let key_id = api_key.id.clone();
         store.keys.push(api_key);
-        self.persist(&store)?;
+        if let Err(error) = self.persist(&store) {
+            store.keys.pop();
+            return Err(error);
+        }
         Ok((key_id, raw_key))
     }
 
@@ -214,94 +236,56 @@ impl AuthManager {
     pub fn rotate_key(&self, id: &str) -> Result<String, AuthError> {
         let raw_key = format!("miser_{}", random_key());
         let hash = sha256_hex(&raw_key["miser_".len()..]);
-        let mut store = self.store.lock().map_err(|_| AuthError::StoreError)?;
-        let key = store
-            .keys
-            .iter_mut()
-            .find(|k| k.id == id)
-            .ok_or(AuthError::NotFound)?;
-        key.key_hash = hash;
-        // Deliberately leaves `active` alone. Force-enabling it here made
-        // rotation resurrect a key an operator had revoked, so the incident
-        // response undid itself. Re-enable explicitly via `update_key_status`.
-        self.persist(&store)?;
+        // Rotation only changes the secret; a revoked key stays revoked.
+        self.mutate_key(id, |key| key.key_hash = hash)?;
         Ok(raw_key)
     }
 
-    /// Revoke/restore a key, and set or clear its expiry.
-    ///
-    /// `active`: `None` leaves it alone. `expires_at`: `None` leaves it alone,
-    /// `Some(None)` clears it. This is the non-destructive counterpart to
-    /// `delete_key`, which drops the owner, quotas, tier allowlist and expiry
-    /// along with the secret -- and with them the key's usage history, which
-    /// `summarize` keys on `key_id`.
-    pub fn update_key_status(
-        &self,
-        id: &str,
-        active: Option<bool>,
-        expires_at: Option<Option<u64>>,
-    ) -> Result<(), AuthError> {
-        let mut store = self.store.lock().map_err(|_| AuthError::StoreError)?;
-        let key = store
-            .keys
-            .iter_mut()
-            .find(|k| k.id == id)
-            .ok_or(AuthError::NotFound)?;
-        if let Some(active) = active {
-            key.active = active;
-        }
-        if let Some(expires_at) = expires_at {
-            key.expires_at = expires_at;
-        }
-        self.persist(&store)
+    pub fn update_key(&self, id: &str, patch: KeyUpdate) -> Result<(), AuthError> {
+        self.mutate_key(id, |key| {
+            if let Some(client) = patch.client {
+                key.client = normalize_client(&client);
+            }
+            if let Some(tiers) = patch.allowed_tiers {
+                key.allowed_tiers = tiers;
+            }
+            if let Some(rpm) = patch.rate_limit_rpm {
+                key.rate_limit_rpm = rpm;
+            }
+            if let Some(budget) = patch.monthly_budget_usd {
+                key.monthly_budget_usd = budget;
+            }
+            if let Some(policy) = patch.dlp_policy {
+                key.dlp_policy = policy.filter(|p| !p.trim().is_empty());
+            }
+            if let Some(active) = patch.active {
+                key.active = active;
+            }
+            if let Some(expires_at) = patch.expires_at {
+                key.expires_at = expires_at;
+            }
+        })
     }
 
-    /// Update quota fields on an existing key.
-    pub fn update_key_quotas(
-        &self,
-        id: &str,
-        client: Option<String>,
-        allowed_tiers: Option<Vec<String>>,
-        rate_limit_rpm: Option<Option<u32>>,
-        monthly_budget_usd: Option<Option<f64>>,
-    ) -> Result<(), AuthError> {
+    fn mutate_key(&self, id: &str, update: impl FnOnce(&mut ApiKey)) -> Result<(), AuthError> {
         let mut store = self.store.lock().map_err(|_| AuthError::StoreError)?;
-        let key = store
+        let index = store
             .keys
-            .iter_mut()
-            .find(|k| k.id == id)
+            .iter()
+            .position(|key| key.id == id)
             .ok_or(AuthError::NotFound)?;
-        if let Some(client) = client {
-            key.client = normalize_client(&client);
+        let previous = store.keys[index].clone();
+        update(&mut store.keys[index]);
+        if let Err(error) = self.persist(&store) {
+            store.keys[index] = previous;
+            return Err(error);
         }
-        if let Some(tiers) = allowed_tiers {
-            key.allowed_tiers = tiers;
-        }
-        if let Some(rpm) = rate_limit_rpm {
-            key.rate_limit_rpm = rpm;
-        }
-        if let Some(budget) = monthly_budget_usd {
-            key.monthly_budget_usd = budget;
-        }
-        self.persist(&store)
+        Ok(())
     }
 
-    /// Set or clear the DLP policy binding on an existing key.
-    pub fn update_key_dlp_policy(
-        &self,
-        id: &str,
-        dlp_policy: Option<Option<String>>,
-    ) -> Result<(), AuthError> {
-        let mut store = self.store.lock().map_err(|_| AuthError::StoreError)?;
-        let key = store
-            .keys
-            .iter_mut()
-            .find(|k| k.id == id)
-            .ok_or(AuthError::NotFound)?;
-        if let Some(policy) = dlp_policy {
-            key.dlp_policy = policy.filter(|p| !p.trim().is_empty());
-        }
-        self.persist(&store)
+    pub fn is_empty(&self) -> Result<bool, AuthError> {
+        let store = self.store.lock().map_err(|_| AuthError::StoreError)?;
+        Ok(store.keys.is_empty())
     }
 
     pub fn list_keys(&self) -> Result<Vec<ApiKey>, AuthError> {
@@ -318,12 +302,17 @@ impl AuthManager {
 
     pub fn delete_key(&self, id: &str) -> Result<(), AuthError> {
         let mut store = self.store.lock().map_err(|_| AuthError::StoreError)?;
-        let before = store.keys.len();
-        store.keys.retain(|k| k.id != id);
-        if store.keys.len() == before {
-            return Err(AuthError::NotFound);
+        let index = store
+            .keys
+            .iter()
+            .position(|key| key.id == id)
+            .ok_or(AuthError::NotFound)?;
+        let deleted = store.keys.remove(index);
+        if let Err(error) = self.persist(&store) {
+            store.keys.insert(index, deleted);
+            return Err(error);
         }
-        self.persist(&store)
+        Ok(())
     }
 
     /// Write the store out atomically.
@@ -346,6 +335,9 @@ impl AuthManager {
                 .unwrap_or_else(|| "keys.json".to_string())
         ));
         let write = (|| -> std::io::Result<()> {
+            if let Some(parent) = self.path.parent() {
+                fs::create_dir_all(parent)?;
+            }
             let mut file = fs::File::create(&tmp)?;
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
@@ -560,6 +552,7 @@ mod tests {
 
         let result = manager.create_key_with_quotas("o", "-", vec![], None, None, None);
         assert!(result.is_err(), "persist must surface the failure");
+        assert!(manager.list_keys().unwrap().is_empty());
 
         let tmp = path.with_file_name(format!(
             "{}.tmp",
@@ -575,6 +568,35 @@ mod tests {
         // would make the *next* run's `AuthManager::new` fail on a read, since
         // the counter restarts at 0 in every process.
         std::fs::remove_dir_all(&path).expect("clean up the placeholder directory");
+    }
+
+    #[test]
+    fn failed_key_updates_leave_the_live_credential_unchanged() {
+        let path = temp_store("failed_updates");
+        let manager = AuthManager::new(path.clone()).unwrap();
+        let (id, raw) = manager
+            .create_key_full("owner", "-", vec![], None, None, None)
+            .unwrap();
+        let backup = path.with_extension("backup");
+        fs::rename(&path, &backup).unwrap();
+        fs::create_dir(&path).unwrap();
+
+        assert_eq!(manager.rotate_key(&id), Err(AuthError::StoreError));
+        assert_eq!(
+            manager.update_key(
+                &id,
+                KeyUpdate {
+                    active: Some(false),
+                    ..KeyUpdate::default()
+                },
+            ),
+            Err(AuthError::StoreError)
+        );
+        assert_eq!(manager.delete_key(&id), Err(AuthError::StoreError));
+        assert_eq!(manager.validate(&raw).unwrap().id, id);
+
+        fs::remove_dir(&path).unwrap();
+        fs::remove_file(&backup).unwrap();
     }
 
     /// The hash chain must survive concurrent appends.
@@ -638,7 +660,15 @@ mod tests {
         assert!(manager.validate(&raw).is_ok());
 
         // Revoke.
-        manager.update_key_status(&id, Some(false), None).unwrap();
+        manager
+            .update_key(
+                &id,
+                KeyUpdate {
+                    active: Some(false),
+                    ..KeyUpdate::default()
+                },
+            )
+            .unwrap();
         assert_eq!(manager.validate(&raw).unwrap_err(), AuthError::Inactive);
         assert_eq!(
             manager.validate(&raw).unwrap_err().to_string(),
@@ -655,7 +685,15 @@ mod tests {
         );
 
         // Re-enabling restores access, without needing to delete the record.
-        manager.update_key_status(&id, Some(true), None).unwrap();
+        manager
+            .update_key(
+                &id,
+                KeyUpdate {
+                    active: Some(true),
+                    ..KeyUpdate::default()
+                },
+            )
+            .unwrap();
         assert!(manager.validate(&rotated).is_ok());
     }
 
@@ -672,12 +710,26 @@ mod tests {
 
         let past = unix_now() - 10;
         manager
-            .update_key_status(&id, None, Some(Some(past)))
+            .update_key(
+                &id,
+                KeyUpdate {
+                    expires_at: Some(Some(past)),
+                    ..KeyUpdate::default()
+                },
+            )
             .unwrap();
         assert_eq!(manager.validate(&raw).unwrap_err(), AuthError::Expired);
 
         // null clears it again.
-        manager.update_key_status(&id, None, Some(None)).unwrap();
+        manager
+            .update_key(
+                &id,
+                KeyUpdate {
+                    expires_at: Some(None),
+                    ..KeyUpdate::default()
+                },
+            )
+            .unwrap();
         assert!(manager.validate(&raw).is_ok());
     }
 
@@ -870,15 +922,40 @@ impl QuotaEnforcer {
     pub fn check_budget(&self, key_id: &str, cap_usd: f64) -> bool {
         let month = Self::current_month();
         let spend = self.spend.lock().unwrap_or_else(|e| e.into_inner());
-        match spend.get(key_id) {
-            Some((m, total)) if *m == month => *total < cap_usd,
-            _ => true,
-        }
+        let total = spend
+            .get(key_id)
+            .filter(|(window, _)| *window == month)
+            .map_or(0.0, |(_, total)| *total);
+        total < cap_usd
     }
 
-    /// Accumulate estimated cost for a key in the current month.
-    pub fn record_spend(&self, key_id: &str, amount_usd: f64) {
-        self.adjust_spend(key_id, amount_usd, Self::current_month());
+    /// Check the current month's cap and reserve projected spend atomically.
+    /// The request that reaches or crosses the cap is admitted; subsequent
+    /// requests wait for reconciliation or the next month.
+    pub fn reserve_spend(
+        &self,
+        key_id: &str,
+        cap_usd: Option<f64>,
+        amount_usd: f64,
+    ) -> Option<u32> {
+        let mut spend = self.spend.lock().unwrap_or_else(|e| e.into_inner());
+        let month = Self::current_month();
+        let total = spend
+            .get(key_id)
+            .filter(|(window, _)| *window == month)
+            .map_or(0.0, |(_, total)| *total);
+        if cap_usd.is_some_and(|cap| total >= cap) {
+            return None;
+        }
+        if amount_usd.is_finite() && amount_usd >= 0.0 {
+            let reserved = (month, total + amount_usd);
+            if let Some(entry) = spend.get_mut(key_id) {
+                *entry = reserved;
+            } else {
+                spend.insert(key_id.to_owned(), reserved);
+            }
+        }
+        Some(month)
     }
 
     /// Add `delta_usd` to a key's spend in the month window `window`.
@@ -901,22 +978,11 @@ impl QuotaEnforcer {
             return;
         }
         let mut spend = self.spend.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = spend.entry(key_id.to_string()).or_insert((window, 0.0));
-        if window < entry.0 {
-            // A stream reserved before midnight must not replace spend that
-            // has already accumulated in the new month.
-            return;
+        // A late response must not recreate a deleted key's quota or change
+        // spend after another request opened the next calendar month.
+        if let Some(entry) = spend.get_mut(key_id).filter(|entry| entry.0 == window) {
+            entry.1 = (entry.1 + delta_usd).max(0.0);
         }
-        if window > entry.0 {
-            *entry = (window, 0.0);
-        }
-        entry.1 = (entry.1 + delta_usd).max(0.0);
-    }
-
-    /// The month window a reservation was recorded in, so it can be reconciled
-    /// later even if the calendar month has turned over by then.
-    pub fn current_window() -> u32 {
-        Self::current_month()
     }
 
     /// Drop all quota state for a key.
@@ -956,10 +1022,21 @@ mod quota_tests {
     fn budget_blocks_only_when_exceeded() {
         let q = QuotaEnforcer::new();
         assert!(q.check_budget("k", 1.0));
-        q.record_spend("k", 0.5);
+        assert!(q.reserve_spend("k", Some(1.0), 0.5).is_some());
         assert!(q.check_budget("k", 1.0));
-        q.record_spend("k", 0.75);
+        assert!(q.reserve_spend("k", Some(1.0), 0.75).is_some());
         assert!(!q.check_budget("k", 1.0));
+    }
+
+    #[test]
+    fn spend_reservation_checks_the_current_total_before_committing() {
+        let quotas = QuotaEnforcer::new();
+        assert!(!quotas.check_budget("zero-cap", 0.0));
+        assert_eq!(quotas.reserve_spend("zero-cap", Some(0.0), 0.5), None);
+        let window = quotas.reserve_spend("tenant", Some(1.0), 1.25).unwrap();
+        assert_eq!(quotas.reserve_spend("tenant", Some(1.0), 0.5), None);
+        quotas.adjust_spend("tenant", -0.5, window);
+        assert!(quotas.reserve_spend("tenant", Some(1.0), 0.5).is_some());
     }
 
     /// The month index has to advance at midnight UTC on the first of a month
@@ -996,9 +1073,7 @@ mod quota_tests {
     #[test]
     fn late_stream_reconciliation_leaves_current_month_spend_intact() {
         let quotas = QuotaEnforcer::new();
-        let month = QuotaEnforcer::current_window();
-        quotas.adjust_spend("tenant", 0.8, month - 1);
-        quotas.adjust_spend("tenant", 0.5, month);
+        let month = quotas.reserve_spend("tenant", None, 0.5).unwrap();
         quotas.adjust_spend("tenant", -0.7, month - 1);
         assert!(!quotas.check_budget("tenant", 0.5));
         assert!(quotas.check_budget("tenant", 0.6));
@@ -1094,16 +1169,20 @@ impl AuditLog {
     }
 
     /// Last row hash on chain, or empty string for a fresh log.
-    fn last_hash(&self) -> String {
-        match fs::read_to_string(&self.path) {
-            Ok(text) => text
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .rfind(|_| true)
-                .and_then(|l| serde_json::from_str::<AuditEntry>(l).ok())
-                .map(|e| e.row_hash)
-                .unwrap_or_default(),
-            Err(_) => String::new(),
+    fn last_hash(&self) -> Result<String, AuthError> {
+        let text = match fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+            Err(_) => return Err(AuthError::StoreError),
+        };
+        if !text.is_empty() && !text.ends_with('\n') {
+            return Err(AuthError::StoreError);
+        }
+        match text.lines().rfind(|line| !line.trim().is_empty()) {
+            Some(line) => serde_json::from_str::<AuditEntry>(line)
+                .map(|entry| entry.row_hash)
+                .map_err(|_| AuthError::StoreError),
+            None => Ok(String::new()),
         }
     }
 
@@ -1126,7 +1205,7 @@ impl AuditLog {
             action: action.to_string(),
             target: target.to_string(),
             outcome: outcome.to_string(),
-            prev_hash: self.last_hash(),
+            prev_hash: self.last_hash()?,
             row_hash: String::new(),
         };
         entry.row_hash = Self::compute_row_hash(&entry);
@@ -1147,8 +1226,13 @@ impl AuditLog {
 
     /// Recompute the full chain; returns Err with the first broken line number.
     pub fn verify_chain(&self) -> Result<usize, String> {
-        let text =
-            fs::read_to_string(&self.path).map_err(|_| "audit log unreadable".to_string())?;
+        let text = {
+            let _guard = self
+                .append_lock
+                .lock()
+                .map_err(|_| "audit log lock poisoned")?;
+            fs::read_to_string(&self.path).map_err(|_| "audit log unreadable".to_string())?
+        };
         let mut prev = String::new();
         let mut count = 0usize;
         for (idx, line) in text.lines().filter(|l| !l.trim().is_empty()).enumerate() {
@@ -1187,6 +1271,20 @@ mod audit_tests {
         log.append_outcome("admin", "delete_key", "key_b", "success")
             .unwrap();
         assert_eq!(log.verify_chain().unwrap(), 2);
+    }
+
+    #[test]
+    fn a_broken_tail_is_not_treated_as_a_fresh_audit_log() {
+        let path =
+            std::env::temp_dir().join(format!("miser_audit_torn_{}.jsonl", std::process::id()));
+        let torn = b"{\"ts\":1,\n";
+        fs::write(&path, torn).unwrap();
+        let log = AuditLog::new(path.clone());
+        let result = log.append_outcome("admin", "create_key", "key_a", "success");
+        let contents = fs::read(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(result, Err(AuthError::StoreError));
+        assert_eq!(contents.as_slice(), torn);
     }
 
     #[test]

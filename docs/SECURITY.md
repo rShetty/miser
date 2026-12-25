@@ -19,13 +19,13 @@
 - Prompt bodies, authorization values, cookies, and tool arguments must not be logged.
 - CI runs Cargo audit, cargo-deny, Gitleaks, and Trivy.
 - CI uses least-privilege `contents: read` and deploys only after verification/security jobs pass.
-- SSH host keys are recorded in the workflow before connecting.
+- Deployment connects via SSH over Tailscale. The shipped workflow does not set an explicit SSH host fingerprint; pin the expected host identity for production.
 - Service environment files are mode 600.
 
 ## Required production controls
 
-- Put TLS and authentication at a trusted reverse proxy or configure TLS serving.
-- Configure a gateway bearer key distinct from the OpenRouter provider key.
+- Terminate TLS at a trusted reverse proxy; the gateway serves plain HTTP.
+- Configure `MISER_ADMIN_KEY` and issue separate gateway client keys, all distinct from the OpenRouter provider key. Restrict public access to admin, model-discovery, health and metrics routes at the proxy as appropriate.
 - Restrict VPS firewall ingress to the reverse proxy or trusted client networks.
 - Rotate OpenRouter, SSH, and GitHub Actions secrets regularly.
 - Use a GitHub production environment with required reviewers.

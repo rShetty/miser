@@ -13,8 +13,8 @@
 (* allowlist had not.                                                      *)
 (*                                                                         *)
 (* A test for that pins one ordering, and the one you pin is the one you   *)
-(* remembered to write. This model states the property as a set equality   *)
-(* over the controls, so it covers all four binding controls at once and   *)
+(* remembered to write. This model checks the set of consulted controls,   *)
+(* so it covers all four binding controls at once and                     *)
 (* cannot be satisfied by checking only the one that was wrong.            *)
 (*                                                                         *)
 (* ## One spec, two configurations                                         *)
@@ -37,8 +37,8 @@
 (*                                                                         *)
 (* ## Scope: the order is pinned, not explored                             *)
 (*                                                                         *)
-(* `Order` is a constant supplied by the configuration, set to the order    *)
-(* the handler actually applies. An earlier version enumerated all 120      *)
+(* `Order` is defined below, set to the order the handler actually applies. *)
+(* An earlier version enumerated all 120                                   *)
 (* permutations instead, which is strictly more powerful, but the set       *)
 (* comprehension needed to filter them evaluated to the empty set and TLC  *)
 (* reported a *vacuous* pass -- zero states explored. A gate that          *)
@@ -46,7 +46,7 @@
 (*                                                                         *)
 (* The trade is stated rather than hidden: this checks the order in the    *)
 (* source against P8, it does not enumerate the orders in which the        *)
-(* handler would be wrong. Reordering `Order` in the .cfg is how you ask   *)
+(* handler would be wrong. Reordering `Order` below is how you ask         *)
 (* the question "would this reordering be safe?".                          *)
 (*                                                                         *)
 (* ## What is abstracted                                                    *)
@@ -77,10 +77,8 @@ Controls == {Auth, RateLimit, Budget, Cache, TierGate}
 (* same point in the order and behave identically with respect to          *)
 (* authorization -- both short-circuit before classification.               *)
 (*                                                                         *)
-(* Classification is not a control. It cannot reject (a failure becomes a  *)
-(* 502, not an authorization decision), so leaving it out does not weaken   *)
-(* P8. `CommentedOut` records the one control that *is* missing from this   *)
-(* list, so a reader can see the abstraction rather than infer it.         *)
+(* Classification is not an authorization control: it selects the tier    *)
+(* whose permission the fresh path must check. DLP is outside this model.  *)
 (*                                                                         *)
 (* Changing the handler's order means changing this definition, and TLC     *)
 (* will say whether the new order still satisfies P8. That is the right     *)
@@ -88,8 +86,6 @@ Controls == {Auth, RateLimit, Budget, Cache, TierGate}
 (* be reviewed, not a knob someone flips in a config.                      *)
 (***************************************************************************)
 Order == << Auth, RateLimit, Budget, Cache, TierGate >>
-
-CommentedOut == { "classify" }
 
 (***************************************************************************)
 (* `Cache` is the only control that cannot reject: evaluating it does not  *)
@@ -123,29 +119,30 @@ QuotaPrecedesCache ==
     /\ Precedes(Budget, Cache)
 
 VARIABLES
-    k,                 \* how many controls have been evaluated
-    tierAllowed,       \* may this key be served this tier?
-    quotaOk,           \* rate limit and budget both permit
-    rejected,          \* a control returned a 4xx; the handler is done
-    servedFromCache,   \* was the served body a cache hit?
-    consulted          \* controls consulted when the body was produced
+    k,                   \* how many controls have been evaluated
+    freshTierAllowed,    \* may the key be served the newly classified tier?
+    cachedTierAllowed,   \* may the key be served the cached entry's tier?
+    quotaOk,             \* rate limit and budget both permit
+    outcome,             \* running, rejected, or served from cache/fresh
+    consulted            \* controls consulted when the body was produced
 
-vars == <<k, tierAllowed, quotaOk, rejected, servedFromCache, consulted>>
+inputs == <<freshTierAllowed, cachedTierAllowed, quotaOk>>
+vars == <<k, inputs, outcome, consulted>>
 
 TypeOK ==
     /\ k \in 0..Len(Order)
-    /\ tierAllowed \in BOOLEAN
+    /\ freshTierAllowed \in BOOLEAN
+    /\ cachedTierAllowed \in BOOLEAN
     /\ quotaOk \in BOOLEAN
-    /\ rejected \in BOOLEAN
-    /\ servedFromCache \in BOOLEAN
+    /\ outcome \in {"running", "rejected", "cache", "fresh"}
     /\ consulted \subseteq Controls
 
 Init ==
     /\ k = 0
-    /\ tierAllowed \in BOOLEAN
+    /\ freshTierAllowed \in BOOLEAN
+    /\ cachedTierAllowed \in BOOLEAN
     /\ quotaOk \in BOOLEAN
-    /\ rejected = FALSE
-    /\ servedFromCache = FALSE
+    /\ outcome = "running"
     /\ consulted = {}
 
 \* The controls evaluated after `k` steps so far.
@@ -161,7 +158,7 @@ Evaluated == {Order[i] : i \in 1..k}
 Rejects(c) ==
     \/ /\ c = RateLimit  /\ ~quotaOk
     \/ /\ c = Budget     /\ ~quotaOk
-    \/ /\ c = TierGate   /\ ~tierAllowed
+    \/ /\ c = TierGate   /\ ~freshTierAllowed
 
 (***************************************************************************)
 (* Step: evaluate the next control, which permits the request to continue.  *)
@@ -174,11 +171,11 @@ Rejects(c) ==
 (* the handler return 402 immediately, and nothing after it runs.           *)
 (***************************************************************************)
 StepEvaluate ==
-    /\ ~rejected
+    /\ outcome = "running"
     /\ k < Len(Order)
     /\ ~Rejects(Order[k + 1])
     /\ k' = k + 1
-    /\ UNCHANGED <<tierAllowed, quotaOk, rejected, servedFromCache, consulted>>
+    /\ UNCHANGED <<inputs, outcome, consulted>>
 
 (***************************************************************************)
 (* Step: the next control refuses the request. The handler returns a 4xx    *)
@@ -187,12 +184,12 @@ StepEvaluate ==
 (* it.                                                                     *)
 (***************************************************************************)
 StepReject ==
-    /\ ~rejected
+    /\ outcome = "running"
     /\ k < Len(Order)
     /\ Rejects(Order[k + 1])
     /\ k' = k + 1
-    /\ rejected' = TRUE
-    /\ UNCHANGED <<tierAllowed, quotaOk, servedFromCache, consulted>>
+    /\ outcome' = "rejected"
+    /\ UNCHANGED <<inputs, consulted>>
 
 (***************************************************************************)
 (* Step: the cache short-circuit. The handler returns from inside itself    *)
@@ -200,34 +197,36 @@ StepReject ==
 (*                                                                         *)
 (* With `CacheConsultsTierGate`, the fix: the entry carries the tier that   *)
 (* produced it and the hit path checks the allowlist before serving.        *)
+(* A disallowed cached tier falls through to the normal classification    *)
+(* path rather than rejecting the request.                                *)
 (***************************************************************************)
 StepServeFromCache ==
-    /\ ~rejected
+    /\ outcome = "running"
     /\ k < Len(Order)
     /\ Order[k + 1] = Cache
-    /\ servedFromCache' = TRUE
+    /\ (~CacheConsultsTierGate \/ cachedTierAllowed)
+    /\ outcome' = "cache"
     /\ consulted' = IF CacheConsultsTierGate THEN Evaluated \cup {TierGate}
                     ELSE Evaluated
-    /\ UNCHANGED <<k, tierAllowed, quotaOk, rejected>>
+    /\ UNCHANGED <<k, inputs>>
 
 (***************************************************************************)
 (* Step: the normal path reaches the end of the handler and serves a fresh  *)
 (* body, by which point every control has been evaluated.                   *)
 (***************************************************************************)
 StepServeFresh ==
-    /\ ~rejected
+    /\ outcome = "running"
     /\ k = Len(Order)
-    /\ servedFromCache' = FALSE
+    /\ outcome' = "fresh"
     /\ consulted' = Evaluated
-    /\ UNCHANGED <<k, tierAllowed, quotaOk, rejected>>
+    /\ UNCHANGED <<k, inputs>>
 
 (***************************************************************************)
-(* Step: the request is over. A refused request genuinely terminates, so    *)
-(* TLC reports a deadlock at that state unless it is given an explicit     *)
-(* terminal step. It is a self-loop, which is what a finished request is.   *)
+(* Finished requests cannot transition to any other response. TLC treats  *)
+(* the terminal self-loop as a successor, not a deadlock.                  *)
 (***************************************************************************)
 StepTerminated ==
-    /\ rejected
+    /\ outcome # "running"
     /\ UNCHANGED vars
 
 Next == StepEvaluate \/ StepReject \/ StepServeFromCache \/ StepServeFresh
@@ -237,21 +236,16 @@ Next == StepEvaluate \/ StepReject \/ StepServeFromCache \/ StepServeFresh
 (* P8. A served response is subject to every binding control.               *)
 (***************************************************************************)
 P8_CachedResponseIsFullyAuthorized ==
-    servedFromCache => BindingControls \subseteq consulted
+    outcome = "cache" => BindingControls \subseteq consulted
 
-\* The literal defect: the tier gate was after the cache, so a hit skipped it.
+\* A cache hit requires both a tier check and a permitted cached tier.
 P8_TierGateBeforeCache ==
-    servedFromCache => TierGate \in consulted
+    outcome = "cache" => (TierGate \in consulted /\ cachedTierAllowed)
 
-\* The generalisation, which is why the model is worth more than the test
-\* that defect 3 got.
-P8_NoBindingControlAfterCache ==
-    servedFromCache => \A c \in BindingControls : c \in consulted
-
-\* And the quota decisions must have been made before the body was produced,
+\* The quota decisions must have been made before the body was produced,
 \* not merely at some point in the request.
 P8_QuotaDecidedBeforeServing ==
-    servedFromCache => quotaOk
+    outcome \in {"cache", "fresh"} => quotaOk
 
 \* The premise itself, as a checkable invariant so a config that violates it
 \* fails loudly instead of quietly proving less than intended.

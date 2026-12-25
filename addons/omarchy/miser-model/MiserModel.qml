@@ -13,10 +13,9 @@ BarWidget {
   // runs as your user (dev setup), override the gateway via MISER_USAGE_FILE
   // and point this at the same file, e.g.
   // shell.json: "miser.model": { "usageFile": "~/.local/state/miser/usage.jsonl" }
-  readonly property string usageFile: String(setting("usageFile", "/var/lib/miser/usage.jsonl"))
-  readonly property string usageDir: {
-    var idx = usageFile.lastIndexOf("/")
-    return idx > 0 ? usageFile.substring(0, idx) : "/"
+  readonly property string usageFile: {
+    const configured = String(setting("usageFile", "/var/lib/miser/usage.jsonl"))
+    return configured.startsWith("~/") ? Quickshell.env("HOME") + configured.substring(1) : configured
   }
 
   // Latest settled UsageRecord (JSONL line) from the gateway.
@@ -63,21 +62,8 @@ BarWidget {
     onLoadFailed: root.record = null
   }
 
-  // Directory watcher: FileView cannot observe a file that does not exist
-  // yet (the gateway creates the ledger lazily on the first settled
-  // request). Watching the parent catches ledger creation and removal.
-  FileView {
-    id: usageDirWatcher
-    path: root.usageDir
-    watchChanges: true
-    printErrors: false
-    onFileChanged: usageView.reload()
-    onLoadFailed: root.record = null
-  }
-
-  // Fallback poll while nothing has been seen: covers a usage directory
-  // created after shell startup (the dir watcher could not load it yet).
-  // Once a record is parsed, inotify takes over and polling stops.
+  // Poll until a fresh record is available: the gateway creates the ledger
+  // lazily, so a file watch alone cannot cover the initial creation.
   Timer {
     interval: 5000
     running: root.record === null
@@ -110,7 +96,7 @@ BarWidget {
       // dedup on request_id so the width animation does not retrigger.
       if (root.record && parsed.request_id && parsed.request_id === root.record.request_id)
         return
-      root.record = parsed
+      root.record = root.isFresh(parsed) ? parsed : null
     } catch (e) {
       // Malformed line — keep the previous record.
     }

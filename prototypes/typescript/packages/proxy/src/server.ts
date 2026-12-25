@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { RoutingEngine } from "@miser/router";
+import type { ClassifiableRequest } from "@miser/classifier";
 import type { MiserConfig } from "@miser/config";
 
 export function createServer(config: MiserConfig): Hono {
@@ -27,16 +28,26 @@ export function createServer(config: MiserConfig): Hono {
   });
 
   app.post("/v1/chat/completions", async (c) => {
-    let body: Record<string, unknown>;
+    let json: unknown;
     try {
-      body = await c.req.json();
+      json = await c.req.json();
     } catch {
       return c.json({ error: "Invalid JSON body" }, 400);
     }
-
-    const messages = body.messages as unknown[];
-    if (!messages || !Array.isArray(messages)) {
-      return c.json({ error: "messages field required" }, 400);
+    if (!json || typeof json !== "object" || Array.isArray(json)) {
+      return c.json({ error: "Expected a JSON object" }, 400);
+    }
+    const body = json as Record<string, unknown>;
+    const messages = body.messages;
+    if (!Array.isArray(messages) || messages.some((message) =>
+      !message || typeof message.role !== "string" ||
+      ((message.role === "user" || message.role === "system") &&
+        typeof message.content !== "string" && !Array.isArray(message.content))
+    )) {
+      return c.json({ error: "Invalid messages field" }, 400);
+    }
+    if (body.tools !== undefined && !Array.isArray(body.tools)) {
+      return c.json({ error: "Invalid tools field" }, 400);
     }
 
     const isStreaming = body.stream === true;
@@ -55,31 +66,18 @@ export function createServer(config: MiserConfig): Hono {
     const result = await route.forward();
     const upstream = result.response;
 
-    c.header("X-Miser-Tier", route.tier);
-    c.header("X-Miser-Model", route.model);
-    c.header("X-Miser-Stage", route.classification.stage);
-    c.header("X-Miser-Confidence", route.classification.confidence.toFixed(3));
-    c.header("X-Miser-Signals", route.classification.signals.join("; "));
-
-    if (isStreaming && upstream.body) {
-      return new Response(upstream.body, {
-        status: upstream.status,
-        headers: {
-          "Content-Type": "text/event-stream",
-          "Cache-Control": "no-cache",
-          "Connection": "keep-alive",
-          "X-Miser-Tier": route.tier,
-          "X-Miser-Model": route.model,
-        },
-      });
+    const headers = new Headers({
+      "X-Miser-Tier": route.tier,
+      "X-Miser-Model": route.model,
+      "X-Miser-Stage": route.classification.stage,
+      "X-Miser-Confidence": route.classification.confidence.toFixed(3),
+      "X-Miser-Signals": route.classification.signals.join("; ").replace(/[^\x20-\x7e]/g, " "),
+    });
+    for (const name of ["content-type", "cache-control", "retry-after"]) {
+      const value = upstream.headers.get(name);
+      if (value !== null) headers.set(name, value);
     }
-
-    const data = await upstream.json();
-    if (!upstream.ok) {
-      return c.json(data, upstream.status as 400 | 401 | 403 | 404 | 429 | 500);
-    }
-
-    return c.json(data);
+    return new Response(upstream.body, { status: upstream.status, headers });
   });
 
   app.get("/health", (c) => {
@@ -96,5 +94,3 @@ export function createServer(config: MiserConfig): Hono {
 
   return app;
 }
-
-import type { ClassifiableRequest } from "@miser/classifier";

@@ -255,12 +255,7 @@ impl Harness {
         let (sentiel_addr, sentiel_handle) =
             spawn_server(sentiel_app, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await;
 
-        let free = std::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-            .expect("reserve gateway port");
-        let gateway_port = free.local_addr().unwrap().port();
-        drop(free);
         let loopback = Ipv4Addr::LOCALHOST.to_string();
-        let base = format!("http://{loopback}:{gateway_port}");
 
         let dir = std::env::temp_dir().join(format!(
             "miser_dlp_e2e_{}_{}",
@@ -275,7 +270,7 @@ impl Harness {
         let config = format!(
             r#"
 host = "{loopback}"
-port = {gateway_port}
+port = 0
 
 [classifier]
 mode = "heuristic"
@@ -373,6 +368,8 @@ queue_capacity = 256
             .env("MISER_AUDIT_FILE", dir.join("audit.jsonl"))
             .env("OPENROUTER_API_KEY", "test-key")
             .env("RUST_LOG", "info")
+            .env_remove("RUST_LOG_FORMAT")
+            .env("NO_COLOR", "1")
             .stdout(Stdio::from(log.try_clone().expect("clone log")))
             .stderr(Stdio::from(log))
             .spawn()
@@ -382,27 +379,40 @@ queue_capacity = 256
             .timeout(Duration::from_secs(20))
             .build()
             .expect("http client");
-        let health = format!("{base}/health/live");
+        // Let the child bind an ephemeral port. Reserving and then dropping a
+        // parent listener leaves a race with the other harness or OS clients.
         let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Ok(response) = client.get(&health).send().await {
-                if response.status().is_success() {
-                    break;
+        let base = loop {
+            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            let address = log.lines().find_map(|line| {
+                let (_, fields) = line.split_once("miser gateway listening")?;
+                let raw = fields
+                    .split_whitespace()
+                    .find_map(|word| word.strip_prefix("address="))?;
+                raw.parse::<SocketAddr>().ok()
+            });
+            if let Some(address) = address {
+                let base = format!("http://{address}");
+                if let Ok(response) = client
+                    .get(format!("{base}/health/live"))
+                    .timeout(Duration::from_millis(500))
+                    .send()
+                    .await
+                {
+                    if response.status().is_success() {
+                        break base;
+                    }
                 }
             }
             if let Ok(Some(status)) = child.0.try_wait() {
-                panic!(
-                    "gateway exited early with {status}; log:\n{}",
-                    std::fs::read_to_string(&log_path).unwrap_or_default()
-                );
+                panic!("gateway exited early with {status}; log:\n{log}");
             }
             assert!(
                 Instant::now() < deadline,
-                "gateway did not become healthy; log:\n{}",
-                std::fs::read_to_string(&log_path).unwrap_or_default()
+                "gateway did not become healthy; log:\n{log}"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        };
 
         Self {
             base,

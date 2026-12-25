@@ -11,15 +11,15 @@
 - [Data-Loss Prevention (DLP)](./DLP.md) — exhaustive reference for policies,
   streaming output scanning, Sentiel events, admin APIs, e2e tests, and Lean
   formal verification
-- [Benchmarks](./BENCHMARKS.md) — routing accuracy, cost, VPS, gateway comparison
+- [Benchmarks](./BENCHMARKS.md) — historical routing accuracy, cost, and VPS runs
 - [Quality benchmarks](./QUALITY.md) — completion/SE quality, quality gates,
-  [PERSON_NAME] judge design and bias mitigations
+  Jev judge design and bias mitigations
 - [Evaluation Methodology](./EVALUATION.md)
 - [Operations Runbook](./OPERATIONS.md)
 - [Ecosystem and addons](./ECOSYSTEM.md)
 - [Formal specification](./SPEC.md)
-- [Correctness Findings](./CORRECTNESS_FINDINGS.md) — defects found by a formal
-  correctness pass, and what is still open
+- [Correctness Findings](./CORRECTNESS_FINDINGS.md) — historical record of a
+  formal correctness pass
 
 Miser is an OpenAI-compatible gateway. The documentation describes the current Rust MVP and marks planned capabilities explicitly. The default classifier is **Jev** (TypeSafe System One evaluation model) — see [Evaluation Methodology](./EVALUATION.md) for the benchmark evidence and [Operations Runbook](./OPERATIONS.md) for key rotation and fallback detection. For installation, follow the copy-paste guide in [Setup Guide](./SETUP.md).
 
@@ -31,7 +31,7 @@ notably that the cheap decision is a **floor** (verification and context signals
 can raise a tier, never lower it) and that a security refusal must never be
 swallowed by the availability fallback.
 
-## Two things that are easy to get wrong
+## Reading the evidence
 
 * **`usage.cost` does not exist on TypeSafe direct.** It is an OpenRouter billing
   addition. Classifier cost is computed locally from token counts, or not

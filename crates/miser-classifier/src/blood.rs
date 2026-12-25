@@ -20,8 +20,7 @@ type ClassifyFn = unsafe extern "C" fn(*const u8, usize, *mut u8, usize) -> i64;
 
 pub struct BloodClassifier {
     config: ClassifierConfig,
-    // Kept alive for the lifetime of `func`.
-    _library: Arc<Library>,
+    library: Arc<Library>,
     func: ClassifyFn,
 }
 
@@ -69,7 +68,9 @@ fn resolve_library(explicit: Option<&str>) -> Result<PathBuf, ClassifierError> {
     let candidates = candidate_paths(explicit);
     for candidate in &candidates {
         if candidate.is_file() {
-            return Ok(candidate.clone());
+            return std::path::absolute(candidate).map_err(|error| {
+                ClassifierError::Backend(format!("resolve {}: {error}", candidate.display()))
+            });
         }
     }
     let tried = candidates
@@ -99,7 +100,7 @@ impl BloodClassifier {
         };
         Ok(Self {
             config,
-            _library: Arc::new(library),
+            library: Arc::new(library),
             func,
         })
     }
@@ -121,44 +122,27 @@ impl ClassifierBackend for BloodClassifier {
         &self,
         request: &ChatCompletionRequest,
     ) -> Result<ClassificationResult, ClassifierError> {
-        let envelope = serde_json::json!({
-            "config": &self.config,
-            "request": request,
-        });
-        let input = serde_json::to_vec(&envelope)?;
+        #[derive(serde::Serialize)]
+        struct Envelope<'a> {
+            config: &'a ClassifierConfig,
+            request: &'a ChatCompletionRequest,
+        }
+        let input = serde_json::to_vec(&Envelope {
+            config: &self.config,
+            request,
+        })?;
         let func = self.func;
-        let (status, out) = tokio::task::spawn_blocking(move || {
+        let library = Arc::clone(&self.library);
+        tokio::task::spawn_blocking(move || {
+            // The blocking task can outlive an aborted classification future.
+            let _library = library;
             let mut out = vec![0u8; OUTPUT_CAPACITY];
-            // SAFETY: both buffers are valid for their lengths for the call.
+            // SAFETY: the library is still loaded and both buffers are valid for the call.
             let status = unsafe { func(input.as_ptr(), input.len(), out.as_mut_ptr(), out.len()) };
-            (status, out)
+            decode_reply(status, &out)
         })
         .await
-        .map_err(|e| ClassifierError::Backend(format!("blood join error: {e}")))?;
-
-        if status >= 0 {
-            let bytes = &out[..status as usize];
-            return Ok(serde_json::from_slice::<ClassificationResult>(bytes)?);
-        }
-        match status {
-            -2 => {
-                let end = out.iter().position(|&b| b == 0).unwrap_or(out.len());
-                let payload: serde_json::Value = serde_json::from_slice(&out[..end])?;
-                let risk = payload
-                    .get("risk")
-                    .and_then(serde_json::Value::as_f64)
-                    .unwrap_or(0.0) as f32;
-                Err(ClassifierError::SecurityRefused { risk })
-            }
-            -1 => Err(ClassifierError::Config),
-            -3 => Err(ClassifierError::Format),
-            -4 => Err(ClassifierError::Backend(
-                "output buffer too small".to_string(),
-            )),
-            other => Err(ClassifierError::Backend(format!(
-                "unexpected FFI status {other}"
-            ))),
-        }
+        .map_err(|e| ClassifierError::Backend(format!("blood join error: {e}")))?
     }
 
     fn mode_name(&self) -> &'static str {
@@ -167,5 +151,49 @@ impl ClassifierBackend for BloodClassifier {
 
     fn engine_name(&self) -> &'static str {
         "blood"
+    }
+}
+
+fn decode_reply(status: i64, out: &[u8]) -> Result<ClassificationResult, ClassifierError> {
+    match status {
+        0 | -3 => Err(ClassifierError::Format),
+        len if len > 0 => {
+            let bytes = usize::try_from(len)
+                .ok()
+                .and_then(|len| out.get(..len))
+                .ok_or_else(|| {
+                    ClassifierError::Backend(format!("invalid FFI output length {len}"))
+                })?;
+            Ok(serde_json::from_slice(bytes)?)
+        }
+        -2 => {
+            let end = out.iter().position(|&b| b == 0).unwrap_or(out.len());
+            let payload: serde_json::Value = serde_json::from_slice(&out[..end])?;
+            let risk = payload
+                .get("risk")
+                .and_then(serde_json::Value::as_f64)
+                .filter(|risk| (0.0..=1.0).contains(risk))
+                .ok_or(ClassifierError::Format)?;
+            Err(ClassifierError::SecurityRefused { risk: risk as f32 })
+        }
+        -1 => Err(ClassifierError::Config),
+        -4 => Err(ClassifierError::Backend("output buffer too small".into())),
+        other => Err(ClassifierError::Backend(format!(
+            "unexpected FFI status {other}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_invalid_length_is_reported_as_a_backend_error() {
+        assert!(matches!(
+            decode_reply(3, b"{}"),
+            Err(ClassifierError::Backend(_))
+        ));
+        assert!(matches!(decode_reply(0, b""), Err(ClassifierError::Format)));
     }
 }

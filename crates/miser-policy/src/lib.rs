@@ -108,10 +108,13 @@ fn max_tier(left: ComplexityTier, right: ComplexityTier) -> ComplexityTier {
 /// `tools` array. A client resuming an agentic loop commonly replays the
 /// history without re-declaring its tools.
 pub fn has_tool_history(request: &ChatCompletionRequest) -> bool {
-    request
-        .messages
-        .iter()
-        .any(|m| m.tool_calls.is_some() || m.tool_call_id.is_some() || m.role == "tool")
+    request.messages.iter().any(|msg| {
+        msg.tool_calls
+            .as_ref()
+            .is_some_and(|calls| !calls.is_empty())
+            || msg.tool_call_id.is_some()
+            || msg.role == "tool"
+    })
 }
 
 fn next_tier(tier: ComplexityTier) -> Option<ComplexityTier> {
@@ -184,6 +187,28 @@ mod tests {
         assert_eq!(
             policy.effective_tier(&request, &classification),
             ComplexityTier::Hard
+        );
+    }
+
+    #[test]
+    fn empty_tool_calls_do_not_raise_the_tier() {
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "auto",
+            "messages": [
+                {"role":"assistant", "content":"Ready", "tool_calls":[]},
+                {"role":"user", "content":"Hello"}
+            ]
+        }))
+        .unwrap();
+        let classification = ClassificationResult {
+            tier: ComplexityTier::Simple,
+            confidence: 0.99,
+            ..Default::default()
+        };
+        let config = toml::from_str(include_str!("../../../config/miser.toml")).unwrap();
+        assert_eq!(
+            PolicyEngine::new(config).effective_tier(&request, &classification),
+            ComplexityTier::Simple
         );
     }
 

@@ -1,26 +1,38 @@
 # Authentication and API keys
 
-API key storage, admin-key operations, and client wiring for [PERSON_NAME].
+API key storage, admin-key operations, and client wiring for Miser.
 
 ## Authentication
 
-Miser supports API key authentication for all `/v1/` endpoints. Keys are created via the admin API and stored as SHA-256 hashes in `/var/lib/miser/keys.json`.
+`POST /v1/chat/completions` accepts a gateway API key or the shared admin
+key. Use the admin key only for administration and operator smoke tests;
+clients should use their own keys. Completions are unauthenticated if **both**
+the admin key and the key store are empty. Admin routes require a non-empty
+configured admin key. `/v1/models`, `/health/*`, and `/metrics` are not gated
+by gateway authentication; restrict network access or use a reverse proxy.
 
-> **Migration note:** earlier releases computed key hashes with a non-standard FNV-based digest while the docs claimed SHA-256. As of this release keys are hashed with real SHA-256, which **invalidates every hash already stored in `keys.json`**. Existing stored entries can no longer match incoming keys, so the store must be regenerated: delete `/var/lib/miser/keys.json` (or remove its entries), issue new keys via `POST /admin/keys`, and redistribute them to clients.
+Keys are stored as SHA-256 hashes. Set `MISER_KEYS_FILE` to select the store;
+the standalone binary defaults to `/etc/miser/keys.json`, while the service
+uses `/var/lib/miser/keys.json`. The gateway must be able to write the store
+and its directory to create, rotate, or delete keys.
+
+> **Legacy migration:** stores from versions that used FNV-based key hashes
+> do not match current credentials. Back up the legacy store and reissue
+> those keys. Existing SHA-256 stores do not need this migration.
 
 ### Admin API
 
 Set `MISER_ADMIN_KEY` in `/etc/miser/miser.env`:
 
 ```bash
-MISER_ADMIN_KEY=miser_admin_<your-secret>
+MISER_ADMIN_KEY='replace-with-your-admin-secret'
 ```
 
 Create a user API key:
 
 ```bash
-curl -X POST https://miser.rajeev.me/admin/keys \
-  -H "Authorization: Bearer miser_admin_<your-secret>" \
+curl -fsS -X POST http://127.0.0.1:8787/admin/keys \
+  -H "Authorization: Bearer $MISER_ADMIN_KEY" \
   -H "Content-Type: application/json" \
   -d '{"owner": "your-name"}'
 ```
@@ -28,15 +40,15 @@ curl -X POST https://miser.rajeev.me/admin/keys \
 List keys:
 
 ```bash
-curl https://miser.rajeev.me/admin/keys \
-  -H "Authorization: Bearer miser_admin_<your-secret>"
+curl -fsS http://127.0.0.1:8787/admin/keys \
+  -H "Authorization: Bearer $MISER_ADMIN_KEY"
 ```
 
 Delete a key:
 
 ```bash
-curl -X DELETE https://miser.rajeev.me/admin/keys/{key_id} \
-  -H "Authorization: Bearer miser_admin_<your-secret>"
+curl -fsS -X DELETE "http://127.0.0.1:8787/admin/keys/$KEY_ID" \
+  -H "Authorization: Bearer $MISER_ADMIN_KEY"
 ```
 
 ### Using API keys
@@ -48,7 +60,7 @@ curl -X DELETE https://miser.rajeev.me/admin/keys/{key_id} \
       "npm": "@ai-sdk/openai-compatible",
       "name": "Miser Gateway",
       "options": {
-        "baseURL": "https://miser.rajeev.me/v1",
+        "baseURL": "http://127.0.0.1:8787/v1",
         "apiKey": "miser_<your-key>"
       },
       "models": { "auto": { "name": "Miser Auto" } }
@@ -58,5 +70,8 @@ curl -X DELETE https://miser.rajeev.me/admin/keys/{key_id} \
 }
 ```
 
-Keys are validated on every request using constant-time hash comparison. The raw key is returned only once at creation time.
+Set `KEY_ID` from the list response to delete a key. The examples assume you
+have exported `MISER_ADMIN_KEY` and are reaching a local gateway. The raw
+client key is only returned when creating or rotating it. See
+[Operations](./OPERATIONS.md#api-key-store) for rotation, expiration, and quotas.
 

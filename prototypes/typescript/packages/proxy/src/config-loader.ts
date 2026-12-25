@@ -1,22 +1,28 @@
 import { DEFAULT_CONFIG, type MiserConfig } from "@miser/config";
 
 export async function loadConfig(configPath?: string): Promise<MiserConfig> {
-  const path = configPath ?? "./miser.yaml";
   let fileConfig: Record<string, unknown> = {};
-
-  try {
-    fileConfig = Bun.YAML.parse(await Bun.file(path).text()) as Record<string, unknown>;
-  } catch {
+  const candidates = configPath !== undefined ? [configPath] : [
+    "./miser.yaml",
+    "./miser.json",
+    new URL("../../../miser.yaml", import.meta.url),
+  ];
+  for (const path of candidates) {
+    const file = Bun.file(path);
+    if (configPath === undefined && !(await file.exists())) continue;
     try {
-      const jsonPath = path.replace(/\.ya?ml$/, ".json");
-      fileConfig = JSON.parse(await Bun.file(jsonPath).text()) as Record<string, unknown>;
+      const text = await file.text();
+      const config: unknown = String(path).endsWith(".json") ? JSON.parse(text) : Bun.YAML.parse(text);
+      if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error();
+      fileConfig = config as Record<string, unknown>;
+      break;
     } catch {
-      fileConfig = {};
+      throw new Error(`Cannot read a valid configuration from ${path}`);
     }
   }
 
   const merged = deepMerge(
-    DEFAULT_CONFIG as unknown as Record<string, unknown>,
+    structuredClone(DEFAULT_CONFIG) as unknown as Record<string, unknown>,
     fileConfig
   ) as unknown as MiserConfig;
 
@@ -28,7 +34,7 @@ export async function loadConfig(configPath?: string): Promise<MiserConfig> {
   if (!merged.classifier.cloud_llm.api_key) {
     merged.classifier.cloud_llm.api_key = process.env.OPENROUTER_API_KEY ?? "";
   }
-  if (!merged.server.api_key) merged.server.api_key = process.env.MISER_API_KEY;
+  merged.server.api_key = resolveEnv(merged.server.api_key) || process.env.MISER_API_KEY;
 
   return merged;
 }

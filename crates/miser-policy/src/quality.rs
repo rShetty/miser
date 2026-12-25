@@ -1,4 +1,5 @@
 use miser_types::{ChatCompletionRequest, ClassificationResult, QualityConfig, TaskType};
+use serde::de::IgnoredAny;
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -22,13 +23,13 @@ pub fn deterministic_quality(
         };
     }
     let message = &response["choices"][0]["message"];
-    let content = message["content"].as_str().unwrap_or_default();
+    let content = message["content"].as_str().unwrap_or_default().trim();
     // A turn that only calls tools has `content: null` by design, so the
     // empty-content check below used to hard-fail every tool-calling
     // response (score 0.0) and force a pointless escalation. Emitting a
     // well-formed tool call is a complete answer, so score it as one.
     let tool_calls = message["tool_calls"].as_array();
-    if content.trim().is_empty() {
+    if content.is_empty() {
         if tool_calls.is_some_and(|calls| !calls.is_empty()) {
             return QualityScore {
                 score: 0.85,
@@ -42,16 +43,21 @@ pub fn deterministic_quality(
             reason: "empty-content",
         };
     }
-    if request.response_format.is_some() {
-        let parsed = serde_json::from_str::<Value>(content);
-        if parsed.is_err() {
-            return QualityScore {
-                score: 0.2,
-                passed: false,
-                reason: "invalid-json-output",
-            };
-        }
+    let format = request
+        .response_format
+        .as_ref()
+        .and_then(|format| format["type"].as_str());
+    if matches!(format, Some("json_object" | "json_schema"))
+        && ((format == Some("json_object") && !content.starts_with('{'))
+            || serde_json::from_str::<IgnoredAny>(content).is_err())
+    {
+        return QualityScore {
+            score: 0.2,
+            passed: false,
+            reason: "invalid-json-output",
+        };
     }
+    let length = content.chars().take(80).count();
     if classification.task == Some(TaskType::Coding)
         || classification.task == Some(TaskType::Agentic)
         || content.contains("```")
@@ -65,7 +71,7 @@ pub fn deterministic_quality(
             || content.contains("function ")
             || content.contains("def ")
             || content.contains("tool_call");
-        if !has_code && content.len() < 80 {
+        if !has_code && length < 80 {
             return QualityScore {
                 score: 0.3,
                 passed: false,
@@ -73,7 +79,7 @@ pub fn deterministic_quality(
             };
         }
     }
-    let score = if content.len() >= 40 { 0.85 } else { 0.65 };
+    let score = if length >= 40 { 0.85 } else { 0.65 };
     QualityScore {
         score,
         passed: score >= config.minimum_score,
@@ -209,15 +215,17 @@ mod tests {
         let format = json!({"type": "json_object"});
         let cls = classification(None);
         let config = config(0.7);
-        let bad = deterministic_quality(
-            &chat_request(Some(format.clone())),
-            &response("ran out of tokens"),
-            &cls,
-            &config,
-        );
-        assert!(!bad.passed);
-        assert_eq!(bad.reason, "invalid-json-output");
-        assert_eq!(bad.score, 0.2);
+        for content in ["ran out of tokens", r#"["valid JSON but not an object"]"#] {
+            let bad = deterministic_quality(
+                &chat_request(Some(format.clone())),
+                &response(content),
+                &cls,
+                &config,
+            );
+            assert!(!bad.passed);
+            assert_eq!(bad.reason, "invalid-json-output");
+            assert_eq!(bad.score, 0.2);
+        }
 
         let good_content =
             r#"{"summary": "migration completed and verified across every service"}"#;
@@ -229,6 +237,17 @@ mod tests {
         );
         assert!(good.passed);
         assert_eq!(good.reason, "deterministic-content-check");
+    }
+
+    #[test]
+    fn explicit_text_format_accepts_plain_prose() {
+        let score = deterministic_quality(
+            &chat_request(Some(json!({"type": "text"}))),
+            &response("This is an ordinary plain text answer, not JSON."),
+            &classification(None),
+            &config(0.7),
+        );
+        assert!(score.passed);
     }
 
     #[test]
@@ -268,7 +287,7 @@ mod tests {
         let config = config(0.7);
         let short = deterministic_quality(
             &chat_request(None),
-            &response(&"a".repeat(39)),
+            &response(&"é".repeat(39)),
             &cls,
             &config,
         );
@@ -276,7 +295,7 @@ mod tests {
         assert!(!short.passed);
         let long = deterministic_quality(
             &chat_request(None),
-            &response(&"a".repeat(40)),
+            &response(&"é".repeat(40)),
             &cls,
             &config,
         );

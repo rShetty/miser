@@ -38,25 +38,24 @@ def load_cases():
 def run_heuristics(cases):
     command = ["/usr/local/bin/miser-evals", "--corpus", str(CORPUS), "--mode", "heuristic"]
     started = time.perf_counter()
-    output = subprocess.run(command, capture_output=True, text=True, timeout=120).stdout
+    output = subprocess.run(command, check=True, capture_output=True, text=True, timeout=120).stdout
     elapsed = (time.perf_counter() - started) * 1000
     parsed = {}
     for line in output.splitlines():
-        match = re.match(r"^(\S+) expected=(\w+) predicted=(\w+) confidence=([0-9.]+) classifier=(\S+)", line)
+        match = re.fullmatch(r"(\S+) expected=\w+ predicted=(\w+) confidence=(\S+) classifier=(\S+) latency_ms=(\d+)", line)
         if match:
             parsed[match.group(1)] = {
-                "predicted": match.group(3),
-                "confidence": float(match.group(4)),
-                "classifier": match.group(5),
-                "latency_ms": 0.0,
+                "predicted": match.group(2),
+                "confidence": float(match.group(3)),
+                "classifier": match.group(4),
+                "latency_ms": int(match.group(5)),
                 "prompt_tokens": 0,
                 "completion_tokens": 0,
             }
-    per_case = []
-    for case in cases:
-        result = parsed.get(case["id"], {"error": "missing heuristic result", "latency_ms": 0.0})
-        per_case.append(result)
-    return per_case, elapsed
+    missing = {case["id"] for case in cases} - parsed.keys()
+    if missing:
+        raise RuntimeError(f"miser-evals output lacked per-case metrics for {len(missing)} cases")
+    return [parsed[case["id"]] for case in cases], elapsed
 
 
 def request_classification(case, endpoint, model, api_key):
@@ -89,14 +88,14 @@ def request_classification(case, endpoint, model, api_key):
         usage = body.get("usage", {})
         return {"predicted": tier, "confidence": float(parsed.get("confidence", 0.7)), "classifier": model, "latency_ms": latency, "prompt_tokens": usage.get("prompt_tokens", 0), "completion_tokens": usage.get("completion_tokens", 0)}
     except Exception as error:
-        return {"error": type(error).__name__ + ": " + str(error)[:160], "latency_ms": (time.perf_counter() - started) * 1000, "prompt_tokens": 0, "completion_tokens": 0}
+        return {"error": type(error).__name__, "latency_ms": (time.perf_counter() - started) * 1000, "prompt_tokens": 0, "completion_tokens": 0}
 
 
-def run_remote(cases, endpoint, model, workers=1):
+def run_remote(cases, endpoint, model, *, api_key="", workers=1):
     started = time.perf_counter()
     results = [None] * len(cases)
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = {executor.submit(request_classification, case, endpoint, model, KEY): index for index, case in enumerate(cases)}
+        futures = {executor.submit(request_classification, case, endpoint, model, api_key): index for index, case in enumerate(cases)}
         for future in as_completed(futures):
             results[futures[future]] = future.result()
     return results, (time.perf_counter() - started) * 1000
@@ -113,7 +112,7 @@ def summarize(name, cases, results, wall_ms):
     prompt_tokens = sum(result.get("prompt_tokens", 0) for result in results)
     completion_tokens = sum(result.get("completion_tokens", 0) for result in results)
     failures = len(results) - len(valid)
-    summary = {"strategy": name, "cases": len(cases), "valid": len(valid), "failures": failures, "exact": exact, "exact_pct": round(exact / len(cases) * 100, 1), "adjacent": adjacent, "adjacent_pct": round(adjacent / len(cases) * 100, 1), "under_routing": under, "under_routing_pct": round(under / len(cases) * 100, 1), "wall_ms": round(wall_ms, 1), "p50_ms": round(p50, 1), "p95_ms": round(p95, 1), "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "errors": [result.get("error") for result in results if result.get("error")]}
+    summary = {"strategy": name, "cases": len(cases), "valid": len(valid), "failures": failures, "exact": exact, "exact_pct": round(exact / len(cases) * 100, 1), "adjacent": adjacent, "adjacent_pct": round(adjacent / len(cases) * 100, 1), "under_routing": under, "under_routing_pct": round(under / len(cases) * 100, 1), "wall_ms": round(wall_ms, 1) if wall_ms is not None else None, "p50_ms": round(p50, 1), "p95_ms": round(p95, 1), "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "errors": [result.get("error") for result in results if result.get("error")]}
     print(json.dumps(summary, indent=2))
     return summary
 
@@ -121,26 +120,27 @@ def summarize(name, cases, results, wall_ms):
 def main():
     RESULTS.mkdir(exist_ok=True)
     cases = load_cases()
+    if not cases:
+        raise RuntimeError("benchmark corpus contains no cases")
     all_summaries = []
     heuristic_results, heuristic_wall = run_heuristics(cases)
     all_summaries.append(summarize("heuristic", cases, heuristic_results, heuristic_wall))
     if KEY:
-        cloud_results, cloud_wall = run_remote(cases, CLOUD_URL, CLOUD_MODEL, workers=4)
+        cloud_results, cloud_wall = run_remote(cases, CLOUD_URL, CLOUD_MODEL, api_key=KEY, workers=4)
         all_summaries.append(summarize("cloud_llm", cases, cloud_results, cloud_wall))
-        auto_results, auto_wall = run_remote(cases, CLOUD_URL, "openrouter/auto", workers=4)
+        auto_results, auto_wall = run_remote(cases, "https://openrouter.ai/api/v1", "openrouter/auto", api_key=KEY, workers=4)
         all_summaries.append(summarize("openrouter_auto", cases, auto_results, auto_wall))
     else:
         print("cloud_llm/openrouter_auto skipped: missing key")
-        cloud_results = [{"error": "missing key"} for _ in cases]
     local_results, local_wall = run_remote(cases, LOCAL_URL, LOCAL_MODEL, workers=1)
     all_summaries.append(summarize("local_llm", cases, local_results, local_wall))
     hybrid_results = []
-    for heuristic, case in zip(heuristic_results, cases):
-        if heuristic.get("predicted") and heuristic.get("confidence", 0) >= 0.72:
+    for heuristic, local in zip(heuristic_results, local_results):
+        if heuristic["confidence"] >= 0.72:
             hybrid_results.append(heuristic)
         else:
-            hybrid_results.append(local_results[len(hybrid_results)])
-    all_summaries.append(summarize("hybrid", cases, hybrid_results, sum(result.get("latency_ms", 0) for result in hybrid_results)))
+            hybrid_results.append({**local, "latency_ms": heuristic["latency_ms"] + local["latency_ms"]})
+    all_summaries.append(summarize("hybrid_replay", cases, hybrid_results, None))
     report = {"timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "hardware": {"cpu": os.cpu_count()}, "summaries": all_summaries}
     path = RESULTS / "rust-vps-comparison.json"
     path.write_text(json.dumps(report, indent=2))

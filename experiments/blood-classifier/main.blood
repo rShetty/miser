@@ -422,8 +422,15 @@ struct OutResult {
     privacy: Option<str>,
     security_risk: Option<f64>,
     jev_model: Option<str>,
+    usage: Option<TokenUsage>,
     classifier_cost_usd: Option<f64>,
     cascade: Option<str>,
+}
+
+@derive(std.Json)
+struct TokenUsage {
+    input_tokens: u64,
+    output_tokens: u64,
 }
 
 struct EndpointCfg {
@@ -568,20 +575,22 @@ fn parse_request(c: std.json.Cursor) -> ReqEnvelope fails { std.json.Bad } {
                                 match as_text {
                                     .Some(s) => { mtext = s }
                                     .None => {
-                                        let parts: Vec<str> = []
-                                        let pc = ct
-                                        loop {
-                                            match pc.next_elem()? {
-                                                .Some(p) => {
-                                                    let ty = p.str_or("type", "")?
-                                                    if ty == "text" {
-                                                        parts.push(p.str_or("text", "")?)
+                                        let raw = ct.raw()?
+                                        let content = try { std.text.from_utf8_slice(raw)? } catch { _ => "" }
+                                        if content != "null" {
+                                            let parts: Vec<str> = []
+                                            let pc = ct
+                                            loop {
+                                                match pc.next_elem()? {
+                                                    .Some(p) => {
+                                                        let ty = p.str_or("type", "")?
+                                                        parts.push(if ty == "text" { p.str_or("text", "")? } else { "" })
                                                     }
+                                                    .None => break,
                                                 }
-                                                .None => break,
                                             }
+                                            mtext = std.text.join(parts, " ")
                                         }
-                                        mtext = std.text.join(parts, " ")
                                     }
                                 }
                             }
@@ -590,7 +599,10 @@ fn parse_request(c: std.json.Cursor) -> ReqEnvelope fails { std.json.Bad } {
                         if role == "user" { latest = mtext.clone() }
                         texts.push(mtext)
                         if role == "tool" { tool_history = true }
-                        if m.opt_field("tool_calls")? is .Some(_) { tool_history = true }
+                        if m.opt_field("tool_calls")? is .Some(calls) {
+                            let scan = calls
+                            if (scan.next_elem() catch { _ => .None }) is .Some(_) { tool_history = true }
+                        }
                         if m.opt_str("tool_call_id")? is .Some(_) { tool_history = true }
                         e = mc.next_elem()?
                     }
@@ -756,6 +768,7 @@ fn make_result(tier: Tier, confidence: f64, move classifier: str, move reasons: 
         privacy: .None,
         security_risk: .None,
         jev_model: .None,
+        usage: .None,
         classifier_cost_usd: .None,
         cascade: .None,
     }
@@ -777,24 +790,6 @@ fn heuristic_result(c: Classifier, req: ReqEnvelope, started_ns: u64) -> OutResu
     let r = c.classify(req.text, ctx)
     let task = task_opt(c, req.text)
     make_result(r.tier, r.confidence, "heuristic", move r.reasons, move task, started_ns)
-}
-
-fn ok_or_heuristic(maybe: std.Result<OutResult, str>, c: Classifier, req: ReqEnvelope, started_ns: u64) -> OutResult {
-    match maybe {
-        .Ok(out) => out.clone(),
-        .Err(_) => heuristic_result(c, req, started_ns),
-    }
-}
-
-// Apply the verification cascade to a decided classification (Jev path and
-// the override path bypass it, matching the Rust implementation).
-fn apply_cascade(c: Classifier, req: ReqEnvelope, move decision: OutResult, cfg: Cfg) -> OutResult needs { http.Client } {
-    if !cfg.cascade_enabled { return decision }
-    if decision.confidence > cfg.verify_below { return decision }
-    if decision.classifier == "override" { return decision }
-    // Cascade needs HTTP; implemented with the Jev verifier. The caller wires
-    // http.Client in the export function.
-    cascade_verify(req, decision, cfg)
 }
 
 // ============================================================================
@@ -971,7 +966,49 @@ fn parse_task_str(s: str) -> Option<str> {
     }
 }
 
+fn screen_probability(payload: std.json.Cursor) -> Option<f64> fails { std.json.Bad } {
+    let answers = payload.field("answers")?
+    let security = answers.field("security")?
+    match security.opt_f64("noul")? {
+        .Some(p) => if p >= 0.0 && p <= 1.0 { .Some(p) } else { .None },
+        .None => .None,
+    }
+}
+
+fn screen(payload: std.json.Cursor, cfg: Cfg) -> Option<f64> {
+    if !cfg.security_enabled { return .None }
+    screen_probability(payload) catch { _ => .None }
+}
+
+fn apply_screen(move out: OutResult, cfg: Cfg, probability: Option<f64>) -> OutResult {
+    if !cfg.security_enabled { return out }
+    match probability {
+        .Some(p) => {
+            out.security_risk = .Some(p)
+            if p >= cfg.security_threshold {
+                if cfg.security_on_detect == "escalate" {
+                    let tier = parse_tier(out.tier) ?? .Hard
+                    out.tier = tier_key(escalate_to_hard(tier))
+                    out.reasons.push("security-escalated")
+                    out.risk = .Some("high")
+                } else {
+                    out.risk = .Some("medium")
+                }
+                out.reasons.push("security-risk:${two_decimals(p)}")
+            }
+        }
+        .None => { out.reasons.push("security-screen-unavailable") }
+    }
+    out
+}
+
 fn extract_jev(payload: std.json.Cursor, req: ReqEnvelope, cfg: Cfg, started_ns: u64) -> JevOutcome fails { std.json.Bad } {
+    let probability = screen(payload, cfg)
+    if cfg.security_on_detect == "refuse" {
+        if probability is .Some(p) {
+            if p >= cfg.security_threshold { return .Refused(p) }
+        }
+    }
     let answers = payload.field("answers")?
     let tier_obj = answers.field("tier")?
     let tier_s = tier_obj.str_or("choice", "")?
@@ -1004,66 +1041,31 @@ fn extract_jev(payload: std.json.Cursor, req: ReqEnvelope, cfg: Cfg, started_ns:
         }
         .None => .None,
     }
-    let reasons: Vec<str> = ["jev:${tier_s}"]
-    let final_tier = tier
-    let risk: Option<str> = .None
-    let sec_risk: Option<f64> = .None
-    let refused: Option<f64> = .None
-    if cfg.security_enabled {
-        let noul_opt: Option<f64> = match answers.opt_field("security")? {
-            .Some(sec) => sec.opt_f64("noul")?,
-            .None => .None,
-        }
-        match noul_opt {
-            .Some(prob) => {
-                let probability = std.f64.clamp(prob, 0.0, 1.0)
-                sec_risk = .Some(probability)
-                if probability >= cfg.security_threshold {
-                    if cfg.security_on_detect == "escalate" {
-                        final_tier = escalate_to_hard(final_tier)
-                        reasons.push("security-escalated")
-                        risk = .Some("high")
-                    } else if cfg.security_on_detect == "refuse" {
-                        refused = .Some(probability)
-                    } else {
-                        risk = .Some("medium")
-                    }
-                    reasons.push("security-risk:${two_decimals(probability)}")
-                }
-            }
-            .None => { reasons.push("security-screen-unavailable") }
-        }
-    }
-    if refused is .Some(p) { return .Refused(p) }
+    let out = make_result(tier, confidence, "jev", ["jev:${tier_s}"], task, started_ns)
+    let screened = apply_screen(out, cfg, probability)
+    .Ok(attach_jev_metadata(screened, payload, cfg))
+}
 
-    let classifier = "jev"
-    let jev_model: Option<str> = payload.opt_str("model")?
-    let cost: Option<f64> = if cfg.cost_enabled {
-        match payload.opt_field("usage")? {
-            .Some(u) => {
-                let input = u.f64_or("input_tokens", 0.0)?
-                let output = u.f64_or("output_tokens", 0.0)?
-                .Some(input / 1000000.0 * cfg.price_in + output / 1000000.0 * cfg.price_out)
-            }
-            .None => .None,
+fn attach_jev_metadata(move out: OutResult, payload: std.json.Cursor, cfg: Cfg) -> OutResult {
+    out.jev_model = payload.opt_str("model") catch { _ => .None }
+    let usage: Option<TokenUsage> = extract_usage(payload) catch { _ => .None }
+    if cfg.cost_enabled {
+        if usage is .Some(u) {
+            out.classifier_cost_usd = .Some(u.input_tokens.to_f64() / 1000000.0 * cfg.price_in + u.output_tokens.to_f64() / 1000000.0 * cfg.price_out)
         }
-    } else { .None }
-    let elapsed = std.perf.now_ns() - started_ns
-    let out = OutResult {
-        tier: tier_key(final_tier),
-        confidence,
-        reasons,
-        classifier,
-        latency_ms: elapsed / 1000000u64,
-        task,
-        risk,
-        privacy: .None,
-        security_risk: sec_risk,
-        jev_model,
-        classifier_cost_usd: cost,
-        cascade: .None,
     }
-    .Ok(out)
+    out.usage = move usage
+    out
+}
+
+fn extract_usage(payload: std.json.Cursor) -> Option<TokenUsage> fails { std.json.Bad } {
+    match payload.opt_field("usage")? {
+        .Some(u) => .Some(TokenUsage {
+            input_tokens: u.u64_or("input_tokens", 0)?,
+            output_tokens: u.u64_or("output_tokens", 0)?,
+        }),
+        .None => .None,
+    }
 }
 
 fn jev_classify(req: ReqEnvelope, cfg: Cfg, started_ns: u64) -> JevOutcome needs { http.Client } {
@@ -1097,18 +1099,15 @@ fn hybrid_decide(c: Classifier, req: ReqEnvelope, cfg: Cfg, started_ns: u64) -> 
             .Err(_) => .None,
         }
     } else { .None }
+    if local is .Some(l) {
+        if l.confidence >= cfg.confidence_threshold { return l.clone() }
+    }
     let cloud: Option<OutResult> = if cfg.cloud_llm.enabled {
         match llm_classify(c, req, cfg.cloud_llm, "cloud_llm", started_ns) {
             .Ok(out) => .Some(out),
             .Err(_) => .None,
         }
     } else { .None }
-    match local {
-        .Some(l) => {
-            if l.confidence >= cfg.confidence_threshold { return l.clone() }
-        }
-        .None => { }
-    }
     match cloud {
         .Some(cl) => {
             if cl.confidence >= cfg.confidence_threshold { return cl.clone() }
@@ -1126,7 +1125,17 @@ fn hybrid_decide(c: Classifier, req: ReqEnvelope, cfg: Cfg, started_ns: u64) -> 
     heuristic
 }
 
-fn cascade_verify(req: ReqEnvelope, move decision: OutResult, cfg: Cfg) -> OutResult needs { http.Client } {
+fn cascade_unavailable(move decision: OutResult) -> OutResult {
+    decision.reasons.push("cascade-unavailable")
+    decision.cascade = .Some("local-unverified")
+    decision
+}
+
+fn cascade_verify(req: ReqEnvelope, move decision: OutResult, cfg: Cfg) -> JevOutcome needs { http.Client } {
+    if !cfg.cascade_enabled || decision.confidence > cfg.verify_below { return .Ok(decision) }
+    if !cfg.jev.enabled || cfg.jev.base_url.is_empty() || cfg.jev.model.is_empty() || cfg.jev.api_key.is_empty() {
+        return .Ok(cascade_unavailable(decision))
+    }
     let verify_instructions = "Is \"${decision.tier}\" the correct minimum capability tier for this request? Answer no if the request needs more capability than that, and no if it plainly needs less. Judge the work required, not the vocabulary used."
     let body = std.text.join([
         "{\"model\":", json_quote(cfg.jev.model),
@@ -1142,49 +1151,49 @@ fn cascade_verify(req: ReqEnvelope, move decision: OutResult, cfg: Cfg) -> OutRe
     ], "")
     let url = endpoint_url(cfg.jev)
     let reply = post_json(url, body, cfg.jev.api_key, cfg.jev.timeout_ms)
-    if reply.code != 0 {
-        decision.reasons.push("cascade-unavailable")
-        decision.cascade = .Some("local-unverified")
-        return decision
-    }
-    let bytes = std.bytes.of_str(reply.body.trim())
+    if reply.code != 0 { return .Ok(cascade_unavailable(decision)) }
+    let trimmed = reply.body.trim()
+    let raw = if trimmed.starts_with("{") { trimmed } else { strip_code_fence(trimmed) }
+    let bytes = std.bytes.of_str(raw)
     let payload = std.json.Cursor.new(bytes)
+    let probability = screen(payload, cfg)
+    if cfg.security_on_detect == "refuse" {
+        if probability is .Some(p) {
+            if p >= cfg.security_threshold { return .Refused(p) }
+        }
+    }
+    let screened = attach_jev_metadata(apply_screen(decision, cfg, probability), payload, cfg)
     let noul_opt: Option<f64> = extract_verify_noul(payload) catch { _ => .None }
     match noul_opt {
         .Some(noul) => {
-            let c1 = std.f64.clamp(noul, 0.0, 1.0)
-            let concentration = std.f64.max(c1, 1.0 - c1)
-            decision.cascade = .Some("local-verified")
+            let concentration = std.f64.max(noul, 1.0 - noul)
+            screened.cascade = .Some("local-verified")
             if concentration < cfg.verify_confidence {
-                decision.reasons.push("cascade-inconclusive")
-                decision.cascade = .Some("local-inconclusive")
-                return decision
+                screened.reasons.push("cascade-inconclusive")
+                screened.cascade = .Some("local-inconclusive")
+            } else if noul < 0.5 {
+                if cfg.on_unverified == "accept" {
+                    screened.reasons.push("cascade-disagreement-accepted")
+                } else {
+                    let t = parse_tier(screened.tier) ?? .Hard
+                    screened.tier = tier_key(escalate_to_hard(t))
+                    screened.reasons.push("cascade-escalated")
+                    screened.cascade = .Some("local-escalated")
+                }
             }
-            if noul >= 0.5 {
-                return decision
-            }
-            if cfg.on_unverified == "accept" {
-                decision.reasons.push("cascade-disagreement-accepted")
-            } else {
-                let t = parse_tier(decision.tier) ?? .Hard
-                decision.tier = tier_key(escalate_to_hard(t))
-                decision.reasons.push("cascade-escalated")
-                decision.cascade = .Some("local-escalated")
-            }
-            decision
+            .Ok(screened)
         }
-        .None => {
-            decision.reasons.push("cascade-unavailable")
-            decision.cascade = .Some("local-unverified")
-            decision
-        }
+        .None => .Ok(cascade_unavailable(screened)),
     }
 }
 
 fn extract_verify_noul(payload: std.json.Cursor) -> Option<f64> fails { std.json.Bad } {
     let answers = payload.field("answers")?
     let q = answers.field("tier_is_right")?
-    q.opt_f64("noul")?
+    match q.opt_f64("noul")? {
+        .Some(p) => if p >= 0.0 && p <= 1.0 { .Some(p) } else { .None },
+        .None => .None,
+    }
 }
 
 // ============================================================================
@@ -1197,12 +1206,12 @@ fn classify_core(input: [u8]) -> HttpReply needs { http.Client } {
     let cfg_cursor: Option<std.json.Cursor> = root.opt_field("config") catch { _ => .None }
     let req_cursor: Option<std.json.Cursor> = root.opt_field("request") catch { _ => .None }
     let cfg = match cfg_cursor {
-        .Some(cc) => parse_cfg(cc) catch { _ => return HttpReply { code: 1, body: "" } },
-        .None => return HttpReply { code: 1, body: "" },
+        .Some(cc) => parse_cfg(cc) catch { _ => return HttpReply { code: -1, body: "" } },
+        .None => return HttpReply { code: -1, body: "" },
     }
     let req = match req_cursor {
-        .Some(rc) => parse_request(rc) catch { _ => return HttpReply { code: 3, body: "" } },
-        .None => return HttpReply { code: 3, body: "" },
+        .Some(rc) => parse_request(rc) catch { _ => return HttpReply { code: -3, body: "" } },
+        .None => return HttpReply { code: -3, body: "" },
     }
     let c = Classifier.new()
 
@@ -1239,8 +1248,15 @@ fn classify_core(input: [u8]) -> HttpReply needs { http.Client } {
     if decided.classifier == "jev" {
         return HttpReply { code: 0, body: std.json.encode(decided) }
     }
-    let cascaded = apply_cascade(c, req, decided, cfg)
-    HttpReply { code: 0, body: std.json.encode(cascaded) }
+    match cascade_verify(req, decided, cfg) {
+        .Ok(out) => {
+            let result = out
+            result.latency_ms = (std.perf.now_ns() - started) / 1000000u64
+            HttpReply { code: 0, body: std.json.encode(result) }
+        }
+        .Refused(risk) => HttpReply { code: -2, body: "{\"risk\":${risk}}" },
+        .Failed => HttpReply { code: -3, body: "" },
+    }
 }
 
 // FFI: input is the JSON envelope {config, request}; output is the JSON
@@ -1254,8 +1270,7 @@ pub fn miser_blood_classify(input: [u8], mut out: [u8]) -> i64 {
         let body = reply.body
         if body.len() > out.len() { return -4 }
         for i in 0..body.len() { out[i] = body.byte(i) }
-        if reply.code == -2 { return -2 }
-        if reply.code < 0 { return -1 }
+        if reply.code != 0 { return reply.code }
         body.len().to_i64()
     }
 }

@@ -1,129 +1,90 @@
 # Runtime architecture and routing behavior
 
-Operator-facing description of [PERSON_NAME] runtime behavior: catalog routing, request lifecycle, cache, sessions, and classifier modes. Deeper component and data-contract details live in [HLD.md](./HLD.md), [LLD.md](./LLD.md), and [ROUTING.md](./ROUTING.md).
-
-## Catalog routing (cost-optimized, never thrashing)
-
-With `routing.mode = "catalog"` the gateway downloads the OpenRouter catalog once (446 models), splits **every** model into the five tiers by input price, and pins one model per tier. Selection is deliberately stable:
-
-- **Sticky pins** — every request for a tier hits the same model, keeping provider-side prompt caches warm. No per-request switching.
-- **Hysteresis-gated migration** — pins move only on an explicit `POST /admin/catalog/refresh`, and only when a candidate is ≥25% cheaper than the current pin.
-- **Failover, not flapping** — repeated upstream failures (default 3 consecutive 5xx/429/transport errors) promote the tier's next candidate until restart; successes never demote it back.
-- **Durable snapshot** — pins plus the full model→tier split persist to `catalog/models.json`; restarts reload it without re-fetching. The first snapshot seeds from the fixed `[tiers.*].model` config, so enabling catalog mode changes nothing until a refresh deliberately migrates.
-
-See [SETUP.md §3c](./SETUP.md) for the operator commands.
-
-## Architecture
-
-```text
-OpenCode / Codex / Aider / SDK
-              |
-              v
-      Miser Gateway :8787
-              |
-   override -> structural -> Jev (tier + task, default)
-              |         \-> heuristic (fallback / mode=heuristic)
-              |
-       local LLM (optional, mode=hybrid)
-              |
-       cloud LLM (optional, mode=hybrid)
-              |
-   tier policy -> OpenRouter model
-```
-
-The gateway is stateless, preserves unknown OpenAI request fields, forwards streaming responses, and exposes routing metadata through `x-miser-*` headers (including the selected tier and which classifier decided it).
+Miser is an OpenAI-compatible HTTP gateway for chat completions. It preserves
+extension fields in requests, replaces the requested model with its selected
+route, and forwards to OpenRouter. See [Routing](./ROUTING.md) for classifier
+behavior, [Authentication](./AUTH.md) for access controls, and [DLP](./DLP.md)
+for what can be scanned before data leaves the gateway.
 
 ## Request routing
 
-Every request is classified, escalated, and routed to a model. Within a
-session the tier is **monotonic** — once a conversation hits `hard` or
-`reasoning`, follow-up messages stay at that tier for the session TTL
-(default 30 min). This prevents context loss when the model would
-otherwise downgrade mid-thread.
+1. Parse the chat request, authenticate, and check the key's quotas. If DLP is
+   enabled, snapshot the effective policy and scan input before either cache
+   lookup or classifier calls.
+2. Look for a permitted exact or semantic cache hit. A hit bypasses classification
+   and upstream generation; its producing tier must be allowed for the key and
+   cached output is checked by the active DLP policy.
+3. On a miss, classify the request. Apply session continuity and capability
+   floors: Standard for low confidence, non-empty tools or structured output;
+   Hard for agentic tasks or tool history; Reasoning for reasoning tasks.
+4. Authorize the effective tier and select its model. The shipped fixed mode
+   uses `[tiers.*].model`; catalog mode can substitute the tier's active pin.
+   Tier `max_tokens` and `temperature` are defaults, not ceilings on values
+   supplied by a client.
+5. Forward the request and process the response. A successful non-streaming
+   response can be checked for quality and retried at most once at the next
+   permitted tier. Streamed results skip the quality gate; DLP output policies
+   can delay streaming to inspect the response before delivery.
 
-### Routing algorithm
+Fresh successful completions include `x-miser-tier`, `x-miser-model`,
+`x-miser-classifier` and `x-miser-confidence`. Cache hits use `x-miser-cache`
+(`hit-exact` or `hit-semantic`); they do not perform fresh classification.
 
-```text
-1. Cache lookup      FNV hash(messages, model/user/seed excluded)
-                     → hit-exact → return cached response
+## Cache behavior
 
-2. Classification    Jev / heuristic / hybrid → tier + confidence
+The exact cache uses the whole request body, including generation options,
+`model`, `user`, `seed`, tools, and message history. Exact entries can be
+reused across keys with compatible tier and DLP policies. If DLP is on, both
+caches are scoped to the policy and generation. Successful non-streaming
+responses are cached for up to five minutes, subject to capacity; streaming
+responses are not cached.
 
-3. Session lock      session_key = user field OR hash(first message)
-                     if previous_tier > classified_tier:
-                         tier = previous_tier   (never downgrade)
+The optional semantic cache also checks the API-key scope and exact request
+context; only the final plain-text user message may vary.
+With a Jev judge, a candidate needs a positive answer-equivalence verdict;
+without one, only whitespace-equivalent last user text can hit. Streaming,
+structured-output and tool requests (including tool history) are excluded.
 
-4. Policy floors     low confidence → ≥ standard
-                     tools present → ≥ standard
-                     response_format → ≥ standard
-                     reasoning task → reasoning
-                     agentic task → ≥ hard
-                     tool-use history → ≥ hard
+## Session continuity
 
-5. Catalog swap      if catalog mode: model = tier's pinned model
-                     (sticky pin; only moves on refresh or 3 failures)
+Sessions are in memory and scoped to the API key. A non-empty `user` field is
+used as the session identity; otherwise Miser uses a hash of the first user
+message. Set `user` to a stable conversation identifier if your client can do
+so, rather than reusing it across unrelated conversations.
 
-6. Forward           request sent to upstream with selected model
+The recorded tier acts as a floor for subsequent misses while the session is
+tracked. It can make a trivial follow-up more expensive. Cache hits bypass
+session routing; expiry, eviction, and restarts discard the remembered tier.
+The shipped TTL is 30 minutes. Set `[session] enabled = false` to disable it.
 
-7. Session update    session.tier = max(current, effective_tier)
+## Catalog routing
 
-8. Cache store       response stored for 5 min TTL (non-streaming only)
-```
+Catalog routing is opt-in (`routing.mode = "catalog"`). Startup loads a saved
+snapshot or seeds pins from `[tiers.*].model`; it only fetches at startup when
+`refresh_on_start = true`. An explicit `POST /admin/catalog/refresh` fetches
+OpenRouter's catalog, groups models with usable pricing into input-price bands,
+and filters pin candidates for text output, context length, tool support, and
+configured free-model or model-prefix restrictions. Price bands are a routing
+heuristic, not a model-quality guarantee.
 
-### Cache behaviour
-
-Cache keys are **model-independent** — the hash excludes `model`,
-`user`, and `seed`, so the same prompt gets the same cache entry
-regardless of which tier answered it. A 5-minute TTL keeps stale
-routing decisions from persisting. Streaming responses are not cached
-(tokens arrive incrementally).
-
-| Scenario | Result |
-|---|---|
-| Same prompt, same tier | Cache hit |
-| Same prompt after session escalation | Cache hit (model-independent hash) |
-| Same prompt after 5 min TTL | Cache miss |
-| Different prompt, same tier | Cache miss (different hash) |
-| Streaming request | Never cached |
-
-### Session continuity
-
-The session tracker stores the **maximum tier seen** for each session
-key. Subsequent requests in the same session are floor-locked to that
-tier — `thanks!` after an architecture discussion still goes to the
-reasoning model. Tradeoffs:
-
-- **Pro**: stable tool-use context; agentic flows stay on capable
-  models; reduces cache thrashing from tier oscillation.
-- **Con**: over-routes trivial follow-ups to expensive models until
-  the 30-min TTL expires.
-
-Session key derivation: the `user` field in the request if set;
-otherwise an FNV hash of the first user message. Clients that set
-`user` to a stable session id get the best continuity. Disable with
-`[session] enabled = false` in `config/miser.toml`.
-
-### Catalog pin stability
-
-In `routing.mode = "catalog"` each tier pins one model from the
-OpenRouter catalog. Pins are **sticky** — every request for a tier
-hits the same model, keeping provider-side prompt caches warm. Pins
-move only on:
-
-- An explicit `POST /admin/catalog/refresh` when a candidate is ≥25%
-  cheaper (hysteresis gate).
-- Three consecutive upstream failures (5xx/429/transport), which
-  promote the next candidate until restart (failover, not flapping).
-
-Successes never demote a promoted model back.
+A refresh retains an eligible current pin unless a candidate meets
+`switch_saving_ratio` (25% savings by default). An invalid or unavailable pin
+can be replaced without that saving. The snapshot is written to
+`routing.cache_path` (`catalog/models.json` in the shipped config), overridable
+by `MISER_CATALOG_FILE`. The gateway needs write access to that directory.
+Repeated 5xx, 429, or transport failures (default 3) can promote a tier's next
+eligible candidate for later requests. That in-memory failover is cleared by
+restart or refresh; a success does not move it back. See the
+[setup guide](./SETUP.md#3c-catalog-routing-model-selection) for admin commands.
 
 ## Classifier modes
 
-Configure `classifier.mode` in `config/miser.toml` (`jev` is the default):
-
-- `jev`: **default**. TypeSafe System One evaluation model (`jev-latest` via TypeSafe direct, or `typesafe-ai/jev` via Vercel AI Gateway); one evaluation call classifies tier and task. Key from `JEV_API_KEY`.
-- `heuristic`: zero-cost, local structural and regex classification
-- `local_llm`: OpenAI-compatible Ollama or local endpoint
-- `cloud_llm`: OpenAI-compatible cloud classifier
-- `hybrid`: heuristics first, then bounded local/cloud fallback
-
+- `jev` (shipped default): TypeSafe System One evaluates tier and task in one
+  call. The local heuristic is the availability fallback.
+- `heuristic`: uses local keyword patterns and request context, without an
+  external classifier unless the optional Jev verification stage is enabled.
+- `local_llm` / `cloud_llm`: use the corresponding OpenAI-compatible endpoint,
+  falling back to the heuristic on failure.
+- `hybrid`: starts with the heuristic; below the confidence threshold, races
+  the enabled local and cloud classifiers. Optional Jev verification can
+  run after the mode has decided.

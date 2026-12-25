@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead as _, Write};
+use std::io::{self, BufRead as _, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -31,7 +31,7 @@ pub struct UsageRecord {
     pub completion_tokens: u64,
     pub cost_usd: f64,
     pub latency_ms: u64,
-    /// True when served from the exact-match response cache.
+    /// True when served from either response cache.
     pub cached: bool,
     pub status: u16,
     pub request_id: String,
@@ -105,14 +105,31 @@ impl UsageLedger {
         let Ok(line) = serde_json::to_string(record) else {
             return;
         };
-        let _guard = self.write_lock.lock();
-        if let Ok(mut file) = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-        {
-            let _ = writeln!(file, "{line}");
+        let Ok(_guard) = self.write_lock.lock() else {
+            return;
+        };
+        if let Err(error) = self.append_line(&line) {
+            tracing::warn!(path = %self.path.display(), %error, "could not append usage record");
         }
+    }
+
+    fn append_line(&self, line: &str) -> io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&self.path)?;
+        let len = file.metadata()?.len();
+        if len != 0 {
+            // Do not concatenate the first new record to an interrupted write.
+            file.seek(SeekFrom::Start(len - 1))?;
+            let mut last_byte = [0];
+            file.read_exact(&mut last_byte)?;
+            if last_byte != [b'\n'] {
+                file.write_all(b"\n")?;
+            }
+        }
+        writeln!(file, "{line}")
     }
 
     /// [`Self::summarize`] off the async runtime.
@@ -135,9 +152,8 @@ impl UsageLedger {
         {
             Ok(summary) => summary,
             Err(error) => {
-                // A panicking scan or a runtime shutdown must not be reported as
-                // a successful, all-zero report: that is the same
-                // "spend is invisible" failure this endpoint exists to prevent.
+                // Report the failed scan to operators even though this best-effort
+                // endpoint has no error field in its summary response.
                 tracing::error!(
                     error = %error,
                     "usage aggregation failed; reporting an empty summary"
@@ -163,18 +179,27 @@ impl UsageLedger {
         // window filter runs per record *after* the read, asking for 24h gave no
         // memory relief at all. Every admin dashboard load held the entire file
         // as a `String` on top of the aggregation maps.
-        let Ok(file) = fs::File::open(&self.path) else {
-            return summary;
-        };
-        for line in std::io::BufReader::new(file).lines() {
-            let Ok(line) = line else {
-                // A torn tail from a crash should not blank the rollup.
-                continue;
-            };
-            if line.trim().is_empty() {
-                continue;
+        let file = match fs::File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return summary,
+            Err(error) => {
+                tracing::warn!(path = %self.path.display(), %error, "could not open usage ledger");
+                return summary;
             }
-            let Ok(record) = serde_json::from_str::<UsageRecord>(&line) else {
+        };
+        let mut reader = io::BufReader::new(file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(path = %self.path.display(), %error, "could not read usage ledger");
+                    break;
+                }
+            }
+            let Ok(record) = serde_json::from_slice::<UsageRecord>(&line) else {
                 continue;
             };
             if let Some(since) = since_ts {
@@ -193,29 +218,39 @@ impl UsageLedger {
                 }
             }
             summary.requests += 1;
-            summary.prompt_tokens += record.prompt_tokens;
-            summary.completion_tokens += record.completion_tokens;
+            summary.prompt_tokens = summary.prompt_tokens.saturating_add(record.prompt_tokens);
+            summary.completion_tokens = summary
+                .completion_tokens
+                .saturating_add(record.completion_tokens);
             summary.cost_usd += record.cost_usd;
 
-            let model = summary.by_model.entry(record.model.clone()).or_default();
+            let model = summary.by_model.entry(record.model).or_default();
             model.requests += 1;
-            model.prompt_tokens += record.prompt_tokens;
-            model.completion_tokens += record.completion_tokens;
+            model.prompt_tokens = model.prompt_tokens.saturating_add(record.prompt_tokens);
+            model.completion_tokens = model
+                .completion_tokens
+                .saturating_add(record.completion_tokens);
             model.cost_usd += record.cost_usd;
 
-            *summary.by_tier.entry(record.tier.clone()).or_default() += 1;
+            *summary.by_tier.entry(record.tier).or_default() += 1;
 
-            let key = summary.by_key.entry(record.key_id.clone()).or_default();
+            let key = summary.by_key.entry(record.key_id).or_default();
             key.client = record.client.clone();
             key.requests += 1;
-            key.prompt_tokens += record.prompt_tokens;
-            key.completion_tokens += record.completion_tokens;
+            key.prompt_tokens = key.prompt_tokens.saturating_add(record.prompt_tokens);
+            key.completion_tokens = key
+                .completion_tokens
+                .saturating_add(record.completion_tokens);
             key.cost_usd += record.cost_usd;
 
-            let client_agg = summary.by_client.entry(record.client.clone()).or_default();
+            let client_agg = summary.by_client.entry(record.client).or_default();
             client_agg.requests += 1;
-            client_agg.prompt_tokens += record.prompt_tokens;
-            client_agg.completion_tokens += record.completion_tokens;
+            client_agg.prompt_tokens = client_agg
+                .prompt_tokens
+                .saturating_add(record.prompt_tokens);
+            client_agg.completion_tokens = client_agg
+                .completion_tokens
+                .saturating_add(record.completion_tokens);
             client_agg.cost_usd += record.cost_usd;
 
             let day = day_of(record.ts).unwrap_or_else(|| "unknown".into());
@@ -359,6 +394,23 @@ mod tests {
     }
 
     #[test]
+    fn a_token_total_beyond_the_counter_range_does_not_erase_usage() {
+        let path = temp_path("large_total");
+        let ledger = UsageLedger::new(path.clone());
+        let mut large = record(1000, "k", "cli", "m", "m", 0.1);
+        large.prompt_tokens = u64::MAX;
+        ledger.record(&large);
+        ledger.record(&record(1001, "k", "cli", "m", "m", 0.1));
+        let summary = ledger.summarize(None, None, None);
+        fs::remove_file(path).unwrap();
+        assert_eq!(summary.requests, 2);
+        assert_eq!(summary.prompt_tokens, u64::MAX);
+        assert_eq!(summary.by_model["m"].prompt_tokens, u64::MAX);
+        assert_eq!(summary.by_key["k"].prompt_tokens, u64::MAX);
+        assert_eq!(summary.by_client["cli"].prompt_tokens, u64::MAX);
+    }
+
+    #[test]
     fn summarize_filters_by_since_key_and_client() {
         let path = temp_path("filters");
         let ledger = UsageLedger::new(path);
@@ -417,6 +469,18 @@ mod tests {
             summary.requests, 1,
             "corrupt lines skipped, valid ones counted"
         );
+    }
+
+    #[test]
+    fn records_after_a_torn_tail_still_count() {
+        let path = temp_path("torn");
+        fs::write(&path, b"{\"ts\":1,").unwrap();
+        let ledger = UsageLedger::new(path.clone());
+        ledger.record(&record(2, "k", "cli", "actual-model", "auto", 0.01));
+        let summary = ledger.summarize(None, None, None);
+        fs::remove_file(path).unwrap();
+        assert_eq!(summary.requests, 1);
+        assert_eq!(summary.by_model["actual-model"].requests, 1);
     }
 
     #[test]

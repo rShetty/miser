@@ -1,32 +1,28 @@
 #!/bin/bash
 
-# Miser Gateway Stop Script
-cd "$(dirname "$0")"
+set -e
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+. "$SCRIPT_DIR/scripts/local_gateway.sh"
 
-if [ -f server.pid ]; then
-    PID=$(cat server.pid)
-    if kill -0 $PID 2>/dev/null; then
-        echo "Stopping Miser gateway (PID: $PID)..."
-        kill $PID
-        rm server.pid
-        echo "✅ Miser gateway stopped successfully"
-    else
-        echo "⚠️ Process not running, cleaning up PID file"
-        rm server.pid
-    fi
-else
-    echo "❌ No PID file found. Server may not be running or wasn't started with start_server.sh"
-    # Try to find and kill any miser-gateway processes
-    PIDS=$(pgrep -f miser-gateway)
-    if [ -n "$PIDS" ]; then
-        echo "Found running miser-gateway processes: $PIDS"
-        echo "Kill them? (y/N)"
-        read -r response
-        if [ "$response" = "y" ] || [ "$response" = "Y" ]; then
-            kill $PIDS
-            echo "✅ Stopped all miser-gateway processes"
-        fi
-    else
-        echo "No running miser-gateway processes found"
-    fi
+if [ ! -f "$GATEWAY_PID_FILE" ]; then
+    echo "No managed Miser gateway is running."
+    exit 0
 fi
+if ! read_gateway_pid; then
+    echo "Removing stale Miser gateway PID file."
+    rm -f "$GATEWAY_PID_FILE"
+    exit 0
+fi
+
+echo "Stopping Miser gateway (PID: $pid)..."
+kill "$pid"
+for ((attempt = 0; attempt < 50; attempt++)); do
+    if ! is_gateway_pid "$pid"; then
+        rm -f "$GATEWAY_PID_FILE"
+        echo "Miser gateway stopped."
+        exit 0
+    fi
+    sleep 0.1
+done
+echo "Miser gateway did not stop; keeping its PID file." >&2
+exit 1
