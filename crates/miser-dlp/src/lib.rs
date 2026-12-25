@@ -377,6 +377,9 @@ impl DlpEngine {
         let mut hits: Vec<Hit> = Vec::new();
         for (index, rule) in policy.rules.iter().enumerate() {
             for matched in rule.regex.find_iter(text) {
+                if matched.start() == matched.end() {
+                    continue;
+                }
                 if rule.validate_luhn && !luhn_valid(matched.as_str()) {
                     continue;
                 }
@@ -398,7 +401,7 @@ impl DlpEngine {
                 !policy
                     .allowlist
                     .iter()
-                    .any(|allowed| allowed.is_match(matched))
+                    .any(|allowed| full_match(allowed, matched))
             });
         }
 
@@ -433,9 +436,22 @@ impl DlpEngine {
                 .map(|hit| (hit.start, hit.end, hit.rule))
                 .collect();
             spans.sort_by(|left, right| left.0.cmp(&right.0).then(right.1.cmp(&left.1)));
+            // Overlapping redact matches must cover the union of every match;
+            // skipping a span because an earlier span overlaps it would leave
+            // the non-overlapping tail of the later secret in the output.
+            let mut merged: Vec<(usize, usize, usize)> = Vec::with_capacity(spans.len());
+            for (start, end, rule_index) in spans {
+                if let Some(last) = merged.last_mut() {
+                    if start < last.1 {
+                        last.1 = last.1.max(end);
+                        continue;
+                    }
+                }
+                merged.push((start, end, rule_index));
+            }
             let mut cursor = 0usize;
             let mut out = String::with_capacity(text.len());
-            for (start, end, rule_index) in spans {
+            for (start, end, rule_index) in merged {
                 if start < cursor || start > text.len() || end > text.len() {
                     continue;
                 }
@@ -454,6 +470,12 @@ impl DlpEngine {
 
         Ok(())
     }
+}
+
+fn full_match(regex: &Regex, text: &str) -> bool {
+    regex
+        .find(text)
+        .is_some_and(|matched| matched.start() == 0 && matched.end() == text.len())
 }
 
 /// Generic secret heuristic used by the built-in `entropy_secret` detector.
@@ -703,6 +725,72 @@ mod tests {
     fn luhn_validation_filters_false_credit_card_matches() {
         assert!(luhn_valid("4111 1111 1111 1111"));
         assert!(!luhn_valid("1234 5678 9012 3456"));
+    }
+
+    #[test]
+    fn overlapping_redact_spans_cover_the_union() {
+        let engine = engine(
+            DlpMode::Enforce,
+            policy(
+                DlpDirection::Input,
+                json!({
+                    "email": {"action": "redact", "severity": "medium"},
+                    "domain_tail": {
+                        "action": "redact",
+                        "severity": "medium",
+                        "pattern": "com-tail"
+                    }
+                }),
+            ),
+        );
+        let text = ["alice", "@", "example.com-tail"].concat();
+        let mut body = json!({"messages": [{"role": "user", "content": text}]});
+        let outcome = engine.inspect_request("standard", &mut body).unwrap();
+        assert!(outcome.changed);
+        let output = body["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(output, "[REDACTED:email]");
+        assert!(!output.contains("-tail"), "overlap tail leaked: {output}");
+    }
+
+    #[test]
+    fn allowlist_requires_a_full_match_not_a_substring() {
+        let mut config = policy(DlpDirection::Input, json!({"email": {"action": "redact"}}));
+        config
+            .policies
+            .get_mut("standard")
+            .expect("standard policy")
+            .allowlist = vec!["support@example\\.com".to_string()];
+        let engine = DlpEngine::compile(&config).expect("engine compiles");
+        let allowed = ["support", "@", "example.com"].concat();
+        let other = ["notsupport", "@", "example.com"].concat();
+        let mut allowed_body = json!({"messages": [{"role": "user", "content": allowed}]});
+        let allowed_outcome = engine
+            .inspect_request("standard", &mut allowed_body)
+            .unwrap();
+        assert!(allowed_outcome.is_clean());
+        assert!(!allowed_outcome.changed);
+        assert_eq!(allowed_body["messages"][0]["content"], allowed);
+
+        let mut other_body = json!({"messages": [{"role": "user", "content": other}]});
+        let other_outcome = engine.inspect_request("standard", &mut other_body).unwrap();
+        assert!(other_outcome.changed);
+        assert_eq!(other_body["messages"][0]["content"], "[REDACTED:email]");
+    }
+
+    #[test]
+    fn zero_length_regex_matches_are_ignored() {
+        let engine = engine(
+            DlpMode::Enforce,
+            policy(
+                DlpDirection::Input,
+                json!({"empty": {"action": "redact", "pattern": ""}}),
+            ),
+        );
+        let mut body = json!({"messages": [{"role": "user", "content": "abc"}]});
+        let outcome = engine.inspect_request("standard", &mut body).unwrap();
+        assert!(outcome.is_clean());
+        assert!(!outcome.changed);
+        assert_eq!(body["messages"][0]["content"], "abc");
     }
 
     #[test]

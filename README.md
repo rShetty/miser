@@ -666,9 +666,9 @@ engine lives in `crates/miser-dlp`; configuration is the `[dlp]` section of
   credential heuristic).
 - **Per-key policies:** `dlp_policy` on an API key overrides the default
   policy. Keys without one use `dlp.default_policy`.
-- **Allowlists:** a policy's `allowlist` is a list of regexes matched against
-  the full rule match; matching spans are ignored (for example a shared
-  support mailbox).
+- **Allowlists:** a policy's `allowlist` is a list of regexes that must fully
+  match the complete rule match (substring matches do not allowlist a span);
+  matching spans are ignored (for example a shared support mailbox).
 - **Fail-closed limits:** content beyond `max_scan_bytes` returns
   `413 dlp_scan_limit_exceeded`.
 
