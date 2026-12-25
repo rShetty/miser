@@ -30,3 +30,16 @@
 {"detector": "upi_india", "text": "email ada@example.com", "expected": false}
 {"detector": "email", "text": "data YWRhQGV4YW1wbGUuY29t", "expected": true}
 {"detector": "email", "text": "mail ada\u200b@example.com", "expected": true}
+{"detector": "email", "text": "Encoded README excerpt: SGVscDogcnVuIG5wbSBpbnN0YWxsIEBleGFtcGxlL3dpZGdldHMu", "expected": false}
+{"detector": "email", "text": "Encoded PNG file header: iVBORw0KGgoAAAANSUhEUg==", "expected": false}
+{"detector": "phone", "text": "Encoded radio schedule: QmFuZCAoNTU1KSBrSHo7IHRyYWNrcyAxMjMsIDQ1NiwgNzg5Lg==", "expected": false}
+{"detector": "api_key", "text": "Encoded design palette: eyJrZXkiOiJ0aGVtZS1wcmltYXJ5IiwibGFiZWwiOiJPY2VhbiBibHVlIn0=", "expected": false}
+{"detector": "credit_card", "text": "Encoded workshop order: U2V0IG9mIDExMTEgdGlsZXMsIG9yZGVyIDIyMjIgYW5kIHJvb20gMzMzMy4", "expected": false}
+{"detector": "ssn", "text": "Encoded event agenda: U2Vzc2lvbiAxMjM6IDQ1LW1pbnV0ZSB0b3VyOyByb29tIDY3ODku", "expected": false}
+{"detector": "email", "text": "Encoded French release note: w4lkaXRpb24gc3DDqWNpYWxlIDogc3VpdmkgdmlhIEBzdXBwb3J0IGRhbnMgbGUgZm9ydW0u", "expected": false}
+{"detector": "email", "text": "Chat shortcut: type \u200b@help to open the help menu.", "expected": false}
+{"detector": "phone", "text": "Studio frequency: 555\u2060 kHz, channel 12.", "expected": false}
+{"detector": "ssn", "text": "Room numbers: 123\u200b–\u200b145, floor 6.", "expected": false}
+{"detector": "credit_card", "text": "\ufeffInvoice totals: 41.11 USD and 22.22 USD.", "expected": false}
+{"detector": "api_key", "text": "Designer 👩\u200d🎨 chose palette key=theme-primary.", "expected": false}
+{"detector": "email", "text": "راهنما برای پیام\u200cرسان: use @help in the chat.", "expected": false}

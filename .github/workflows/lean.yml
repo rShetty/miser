@@ -1,0 +1,52 @@
+name: Lean
+
+# Keep the check present on every pull request so it can be required. Filter
+# the build step instead of leaving a required workflow check pending.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  proofs:
+    name: Lean DLP proofs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Detect DLP and Lean changes
+        id: changes
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # If the base is unavailable (e.g. after a force push), run the proofs.
+          build=true
+          if git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            changed=$(git diff --name-only "$BASE" HEAD -- \
+              .github/workflows/lean.yml formal/lean \
+              Cargo.toml Cargo.lock config \
+              crates/miser-dlp crates/miser-evals crates/miser-gateway \
+              crates/miser-policy crates/miser-types \
+              'docs/DLP*.md' evals/dlp_cases.jsonl)
+            if [[ -z "$changed" ]]; then
+              build=false
+            fi
+          fi
+          printf 'build=%s\n' "$build" >> "$GITHUB_OUTPUT"
+      - uses: leanprover/lean-action@841eaf6e2f0625d0822542fb7d8c2ebde453927c # v1.8.0
+        if: steps.changes.outputs.build == 'true'
+        with:
+          lake-package-directory: formal/lean
+          auto-config: false
+          build: true
+          # A proof containing `sorry` normally produces only a warning.
+          build-args: --wfail
+          use-mathlib-cache: false
+          use-github-cache: false

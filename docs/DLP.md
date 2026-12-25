@@ -763,7 +763,11 @@ cargo run --release -p miser-dlp --example bench_dlp
 # input=64KiB p50=1.9us/KiB p99=3.6us/KiB
 ```
 
-Numbers vary by host; rerun on the deployment hardware before capacity planning.
+The **DLP latency budget** CI job runs the same release benchmark with
+`-- --check`. The budgets are **12/24 µs per KiB (p50/p99)** at 4 KiB and
+**10/20 µs per KiB** at 64 KiB. These are regression limits for clean input
+scanning, not gateway latency objectives. Rerun on the deployment hardware
+before capacity planning.
 
 ### Labelled detector corpus
 
@@ -777,14 +781,17 @@ committed corpus in CI:
 cargo run -p miser-evals -- --dlp-eval evals/dlp_cases.jsonl
 ```
 
-Extend the corpus with hard negatives when adding detectors; a detector with a
-precision/recall regression fails the workspace test suite.
+Extend the corpus with hard negatives when adding detectors; a regression on
+these cases fails the workspace test suite. The curated scores are a
+regression floor, not a claim about precision on production traffic.
 
 ### Lean 4 formal verification (`formal/lean`)
 
 A dependency-free Lean 4 project models DLP policy semantics and the redaction
-span algorithm. It pins `leanprover/lean4:v4.37.1` in `lean-toolchain`. Build
-it independently with `lake build`; the shipped Rust workflows do not run it.
+span algorithm. It pins `leanprover/lean4:v4.37.1` in `lean-toolchain`. The
+**Lean DLP proofs** workflow builds it on DLP, shared-policy, or proof changes;
+run `lake build --wfail` in `formal/lean` to check it locally. The proofs cover
+the model, not the compiled Rust gateway.
 See the [Lean model README](../formal/lean/README.md) for the full mapping. The Lean pass found and drove
 fixes for three issues:
 
