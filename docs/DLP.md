@@ -220,7 +220,7 @@ correlation, plus Miser's `entropy_secret`.
 | `email` | email addresses | none |
 | `ssn` | US SSN pattern | none |
 | `credit_card` | card-number pattern | `luhn` (auto when built-in pattern used) |
-| `phone` | phone-number pattern | none |
+| `phone` | separator-formatted NANP-style phone number (bare 10-digit IDs excluded) | none |
 | `api_key` | labeled API key/token/secret/password assignment | none |
 | `aws_key` | AWS access key id | none |
 | `github_token` | `ghp_`/`gho_`/... style tokens | none |

@@ -24,7 +24,10 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     ("email", r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}"),
     ("ssn", r"\b\d{3}-\d{2}-\d{4}\b"),
     ("credit_card", r"\b(?:\d[ -]*?){13,16}\b"),
-    ("phone", r"\b\d{3}[-.]?\d{3}[-.]?\d{4}\b"),
+    (
+        "phone",
+        r"(?:\+?1[-. ]?)?(?:\(\d{3}\)[ .-]?|\d{3}[-. ])\d{3}[-. ]\d{4}\b",
+    ),
     (
         "api_key",
         r#"(?i)(?:api[_-]?key|apikey|token|secret|password)\s*[:=]\s*['"]?[a-zA-Z0-9_\-]{20,}['"]?"#,
@@ -1013,6 +1016,34 @@ mod tests {
         let outcome = engine.inspect_request("standard", &mut body).unwrap();
         assert!(outcome.is_clean());
         assert_eq!(body["messages"][0]["content"][1]["image_url"]["url"], email);
+    }
+
+    #[test]
+    fn phone_detector_requires_separators_and_ignores_bare_digits() {
+        let engine = engine(
+            DlpMode::Enforce,
+            policy(
+                DlpDirection::Input,
+                json!({"phone": {"action": "tag", "severity": "low"}}),
+            ),
+        );
+        let phone = ["555", "-123", "-4567"].concat();
+        let mut formatted = json!({"messages": [{"role": "user", "content": format!("call {phone}")}]});
+        let formatted_outcome = engine.inspect_request("standard", &mut formatted).unwrap();
+        assert!(!formatted_outcome.is_clean());
+        assert_eq!(formatted_outcome.action, DlpAction::Tag);
+
+        let parenthesized = ["(555)", " ", "123-4567"].concat();
+        let mut formatted = json!({"messages": [{"role": "user", "content": parenthesized}]});
+        assert!(!engine
+            .inspect_request("standard", &mut formatted)
+            .unwrap()
+            .is_clean());
+
+        let bare_digits = ["555", "123", "4567"].concat();
+        let mut bare = json!({"messages": [{"role": "user", "content": format!("order {bare_digits}")}]});
+        let bare_outcome = engine.inspect_request("standard", &mut bare).unwrap();
+        assert!(bare_outcome.is_clean(), "bare 10-digit id must not match phone");
     }
 
     #[test]
