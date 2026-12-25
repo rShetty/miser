@@ -1,14 +1,23 @@
 # Miser Documentation
 
+- [Install Guide](./SETUP.md) — copy-paste install, keys, and agent wiring
+- [Architecture and runtime behavior](./ARCHITECTURE.md) — catalog routing,
+  request lifecycle, cache, sessions, classifier modes
 - [Routing](./ROUTING.md) — how a tier is chosen, and how each stage is verified
 - [High-Level Design](./HLD.md)
 - [Low-Level Design](./LLD.md)
 - [Security Model](./SECURITY.md)
+- [Authentication and API keys](./AUTH.md)
 - [Data-Loss Prevention (DLP)](./DLP.md) — exhaustive reference for policies,
   streaming output scanning, Sentiel events, admin APIs, e2e tests, and Lean
   formal verification
-- [Operations Runbook](./OPERATIONS.md)
+- [Benchmarks](./BENCHMARKS.md) — routing accuracy, cost, VPS, gateway comparison
+- [Quality benchmarks](./QUALITY.md) — completion/SE quality, quality gates,
+  [PERSON_NAME] judge design and bias mitigations
 - [Evaluation Methodology](./EVALUATION.md)
+- [Operations Runbook](./OPERATIONS.md)
+- [Ecosystem and addons](./ECOSYSTEM.md)
+- [Formal specification](./SPEC.md)
 - [Correctness Findings](./CORRECTNESS_FINDINGS.md) — defects found by a formal
   correctness pass, and what is still open
 
