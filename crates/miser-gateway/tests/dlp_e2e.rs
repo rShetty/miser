@@ -997,3 +997,46 @@ async fn dlp_full_matrix_end_to_end() {
         );
     }
 }
+
+#[tokio::test]
+async fn dlp_multi_tenant_cache_isolation() {
+    let harness = Harness::start().await;
+    let allow_only = harness.create_key(Some("allow_only")).await;
+    let strict = harness.create_key(Some("strict")).await;
+    let standard = harness.create_key(Some("standard")).await;
+    let email = sample_email();
+    let prompt = "shared OUTPUT_EMAIL";
+
+    // Tenant A's permissive policy lets the raw response enter the shared cache.
+    let response = harness.chat(&allow_only, prompt, false).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert!(body.to_string().contains(&email));
+    let upstream_after_first = harness.upstream_count().await;
+
+    // Tenant B's strict output policy must block the cached raw response rather
+    // than serving tenant A's unredacted answer.
+    let response = harness.chat(&strict, prompt, false).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(header(&response, "x-miser-dlp"), Some("blocked"));
+    let body = response.text().await.unwrap();
+    assert!(body.contains("dlp_blocked_output"), "{body}");
+    assert!(!body.contains(&email), "raw email leaked across tenants: {body}");
+    assert_eq!(
+        harness.upstream_count().await,
+        upstream_after_first,
+        "cached response should be scanned before any upstream call"
+    );
+
+    // Tenant C's redact policy receives a cache hit sanitized for its own policy.
+    let response = harness.chat(&standard, prompt, false).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header(&response, "x-miser-dlp"), Some("redacted"));
+    let body = response.text().await.unwrap();
+    assert!(!body.contains(&email), "raw email leaked across tenants: {body}");
+    assert!(body.contains("[REDACTED:email]"), "{body}");
+    assert_eq!(harness.upstream_count().await, upstream_after_first);
+
+    let log = harness.shutdown().await;
+    assert!(!log.contains(&email), "raw email leaked into gateway log");
+}

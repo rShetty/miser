@@ -697,6 +697,7 @@ It drives the full matrix over real TCP and asserts the results end to end:
 | Cache | repeated output redaction request hits exact cache and returns sanitized body only |
 | Sentiel | input + output metadata events, bearer auth, no raw values/placeholders |
 | Phase 3 | allowlisted email passes raw while other email redacts; entropy token input/output block; admin simulate redact and block (`text: null`) |
+| Multi-tenant cache | key A (allow) caches raw response; key B (strict) blocks the cache hit; key C (redact) receives a cache hit sanitized for its own policy; upstream called once |
 | Data hygiene | metrics, gateway logs, error bodies, cache responses, and Sentiel events contain no raw sample values |
 
 Run:
