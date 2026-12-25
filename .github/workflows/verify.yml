@@ -67,7 +67,7 @@ jobs:
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Lint workflow files
         # An invalid workflow file is a run that reports `failure` with *zero
         # jobs*. There is no failing step to read, so it is easy to misread as
@@ -89,7 +89,7 @@ jobs:
         # because the nightly jobs below had `needs: [lint, test]`, that typo
         # silently skipped all four verification layers. The bug and the fix
         # that hid it are recorded in SPEC.md section 9.
-        run: cargo build --workspace --all-targets
+        run: cargo build --locked --workspace --all-targets
         env:
           RUSTFLAGS: -D warnings
 
@@ -100,19 +100,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Run the suite
-        run: cargo test --workspace --all-targets
-      - name: The two live-contract tests stay ignored
-        # `tests/jev_contract.rs::live_jev_contract` and
-        # `tests/security.rs::live_security_screen_agrees` need JEV_API_KEY and
-        # the network. They are the only coverage of the real provider's response
-        # shape, so at least one of them runs weekly in the nightly job.
+      - name: Live-contract tests stay ignored
         run: |
-          if cargo test --workspace -- --ignored --list 2>/dev/null | grep -q 'live_jev_contract'; then
-            echo "live tests are correctly still #[ignore]d"
-          else
-            echo "::warning::a live-contract test is no longer #[ignore]d; re-check the nightly live job"
-          fi
+          ignored=$(cargo test --locked -p miser-classifier -- --ignored --list)
+          for test_name in live_jev_contract live_security_screen_agrees live_cascade_accepts_an_obvious_trivial_request; do
+            if ! grep -Fxq "$test_name: test" <<< "$ignored"; then
+              echo "::error::$test_name requires the network and JEV_API_KEY and must stay ignored outside the live-contract job"
+              exit 1
+            fi
+          done
+      - name: Run the suite
+        run: cargo test --locked --workspace --all-targets
 
   corpora:
     name: Corpus accuracy floors
@@ -125,11 +123,11 @@ jobs:
       # evaluator prints the numbers that docs/EVALUATION.md quotes, so a drift
       # in accuracy shows up as a diff rather than as a silently stale table.
       - name: Curated corpus
-        run: cargo run -p miser-evals -- --corpus evals/cases.jsonl --mode heuristic
+        run: cargo run --locked -p miser-evals -- --corpus evals/cases.jsonl --mode heuristic
       - name: Held-out corpus
-        run: cargo run -p miser-evals -- --corpus evals/classifier_cases.jsonl --mode heuristic
+        run: cargo run --locked -p miser-evals -- --corpus evals/classifier_cases.jsonl --mode heuristic
       - name: Generated corpus
-        run: cargo run -p miser-evals -- --corpus evals/classifier_cases_large.jsonl --mode heuristic
+        run: cargo run --locked -p miser-evals -- --corpus evals/classifier_cases_large.jsonl --mode heuristic
 
   # -------------------------------------------------------------- nightly ----
 
@@ -159,8 +157,9 @@ jobs:
       - name: Fetch tla2tools
         run: |
           mkdir -p tla
-          curl -sSL -o tla/tla2tools.jar \
+          curl -fsSL --max-time 120 -o tla/tla2tools.jar \
             https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo '936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  tla/tla2tools.jar' | sha256sum --check -
       - name: Check the authorization-ordering model
         # P8: no control is reachable only on the cache-miss path. This is the
         # property whose violation was defect 3, and the reason for modelling the
@@ -169,26 +168,20 @@ jobs:
           java -cp tla/tla2tools.jar tlc2.TLC \
             -config spec/AuthorizationOrdering.cfg \
             -workers auto \
-            -deadlock \
             spec/AuthorizationOrdering.tla
       - name: Confirm the model still detects the pre-fix defect
-        # EXPECTED TO FAIL. If this ever passes, the model has stopped
-        # discriminating and the gate above is worthless. So the result is
-        # inverted: green here means the harness is broken.
         run: |
-          # The command sits in the `if` condition, so its non-zero exit is the
-          # expected path rather than an error, and `set -e` does not apply to
-          # it. The previous `set +e` + `if [ $? -eq 0 ]` reached the same place
-          # but disabled error checking for the whole step, and $? is read after
-          # the `if`, where it can already have been clobbered.
-          if java -cp tla/tla2tools.jar tlc2.TLC \
-               -config spec/AuthorizationOrderingPrefix.cfg \
-               -workers auto \
-               spec/AuthorizationOrdering.tla; then
-            echo "::error::the pre-fix model PASSED; the authorization model no longer detects the defect class"
+          status=0
+          java -cp tla/tla2tools.jar tlc2.TLC \
+            -config spec/AuthorizationOrderingPrefix.cfg \
+            -workers auto \
+            spec/AuthorizationOrdering.tla > tla/pre-fix.log 2>&1 || status=$?
+          cat tla/pre-fix.log
+          # TLC v1.7.4 uses exit code 12 for a safety invariant violation.
+          if [[ "$status" -ne 12 ]] || ! grep -Fq 'Invariant P8_TierGateBeforeCache is violated.' tla/pre-fix.log; then
+            echo "::error::Expected P8_TierGateBeforeCache violation; TLC exited $status"
             exit 1
           fi
-          echo "the pre-fix model still fails, as it must"
 
   mutants:
     name: Mutation kill rate ${{ matrix.shard }}/4 (of 0-3)
@@ -198,9 +191,7 @@ jobs:
       # were nearly done.
       fail-fast: false
       matrix:
-        # 0-indexed: `--shard 4/4` is rejected with "shard k must be less than
-        # n", so a 1-based list fails one leg outright and silently never runs
-        # shard 0. Verified: shards 0-3 yield 80+80+80+78 = 318, the full set.
+        # cargo-mutants indexes shards from zero.
         shard: [0, 1, 2, 3]
     runs-on: ubuntu-latest
     # Deliberately NOT `needs: [lint, test]`.
@@ -222,7 +213,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-mutants
-        run: cargo install --locked cargo-mutants
+        run: cargo install --locked cargo-mutants --version 27.1.0
       - name: Count the mutants under test
         # Recorded so a partial result is still interpretable. The kill rate is
         # only meaningful against the number of mutants that were in scope; a
@@ -255,15 +246,8 @@ jobs:
         with:
           name: surviving-mutants-${{ matrix.shard }}
           path: |
-            mutants/
+            mutants.out/
             mutants-listed.txt
-          retention-days: 30
-      - name: Upload the surviving-mutant report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: surviving-mutants
-          path: mutants/
           retention-days: 30
 
   live-contract:
@@ -306,4 +290,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run the ignored live tests
         if: env.JEV_API_KEY != ''
-        run: cargo test --workspace -- --ignored --nocapture
+        run: cargo test --locked -p miser-classifier -- live_ --ignored --nocapture
+      - name: Report a missing live-contract key
+        if: env.JEV_API_KEY == ''
+        run: echo '::notice::No JEV_API_KEY is configured; the live Jev contract tests did not run.'
