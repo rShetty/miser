@@ -5,8 +5,8 @@ use miser_types::{
 use regex::RegexSet;
 use serde::Deserialize;
 
-use serde_json::{Value, json};
 use async_trait::async_trait;
+use serde_json::{Value, json};
 
 pub mod blood;
 pub use blood::BloodClassifier;

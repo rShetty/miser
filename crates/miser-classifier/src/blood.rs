@@ -56,7 +56,11 @@ fn candidate_paths(explicit: Option<&str>) -> Vec<PathBuf> {
     }
     candidates.push(PathBuf::from("experiments/blood-classifier").join(filename));
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    candidates.push(manifest_dir.join("../../experiments/blood-classifier").join(filename));
+    candidates.push(
+        manifest_dir
+            .join("../../experiments/blood-classifier")
+            .join(filename),
+    );
     candidates.push(manifest_dir.join("../../target/blood").join(filename));
     candidates
 }

@@ -12,8 +12,7 @@ use miser_types::{ChatCompletionRequest, ClassifierConfig, ComplexityTier};
 use serde_json::Value;
 
 fn load_corpus() -> Vec<ChatCompletionRequest> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../evals/cases.jsonl");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../evals/cases.jsonl");
     let text = std::fs::read_to_string(path).expect("eval corpus");
     text.lines()
         .filter(|line| !line.trim().is_empty())
