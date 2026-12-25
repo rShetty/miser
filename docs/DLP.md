@@ -692,6 +692,23 @@ cargo test --ignore-rust-version -p miser-gateway --test dlp_e2e -- --nocapture
 `--ignore-rust-version` is only needed on local toolchains older than the
 workspace MSRV; CI uses the project toolchain.
 
+### Latency benchmark
+
+`crates/miser-dlp/examples/bench_dlp.rs` measures the full input scan for
+benign 4 KiB and 64 KiB prompts with the common built-in detector set. It uses
+a single-pass `RegexSet` prefilter so clean fields avoid running each rule's
+`find_iter`; only fields with at least one regex match pay per-rule scans and
+validators.
+
+```bash
+cargo run --ignore-rust-version --release -p miser-dlp --example bench_dlp
+# sample (Apple arm64, 500 iterations):
+# input=4KiB p50=2.3us/KiB p99=2.7us/KiB
+# input=64KiB p50=1.9us/KiB p99=3.6us/KiB
+```
+
+Numbers vary by host; rerun on the deployment hardware before capacity planning.
+
 ### Lean 4 formal verification (`formal/lean`)
 
 A dependency-free Lean 4 project models DLP policy semantics and the redaction

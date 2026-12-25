@@ -11,7 +11,7 @@ use std::fmt;
 use miser_types::{
     DlpAction, DlpConfig, DlpDirection, DlpMode, DlpPolicyConfig, DlpRuleConfig, DlpSeverity,
 };
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use serde_json::Value;
 
 pub mod stream;
@@ -127,6 +127,10 @@ struct CompiledPolicy {
     direction: DlpDirection,
     rules: Vec<CompiledRule>,
     allowlist: Vec<Regex>,
+    /// Single-pass prefilter over every rule regex. Clean fields avoid running
+    /// each rule's find_iter; any match falls through to the exact per-rule
+    /// scan (validators and allowlists are applied there).
+    prefilter: RegexSet,
 }
 
 pub struct DlpEngine {
@@ -205,10 +209,13 @@ fn compile_policy(name: &str, policy: &DlpPolicyConfig) -> Result<CompiledPolicy
         })?;
         allowlist.push(regex);
     }
+    let prefilter = RegexSet::new(rules.iter().map(|rule| rule.regex.as_str()))
+        .map_err(|error| format!("DLP policy '{name}' failed to compile its prefilter: {error}"))?;
     Ok(CompiledPolicy {
         direction: policy.direction,
         rules,
         allowlist,
+        prefilter,
     })
 }
 
@@ -392,6 +399,9 @@ impl DlpEngine {
         *scanned = scanned.saturating_add(text.len());
         if *scanned > self.max_scan_bytes {
             return Err(DlpError::TooLarge);
+        }
+        if !policy.prefilter.is_match(text) {
+            return Ok(());
         }
 
         struct Hit {
