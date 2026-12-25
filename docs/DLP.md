@@ -829,6 +829,8 @@ Build the model locally with `cd formal/lean && lake build`.
 
 ## 15. Limitations and future work
 
+Related design records: [DLP policy model v2](DLP_POLICY_V2.md).
+
 - Streaming under output policies is buffered, not incremental (see §5).
 - Sink configuration (Sentiel URL/token/queue) is startup-only.
 - Detector coverage is regex/validator based; no ML models and no non-text
