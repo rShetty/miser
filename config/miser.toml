@@ -161,15 +161,19 @@ model = "z-ai/glm-5.3"
 max_tokens = 8192
 
 [dlp]
-# Inline data-loss-prevention (Phase 1). off | monitor | enforce.
+# Inline data-loss-prevention. off | monitor | enforce.
 # `monitor` detects and reports findings without altering traffic.
+# Policies can be edited live through /admin/dlp (see docs) or reloaded from
+# this file with POST /admin/dlp/reload.
 mode = "off"
 default_policy = "standard"
 max_scan_bytes = 1048576
 
 [dlp.policies.standard]
-# input | output | both; output scanning applies to non-streaming requests.
-direction = "input"
+# input | output | both. Output policies cover non-streaming responses and
+# streaming responses (SSE is buffered so secrets split across chunks are
+# scanned as one field before any sanitized frames are released).
+direction = "both"
 # Fallback action for rules that do not name one: allow | tag | redact | block.
 on_match = "redact"
 
@@ -178,3 +182,13 @@ email = { action = "redact", severity = "medium" }
 ssn = { action = "block", severity = "critical" }
 api_key = { action = "block", severity = "high" }
 credit_card = { action = "redact", severity = "critical", validate = "luhn" }
+
+[dlp.sentiel]
+# Async finding metadata emission to Sentiel's POST /api/events endpoint.
+# Events contain rule names, field paths, counts and verdicts, never raw
+# matched values. Sink settings are startup-only.
+enabled = false
+url = "http://localhost:8585"
+token_env = "SENTIEL_INGEST_TOKEN"
+timeout_ms = 2000
+queue_capacity = 1024
