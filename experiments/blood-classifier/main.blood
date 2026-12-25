@@ -1,0 +1,390 @@
+
+namespace blood_miser_classifier
+
+// Port of miser-classifier's heuristic core (rShetty/miser) to Blood.
+// The Jev/LLM HTTP modes are NOT ported; this is the deterministic
+// heuristic: five regex tier tables, weighted scoring, context bonuses,
+// short-definitional ceiling, task detection. Pattern tables are copied
+// verbatim from the Rust source.
+
+@derive(Copy, Eq, Show)
+pub enum Tier { Trivial, Simple, Standard, Hard, Reasoning }
+
+@derive(Copy, Eq, Show)
+pub enum Task { Chat, Coding, Reasoning, Agentic }
+
+pub fn tier_rank(t: Tier) -> u64 {
+    match t { .Trivial => 0, .Simple => 1, .Standard => 2, .Hard => 3, .Reasoning => 4 }
+}
+
+pub fn tier_key(t: Tier) -> str {
+    match t {
+        .Trivial => "trivial", .Simple => "simple", .Standard => "standard",
+        .Hard => "hard", .Reasoning => "reasoning",
+    }
+}
+
+// Raise a tier to Hard, never lower one already at or above it.
+pub fn escalate_to_hard(t: Tier) -> Tier {
+    if tier_rank(t) >= 3 { t } else { .Hard }
+}
+
+// Request context the Rust heuristic reads off ChatCompletionRequest.
+@derive(Copy)
+pub struct Context {
+    pub tools_present: bool = false,
+    pub message_count: u64 = 1,
+    pub structured_output: bool = false,
+    pub agentic_tools: bool = false,
+    pub tool_history: bool = false,
+}
+
+pub struct Result {
+    pub tier: Tier,
+    pub confidence: f64,
+    pub task: Task,
+    pub scores: [i64; 5],
+    pub reasons: Vec<str>,
+}
+
+pub struct Classifier {
+    trivial: Vec<regex.Matcher>,
+    simple: Vec<regex.Matcher>,
+    standard: Vec<regex.Matcher>,
+    hard: Vec<regex.Matcher>,
+    reasoning: Vec<regex.Matcher>,
+    explanatory: Vec<regex.Matcher>,
+    action_agentic: Vec<regex.Matcher>,
+    light_agentic: Vec<regex.Matcher>,
+    short_definitional: Vec<regex.Matcher>,
+    multi_step: Vec<regex.Matcher>,
+}
+
+fn compile_all(patterns: Vec<str>) -> Vec<regex.Matcher> {
+    let out: Vec<regex.Matcher> = []
+    for p in patterns {
+        let m = regex.Matcher.compile(p, regex.CompileOptions { }) catch { _ => continue }
+        out.push(move m)
+    }
+    move out
+}
+
+fn count_matches(matchers: Vec<regex.Matcher>, text: str) -> i64 {
+    let n: i64 = 0
+    for m in matchers {
+        if regex.is_match(m, text) { n += 1 }
+    }
+    n
+}
+
+fn any_match(matchers: Vec<regex.Matcher>, text: str) -> bool {
+    for m in matchers {
+        if regex.is_match(m, text) { return true }
+    }
+    false
+}
+
+pub fn Classifier.new() -> Classifier {
+    Classifier {
+        trivial: compile_all(trivial_patterns()),
+        simple: compile_all(simple_patterns()),
+        standard: compile_all(standard_patterns()),
+        hard: compile_all(hard_patterns()),
+        reasoning: compile_all(reasoning_patterns()),
+        explanatory: compile_all(explanatory_patterns()),
+        action_agentic: compile_all(action_agentic_patterns()),
+        light_agentic: compile_all(light_agentic_patterns()),
+        short_definitional: compile_all(short_definitional_patterns()),
+        multi_step: compile_all([r#"(?i)\b\w+\s+.+\s+and\s+(fix|report|show|deploy|push|commit|verify|seed|rollback|publish|ship|release|install|start|stop|restart|configure|create|delete|edit|update)\b"#]),
+    }
+}
+
+fn is_word_byte(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+}
+
+// Word-anchored substring check (Rust has_word; ASCII approximation).
+fn has_word(lower: str, needle: str) -> bool {
+    let from: u64 = 0
+    loop {
+        let at = lower.find_from(needle, from) catch { _ => return false }
+        let before_ok = at == 0 || !is_word_byte(lower.byte(at - 1))
+        let end = at + needle.len()
+        let after_ok = end >= lower.len() || !is_word_byte(lower.byte(end))
+        if before_ok && after_ok { return true }
+        from = at + 1
+    }
+}
+
+fn coding_or_reasoning(lower: str) -> Task {
+    let coding: Vec<str> = ["code", "implement", "function", "python", "typescript", "debug", "api", "endpoint", "retry", "bug", "rest"]
+    for needle in coding {
+        if has_word(lower, needle) { return .Coding }
+    }
+    let reasoning: Vec<str> = ["prove", "derive", "algorithm"]
+    for needle in reasoning {
+        if has_word(lower, needle) { return .Reasoning }
+    }
+    .Chat
+}
+
+fn strip_binary_opener(text: str) -> Option<str> {
+    let rest: str = "${text.trim()}"
+    if rest.starts_with("just ") { rest = "${rest[5..].trim()}" }
+    if rest.starts_with("answer ") { rest = "${rest[7..].trim()}" }
+    if rest.starts_with("yes or no") { rest = "${rest[9..]}" }
+    else if rest.starts_with("true or false") { rest = "${rest[13..]}" }
+    else { return .None }
+    .Some("${rest.trim()}")
+}
+
+fn is_third_person_modal_question(text: str) -> bool {
+    let rest = strip_binary_opener(text) ?? ""
+    if rest.is_empty() { return false }
+    let lower = std.text.ascii_lower_str(rest)
+    let after: str = ""
+    let modals: Vec<str> = ["can ", "could ", "will ", "would "]
+    for modal in modals {
+        if lower.starts_with(modal) { after = lower[modal.len()..] }
+    }
+    if after.is_empty() { return false }
+    if !after.trim().ends_with("?") || after.len() > 60 { return false }
+    !after.trim().starts_with("you ") && after.trim() != "you?"
+}
+
+pub fn Classifier.classify(c: Classifier, text: str, ctx: Context) -> Result {
+    let lower = std.text.ascii_lower_str(text)
+    let explanatory = any_match(c.explanatory, lower)
+    let light = any_match(c.light_agentic, lower)
+    let task: Task = if explanatory { coding_or_reasoning(lower) }
+        else if any_match(c.action_agentic, lower) { .Agentic }
+        else if light { .Chat }
+        else { coding_or_reasoning(lower) }
+    let scores: [i64; 5] = [0, 1, 0, 0, 0]
+    let reasons: Vec<str> = []
+    let trivial_matches = count_matches(c.trivial, text)
+    scores[0] += trivial_matches * 5
+    let simple_matches = count_matches(c.simple, text)
+    scores[1] += simple_matches * 3
+    let standard_matches = count_matches(c.standard, text)
+    scores[2] += standard_matches * 4
+    let hard_matches = count_matches(c.hard, text)
+    scores[3] += hard_matches * 6
+    let reasoning_matches = count_matches(c.reasoning, text)
+    scores[4] += reasoning_matches * 7
+    if trivial_matches > 0 { reasons.push("pattern:0:${trivial_matches}") }
+    if simple_matches > 0 { reasons.push("pattern:1:${simple_matches}") }
+    if standard_matches > 0 { reasons.push("pattern:2:${standard_matches}") }
+    if hard_matches > 0 { reasons.push("pattern:3:${hard_matches}") }
+    if reasoning_matches > 0 { reasons.push("pattern:4:${reasoning_matches}") }
+    if ctx.tools_present && scores[4] == 0 { scores[2] += 4; reasons.push("tools-present") }
+    if ctx.message_count > 10 { scores[2] += 3; reasons.push("deep-conversation") }
+    if ctx.structured_output { scores[2] += 2; reasons.push("structured-output") }
+    if explanatory && scores[0] == 0 { scores[1] += 5; reasons.push("explanatory-context") }
+    if any_match(c.short_definitional, text) || is_third_person_modal_question(lower) {
+        scores[0] = 100
+        scores[1] = 0; scores[2] = 0; scores[3] = 0; scores[4] = 0
+        reasons.push("short-definitional")
+    }
+    if light && trivial_matches == 0 { scores[2] += 10; reasons.push("operational-lookup") }
+    if task is .Coding && scores[1] <= 1 && scores[3] == 0 && scores[4] == 0 {
+        scores[2] += 10; reasons.push("coding-task")
+    }
+    if task is .Agentic { scores[3] += 15; reasons.push("agentic-task") }
+    if ctx.agentic_tools && scores[4] == 0 { scores[3] += 12; reasons.push("agentic-tools") }
+    if ctx.tool_history && scores[4] == 0 { scores[3] += 20; reasons.push("tool-history") }
+    if any_match(c.multi_step, text) { scores[3] += 8; reasons.push("multi-step-intent") }
+    // max_by_key returns the LAST maximum: ties elect the higher tier.
+    let best: u64 = 0
+    for i in 1..5u64 {
+        if scores[i] >= scores[best] { best = i }
+    }
+    let tier: Tier = match best {
+        0 => .Trivial, 1 => .Simple, 2 => .Standard, 3 => .Hard, _ => .Reasoning,
+    }
+    let confidence: f64 = if scores[best] <= 1 { 0.5 }
+        else { std.f64.min(0.55 + scores[best].to_f64() / 30.0, 0.95) }
+    Result { tier, confidence, task, scores, reasons: move reasons }
+}
+
+// @route: override parsing (first line, case-insensitive).
+pub fn override_tier(text: str) -> Option<Tier> {
+    let first = text.lines()[0].trim()
+    let lower = std.text.ascii_lower_str(first)
+    if !lower.starts_with("@route:") { return .None }
+    match lower[7..].trim() {
+        "trivial" => .Some(.Trivial),
+        "simple" => .Some(.Simple),
+        "standard" => .Some(.Standard),
+        "hard" => .Some(.Hard),
+        "reasoning" => .Some(.Reasoning),
+        _ => .None,
+    }
+}
+
+// Extract the contents of the first Markdown code fence, if any.
+pub fn strip_code_fence(content: str) -> str {
+    let trimmed = content.trim()
+    let open = trimmed.find("```") catch { _ => return trimmed }
+    let after = trimmed[open..]
+    let nl = after.find("\n") catch { _ => return "" }
+    let body = after[nl + 1..]
+    let end = body.find("```") catch { _ => return body.trim() }
+    body[..end].trim()
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let prompt = if args.len() > 0 { args[0] } else { "hello" }
+    let c = Classifier.new()
+    if prompt == "__bench__" {
+        let corpus: Vec<str> = ["hello", "explain what a closure is", "implement a rate limiter middleware with redis", "Design a distributed payment gateway with failover", "Prove correctness of the CRDT implementation", "git status", "run the tests and report the results", "What does CRDT stand for? One sentence.", "debug the kubernetes rollout and investigate the outage", "write a function to parse csv"]
+        let total: i64 = 0
+        for _ in 0..10000u64 {
+            for p in corpus {
+                let r = c.classify(p, Context { })
+                total += r.scores[0] + r.scores[1] + r.scores[2] + r.scores[3] + r.scores[4]
+            }
+        }
+        std.sys.Stdio.write_out("bench 100000 classifications total_score=${total}\n")?
+        return
+    }
+    let r = c.classify(prompt, Context { })
+    std.sys.Stdio.write_out("${tier_key(r.tier)} confidence=${r.confidence} scores=[${r.scores[0]},${r.scores[1]},${r.scores[2]},${r.scores[3]},${r.scores[4]}]\n")?
+}
+
+
+fn trivial_patterns() -> Vec<str> {
+    [
+        r#"(?i)^\s*(hello|hi|hey|thanks|thank you|ok|okay|good morning|bye|please|help|version)\s*(?:there|everyone|all|team|folks)?\s*[!.]*\s*$"#,
+        r#"(?i)\b(git status|git diff|git log|v\d+\.\d+\.\d+)\b"#,
+        r#"(?i)^\s*(what is|what's|how to|how do|how does|where is)\s+(your\s+name|2\s*\+\s*2|the\s+time|the\s+date|my\s+name)\b"#,
+        r#"(?i)\b(rename|uppercase|lowercase|trim|hello world|test input|unit test)\b.*\b(variable|file|string|line|header|name|value)\b"#,
+        r#"(?i)^\s*(yes|no|true|false|yep|yeah|yup|nope)\s*[.!]?\s*$"#,
+        r#"(?i)^\s*(thanks|thank you|ok|okay|cool|great|perfect|awesome|nice|cheers|bye|goodbye|yep|yeah|yup|nope|gotcha|understood)\b[\s,!.]*(that'?s all (i )?needed.*|that fixed it|that works|sounds good|looks good|it works|all set|done|understood|got it|there|everyone)?\s*[!.?]*\s*$"#,
+        r#"(?i)^\s*(what year|what version|who (created|wrote|designed|built)|how many|how much|when (was|did|is)|where is)\b[^?]{0,60}\?\s*$"#,
+        r#"(?i)^\s*(just\s+)?(answer\s+)?(yes or no|true or false)\b\s*[:,\-–]\s*(is|are|was|were|does|did|has|have|any|all|every)\b"#,
+        r#"(?i)^\s*git\s+(remote|stash|branch|show|log|status|diff)\b\s*(-\S+\s*)*$"#,
+        r#"(?i)^\s*no questions?\b.*\b(there|needed)\b\s*$"#,
+        r#"(?i)\b(ip address|hostname|help|support)\b"#,
+        r#"(?i)^\s*(what|which)\b[^?]{0,40}\bport\b"#,
+    ]
+}
+
+fn simple_patterns() -> Vec<str> {
+    [
+        r#"(?i)\b(explain|summarize|compare|convert|translate|format|describe|tell\s+me|demo|example|snippet|shell command|powershell)\b"#,
+        r#"(?i)\b(write|create)\s+(a|an)\s+(small|simple)?\s*\w*\s*(function|class|regex|interface)\b"#,
+        r#"(?i)\b(add|change|fix)\s+(a|the)\s+(comment|null check|format|timeout|max_tokens|default config)\b"#,
+        r#"(?i)\b(dockerfile|docker-compose|readme|migration|docker)\b"#,
+        r#"(?i)\b(sql|query|select|insert|index)\b.*\b(write|create|add|optimize)\b"#,
+        r#"(?i)\b(write|create|generate|give me)\b[^.]{0,30}\b(sql|query|awk|sed|regex|snippet|script|one.line)\b"#,
+        r#"(?i)\b(unit test|snapshot test|test for|powershell|bash)\b"#,
+        r#"(?i)\b(cors|semicolon|trailing|whitespace|quotes|tab|spaces|braces|parentheses)\b"#,
+        r#"(?i)\b(git command|curl command|shell command)\b"#,
+        r#"(?i)\b(type|interface|schema)\b.*\b(for|with)\b"#,
+        r#"(?i)\b(dependency|package|install|import)\b.*\b(add|fix|update)\b"#,
+        r#"(?i)^\s*(what is|what's|what are)\s+"#,
+        r#"(?i)\b(npm|yarn|pip|cargo)\b.*\b(what|how|explain|difference)\b"#,
+        r#"(?i)\b(ci.cd|pipeline|workflow)\b.*\b(what|how|explain|about|tell)\b"#,
+    ]
+}
+
+fn standard_patterns() -> Vec<str> {
+    [
+        r#"(?i)\b(implement|build|integrate|debug|refactor|test|endpoints?|migrations?|user management|authentication|database schema|notifications?)\b"#,
+        r#"(?i)^\s*(add|optimi[sz]e|configure|split|upgrade|extract|harden|introduce|wire up|set up)\b"#,
+        r#"(?i)\b(orm|n\+1 quer|nested quer|structured logging|request ids?|trace sampling|reverse proxy|tls termination)\b"#,
+        r#"(?i)\b(nginx|caddy|traefik|haproxy)\b"#,
+        r#"(?i)\b(api|database|authentication|middleware|component|rate limiter|notification)\b.*\b(add|create|implement|design)\b"#,
+        r#"(?i)\b(rate limit|jwt|oauth|redis|queue|webhook|middleware|pagination)\b"#,
+        r#"(?i)\b(kubernetes|terraform|ansible|istio|prometheus|grafana)\b"#,
+        r#"(?i)\b(react|useeffect|memo|bundle|webpack)\b.*\b(optimize|fix|implement)\b"#,
+        r#"(?i)\b(github actions|ci.cd|pipeline|workflow)\b"#,
+        r#"(?i)\b(property.based|integration test|load test|contract test|pact)\b"#,
+        r#"(?i)\b(encrypt|decrypt|csp|cors|jwt|token)\b.*\b(implement|add|configure)\b"#,
+        r#"(?i)\b(trie|bloom filter|lru cache|dijkstra|merge sort|token bucket)\b"#,
+        r#"(?i)\b(memoiz|snapshot|batch|dataload|connection pool)\b"#,
+    ]
+}
+
+fn hard_patterns() -> Vec<str> {
+    [
+        r#"(?i)\b(architect|distributed|production incident|threat[- ]model|zero[- ]downtime|multi[- ]region)\b"#,
+        r#"(?i)\b(security|concurrency|race condition|migration|rollout|failover)\b.*\b(design|analy[sz]e|analy[sz]ing|plan|planning|fix|investigate|investigating|debug|review)\b"#,
+        r#"(?i)\b(one million|80-file|across (all|every|five))\b"#,
+        r#"(?i)\b\d{2,}\s+(micro)?services\b"#,
+        r#"(?i)\b(service mesh|istio|mtls|saml|sso|graphql resolver)\b"#,
+        r#"(?i)\b(end.to.end encryption|signal protocol|x3dh)\b"#,
+        r#"(?i)\b(event sourcing|consistent hashing|skip list|crdt)\b"#,
+        r#"(?i)\b(chaos engineering|mutation test|deadlock|slo|rto|rpo)\b"#,
+        r#"(?i)\b(design|architect)\b.*\b(url shortener|notification|scheduler|search|payment|chat|gateway)\b"#,
+        r#"(?i)\b(production|incident|outage)\b.*\b(analy[sz]e|investigate|debug)\b"#,
+        r#"(?i)\b(postmortem|incident report|sev[0-9]|failed over|failover|rolling back)\b"#,
+        r#"(?i)\b(observability|tracing strategy|trace sampling|sampling policy)\b"#,
+        r#"(?i)\b(secrets management|vault|pci.dss|field.level encryption)\b"#,
+    ]
+}
+
+fn reasoning_patterns() -> Vec<str> {
+    [
+        r#"(?i)\b(prove|derive|counterexample|formal|satisfiable|optimality|correctness)\b"#,
+        r#"(?i)\b(algorithm|recurrence|serialization graph|posterior|inference|theorem|amortized|asymptotic|complexity)\b.*\b(analysis|design|prove|derive|bound|analy[sz]e|complexity)\b"#,
+        r#"(?i)\b(analy[sz]e|compute|derive|work out)\b[^.]{0,40}\b(complexity|amortized|asymptotic|recurrence|theorem|serialization graph|proof|correctness)\b"#,
+        r#"(?i)\b(prove|derive|proof)\b[^.]{0,60}\b(amortized|invariant|converge|distributed counter|complexity|correctness|crdt)\b"#,
+        r#"(?i)\b(amortized|invariant|converge|distributed counter|complexity|crdt)\b[^.]{0,60}\b(prove|derive|proof|analy[sz]e)\b"#,
+        r#"(?i)\b(halting problem|undecidable|diagonal)\b"#,
+        r#"(?i)\b(reduction|3.sat|polynomial.time|complexity class)\b"#,
+        r#"(?i)\b(bayesian|posterior|conjugate|likelihood)\b.*\b(derive|prove|estimate)\b"#,
+    ]
+}
+
+fn explanatory_patterns() -> Vec<str> {
+    [
+        r#"(?i)^\s*(explain|what is|what's|what are|how to|how do|how does|describe|tell me|show me how|why|difference between)\b"#,
+        r#"(?i)\b(explain|describe)\b.*\b(how|what|why)\b"#,
+        r#"(?i)\b(what is|what's|what are)\b"#,
+        r#"(?i)\b(write|create)\s+(a|an|the)?\s*(unit\s+test|test|snapshot|integration\s+test)\b"#,
+    ]
+}
+
+fn action_agentic_patterns() -> Vec<str> {
+    [
+        r#"(?i)^\s*(run|execute|deploy|install|start|stop|restart|migrate|seed|scaffold|init|commit|push|publish)\b"#,
+        r#"(?i)\b(run|execute)\s+(the\s+)?(test|build|command|script|migration|server|service|app|application|suite|pipeline|linter|lint)\b"#,
+        r#"(?i)\b(deploy|publish|push)\s+(to|the)\b"#,
+        r#"(?i)\b(install|uninstall)\s+(the\s+)?(dependencies|deps|packages|package)\b"#,
+        r#"(?i)\b(start|stop|restart)\s+(the\s+)?(server|service|app|database|proxy)\b"#,
+        r#"(?i)\b(migrate|seed)\s+(the\s+)?(database|db)\b"#,
+        r#"(?i)\b(npm|yarn|cargo|pip|docker|kubectl|terraform|ansible|make)\s+(run|test|build|install|deploy|exec|apply|playbook|start|stop)\b"#,
+        r#"(?i)\bgit\s+(commit|push|pull|checkout|clone|merge|rebase)\b"#,
+        r#"(?i)\b(build|rebuild)\s+(the\s+)?(project|image|docker|binary|app|application)\b"#,
+        r#"(?i)\b(create|write|edit|delete|remove)\s+(a\s+|the\s+|new\s+)*file\b"#,
+        r#"(?i)\b(run|execute)\s+(npm|yarn|cargo|pip|docker|kubectl|terraform|ansible|make)\b"#,
+        r#"(?i)\bagent\b"#,
+        r#"(?i)\b(deploy|ship|release)\s+(to\s+)?(production|staging|prod)\b"#,
+        r#"(?i)\b(run|execute)\s+.+\s+and\s+(fix|report|show|deploy|push|commit|verify)\b"#,
+        r#"(?i)\b(build|test).+\band\s+(push|deploy|publish|ship|release)\b"#,
+        r#"(?i)\b(migrate).+\band\s+(seed|rollback|verify)\b"#,
+    ]
+}
+
+fn light_agentic_patterns() -> Vec<str> {
+    [
+        r#"(?i)\b(check|show|display|list|read|view|get|print)\s+(the\s+)?(status|output|result|logs|files|config|version|diff|tree)\b"#,
+        r#"(?i)\b(git\s+status|git\s+log|git\s+diff|git\s+branch|git\s+show)\b"#,
+        r#"(?i)\b(list|show)\s+(the\s+)?(files|directories|services|containers|pods)\b"#,
+        r#"(?i)\b(read|cat|head|tail|less|more)\s+(a\s+|the\s+)?file\b"#,
+        r#"(?i)\b(check|verify|inspect|examine)\s+(if|whether|that|the)\b"#,
+    ]
+}
+
+fn short_definitional_patterns() -> Vec<str> {
+    [
+        r#"(?i)^\s*(what|who|when|where|which)\b.{0,60}?\b(one|two|three|a few|a couple of)\s+(word|sentence|line)s?\b.{0,30}$"#,
+        r#"(?i)^\s*(just\s+)?(say|answer|reply|tell me)\b[^.]{0,60}\b(in a sentence|in one sentence|one sentence)\b[^.]{0,40}$"#,
+        r#"(?i)^\s*(just\s+)?(answer\s+)?(yes or no|true or false)\b\s*[:,\-–]?\s*(is|are|was|were|does|did|has|have|any|all|every)\b[^?]{0,50}\?\s*$"#,
+        r#"(?i)^\s*(hello|hi|hey|thanks|thank you|cheers)\b[^.]{0,50}\b(nothing|no need|no changes|just checking)\b[^.]{0,30}$"#,
+        r#"(?i)^\s*(thanks|thank you|cheers|nice|great|perfect|awesome|got it|gotcha)\b[\s,!.]{0,3}(that\s+)?(worked|fixed it|works|all|done|good|great|is|was)?\s*[!.?]*\s*$"#,
+    ]
+}

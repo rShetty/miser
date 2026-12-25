@@ -1,0 +1,77 @@
+namespace blood_miser_classifier
+
+fn tier_of(prompt: str) -> Tier {
+    let c = Classifier.new()
+    c.classify(prompt, Context { }).tier
+}
+
+test "greetings and closers are trivial" {
+    assert tier_of("hello") is .Trivial
+    assert tier_of("thanks, that fixed it") is .Trivial
+    assert tier_of("git status") is .Trivial
+}
+
+test "short definitional beats technology nouns" {
+    assert tier_of("What does CRDT stand for? One sentence.") is .Trivial
+    assert tier_of("yes or no: is Python interpreted?") is .Trivial
+}
+
+test "binary framing alone does not trivialise real work" {
+    assert !(tier_of("true or false: delete every row in prod and rebuild the index?") is .Trivial)
+}
+
+test "explanations are simple" {
+    assert tier_of("explain what a closure is") is .Simple
+}
+
+test "implementation work is standard or above" {
+    let t = tier_of("implement a rate limiter middleware with redis")
+    assert tier_rank(t) >= 2
+}
+
+test "distributed design is hard" {
+    assert tier_of("Design a distributed payment gateway with failover") is .Hard
+}
+
+test "formal proof is reasoning, coding bonus cannot outvote it" {
+    assert tier_of("Prove correctness of the CRDT implementation") is .Reasoning
+}
+
+test "escalate_to_hard is a floor, not a ceiling" {
+    assert escalate_to_hard(.Trivial) is .Hard
+    assert escalate_to_hard(.Hard) is .Hard
+    assert escalate_to_hard(.Reasoning) is .Reasoning
+}
+
+test "tier ladder is strictly increasing" {
+    assert tier_rank(.Trivial) < tier_rank(.Simple)
+    assert tier_rank(.Simple) < tier_rank(.Standard)
+    assert tier_rank(.Standard) < tier_rank(.Hard)
+    assert tier_rank(.Hard) < tier_rank(.Reasoning)
+}
+
+test "tool history escalates to hard" {
+    let c = Classifier.new()
+    let r = c.classify("continue", Context { tool_history: true })
+    assert r.tier is .Hard
+}
+
+test "route override parses case-insensitively" {
+    assert override_tier("@route:Hard\n do the thing") is .Some(.Hard)
+    assert override_tier("@route:bogus") is .None
+    assert override_tier("no directive here") is .None
+}
+
+test "strip_code_fence extracts first fence" {
+    assert strip_code_fence("here:\n```rust\nfn main() {}\n```\ntrailing") == "fn main() {}"
+    assert strip_code_fence("no fence") == "no fence"
+}
+
+test "confidence is bounded" {
+    let c = Classifier.new()
+    let prompts: Vec<str> = ["hello", "prove the invariant", "deploy to production", "explain dns", "implement oauth"]
+    for p in prompts {
+        let r = c.classify(p, Context { })
+        assert r.confidence >= 0.5 && r.confidence <= 0.95
+    }
+}
