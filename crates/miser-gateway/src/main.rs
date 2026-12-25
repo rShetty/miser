@@ -1,6 +1,7 @@
 mod auth;
 mod cache;
 mod catalog;
+mod dlp;
 mod judge;
 mod metrics;
 #[cfg(test)]
@@ -18,15 +19,19 @@ use axum::{
     extract::{Path, State},
     http::{HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
 };
 use clap::Parser;
+use dlp::{DlpEventContext, DlpRuntime};
 use miser_classifier::{ClassifierBackend, create_classifier};
 use miser_dlp::{DlpEngine, DlpError, Outcome};
 use miser_policy::PolicyEngine;
 use miser_policy::quality::{QualityScore, deterministic_quality};
 use miser_provider::{Provider, ProviderConfig, safe_response_headers};
-use miser_types::{ChatCompletionRequest, ComplexityTier, GatewayConfig, TierModelRouteConfig};
+use miser_types::{
+    ChatCompletionRequest, ComplexityTier, DlpConfig, DlpDirection, DlpMode, DlpPolicyConfig,
+    GatewayConfig, TierModelRouteConfig,
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -63,8 +68,9 @@ struct Args {
 #[derive(Clone)]
 struct AppState {
     config: GatewayConfig,
+    config_path: Option<std::path::PathBuf>,
     classifier: Arc<dyn ClassifierBackend>,
-    dlp: Arc<DlpEngine>,
+    dlp: Arc<DlpRuntime>,
     policy: PolicyEngine,
     provider: Provider,
     cache: Arc<cache::ResponseCache>,
@@ -130,6 +136,7 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let config: GatewayConfig = toml::from_str(&tokio::fs::read_to_string(&args.config).await?)?;
     validate_config(&config).map_err(|error| anyhow::anyhow!("{error}"))?;
+    let config_path = std::path::PathBuf::from(&args.config);
     let api_key = std::env::var(
         config
             .provider
@@ -189,6 +196,10 @@ async fn main() -> anyhow::Result<()> {
     // The quality judge shares the Jev evaluation endpoint; when the
     // quality config has no key of its own, fall back to the classifier's
     // (env-resolved) key rather than silently disabling the judge.
+    let metrics = Arc::new(metrics::Metrics::new()?);
+    let dlp = Arc::new(
+        DlpRuntime::new(config.dlp.clone(), Arc::clone(&metrics)).map_err(anyhow::Error::msg)?,
+    );
     let quality_judge = config
         .quality
         .judge
@@ -204,8 +215,9 @@ async fn main() -> anyhow::Result<()> {
             judge::QualityJudge::new(judge, api_key)
         });
     let state = AppState {
+        config_path: Some(config_path),
         classifier: create_classifier(classifier_config)?,
-        dlp: Arc::new(DlpEngine::compile(&config.dlp).map_err(anyhow::Error::msg)?),
+        dlp,
         policy: PolicyEngine::new(config.clone()),
         provider: Provider::new(provider_config)?,
         cache: Arc::new(cache::ResponseCache::new(10000, 300)),
@@ -226,7 +238,7 @@ async fn main() -> anyhow::Result<()> {
             std::env::var("MISER_USAGE_FILE")
                 .unwrap_or_else(|_| "/var/lib/miser/usage.jsonl".to_string()),
         ))),
-        metrics: Arc::new(metrics::Metrics::new()?),
+        metrics,
         audit: Arc::new(auth::AuditLog::new(std::path::PathBuf::from(
             std::env::var("MISER_AUDIT_FILE")
                 .unwrap_or_else(|_| "/var/lib/miser/audit.jsonl".to_string()),
@@ -405,11 +417,11 @@ impl DlpVerdict {
     }
 }
 
-fn resolve_dlp_policy(state: &AppState, key: Option<&auth::ApiKey>) -> String {
+fn resolve_dlp_policy(engine: &DlpEngine, key: Option<&auth::ApiKey>) -> String {
     key.and_then(|key| key.dlp_policy.as_deref())
         .filter(|policy| !policy.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| state.config.dlp.default_policy.clone())
+        .unwrap_or_else(|| engine.default_policy().to_string())
 }
 
 fn dlp_error_response(error: DlpError) -> (StatusCode, Json<Value>) {
@@ -426,6 +438,13 @@ fn dlp_error_response(error: DlpError) -> (StatusCode, Json<Value>) {
             Json(json!({"error": {
                 "message": "dlp_scan_limit_exceeded: content exceeds the DLP scan limit",
                 "code": "dlp_scan_limit_exceeded"
+            }})),
+        ),
+        DlpError::MalformedStream => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": {
+                "message": "dlp_scan_failed: upstream output could not be parsed for DLP inspection",
+                "code": "dlp_scan_failed"
             }})),
         ),
     }
@@ -457,16 +476,6 @@ fn dlp_blocked_with(code: &'static str, message: &'static str) -> Response {
     response
 }
 
-fn dlp_streaming_unsupported_error() -> (StatusCode, Json<Value>) {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(json!({"error": {
-            "message": "dlp_streaming_output_unsupported: streaming responses cannot be inspected under this output DLP policy",
-            "code": "dlp_streaming_output_unsupported"
-        }})),
-    )
-}
-
 struct DlpScan {
     payload: Vec<u8>,
     blocked: bool,
@@ -474,11 +483,13 @@ struct DlpScan {
 
 fn scan_response_payload(
     state: &AppState,
+    engine: &DlpEngine,
     policy: &str,
     payload: &[u8],
     verdict: &mut DlpVerdict,
+    ctx: &DlpEventContext,
 ) -> Result<DlpScan, (StatusCode, Json<Value>)> {
-    if !state.dlp.is_enabled() {
+    if !engine.is_enabled() {
         return Ok(DlpScan {
             payload: payload.to_vec(),
             blocked: false,
@@ -493,8 +504,7 @@ fn scan_response_payload(
             });
         }
     };
-    let outcome = state
-        .dlp
+    let outcome = engine
         .inspect_response(policy, &mut value)
         .map_err(dlp_error_response)?;
     *verdict = verdict.merge(DlpVerdict::from_outcome(&outcome));
@@ -503,6 +513,7 @@ fn scan_response_payload(
             .metrics
             .dlp_findings_total
             .inc_by(outcome.findings.len() as u64);
+        state.dlp.emit_findings(ctx, &outcome, verdict.as_str());
     }
     if outcome.changed {
         state.metrics.dlp_redactions_total.inc();
@@ -552,6 +563,16 @@ fn build_router(state: AppState) -> Router {
         .route("/admin/usage/clients", get(usage_clients))
         .route("/admin/catalog", get(catalog_status))
         .route("/admin/catalog/refresh", post(refresh_catalog))
+        .route("/admin/dlp", get(get_dlp))
+        .route("/admin/dlp", put(replace_dlp))
+        .route("/admin/dlp", patch(patch_dlp))
+        .route("/admin/dlp/policies/{name}", get(get_dlp_policy))
+        .route("/admin/dlp/policies/{name}", put(put_dlp_policy))
+        .route("/admin/dlp/policies/{name}", delete(delete_dlp_policy))
+        .route("/admin/dlp/reload", post(reload_dlp))
+        .route("/admin/dlp/rollback", post(rollback_dlp))
+        .route("/admin/dlp/versions", get(list_dlp_versions))
+        .route("/admin/dlp/simulate", post(simulate_dlp))
         .with_state(Arc::new(state))
         .layer(CatchPanicLayer::new())
         .layer(TraceLayer::new_for_http())
@@ -714,20 +735,26 @@ async fn completions_inner(
     // request.model; the usage ledger records both.
     let requested_model = request.model.clone();
     let stream_requested = request.stream.unwrap_or(false);
-    let dlp_enabled = state.dlp.is_enabled();
-    let dlp_policy = resolve_dlp_policy(&state, authenticated_key.as_ref());
+    let dlp_engine = state.dlp.snapshot();
+    let dlp_enabled = dlp_engine.is_enabled();
+    let dlp_policy = resolve_dlp_policy(&dlp_engine, authenticated_key.as_ref());
+    let dlp_key_id = authenticated_key.as_ref().map(|key| key.id.clone());
     let mut dlp_verdict = DlpVerdict::Clean;
+    let input_dlp_ctx = DlpEventContext::input(&request_id, &dlp_policy, dlp_key_id.as_deref());
     if dlp_enabled {
         let mut value = serde_json::to_value(&request).map_err(internal)?;
-        let outcome = state
-            .dlp
+        let outcome = dlp_engine
             .inspect_request(&dlp_policy, &mut value)
             .map_err(dlp_error_response)?;
+        dlp_verdict = dlp_verdict.merge(DlpVerdict::from_outcome(&outcome));
         if !outcome.is_clean() {
             state
                 .metrics
                 .dlp_findings_total
                 .inc_by(outcome.findings.len() as u64);
+            state
+                .dlp
+                .emit_findings(&input_dlp_ctx, &outcome, dlp_verdict.as_str());
         }
         if outcome.changed {
             state.metrics.dlp_redactions_total.inc();
@@ -742,7 +769,6 @@ async fn completions_inner(
             );
             return Ok(dlp_blocked_response());
         }
-        dlp_verdict = dlp_verdict.merge(DlpVerdict::from_outcome(&outcome));
         if !outcome.is_clean() {
             tracing::warn!(
                 request_id = %request_id,
@@ -754,12 +780,6 @@ async fn completions_inner(
         }
         if outcome.changed {
             request = serde_json::from_value(value).map_err(internal)?;
-        }
-        if stream_requested
-            && state.dlp.mode() == miser_types::DlpMode::Enforce
-            && state.dlp.has_output_rules(&dlp_policy)
-        {
-            return Err(dlp_streaming_unsupported_error());
         }
     }
     let body = serde_json::to_value(&request).map_err(internal)?;
@@ -776,8 +796,21 @@ async fn completions_inner(
         // normally below, where an allowed tier can serve it.
         if tier_permitted(authenticated_key.as_ref(), &cached_tier) {
             state.metrics.cache_hits_total.inc();
-            let cache_scan =
-                scan_response_payload(&state, &dlp_policy, &cached_body, &mut dlp_verdict)?;
+            let cache_ctx = DlpEventContext::output(
+                &request_id,
+                &dlp_policy,
+                dlp_key_id.as_deref(),
+                None,
+                Some(&cached_tier),
+            );
+            let cache_scan = scan_response_payload(
+                &state,
+                &dlp_engine,
+                &dlp_policy,
+                &cached_body,
+                &mut dlp_verdict,
+                &cache_ctx,
+            )?;
             if cache_scan.blocked {
                 return Ok(dlp_blocked_output_response());
             }
@@ -873,8 +906,21 @@ async fn completions_inner(
             // cannot even probe the cache by observing judge latency.
             if validated && tier_permitted(authenticated_key.as_ref(), &hit.tier) {
                 state.metrics.semantic_hits_total.inc();
-                let semantic_scan =
-                    scan_response_payload(&state, &dlp_policy, &hit.body, &mut dlp_verdict)?;
+                let semantic_ctx = DlpEventContext::output(
+                    &request_id,
+                    &dlp_policy,
+                    dlp_key_id.as_deref(),
+                    None,
+                    Some(&hit.tier),
+                );
+                let semantic_scan = scan_response_payload(
+                    &state,
+                    &dlp_engine,
+                    &dlp_policy,
+                    &hit.body,
+                    &mut dlp_verdict,
+                    &semantic_ctx,
+                )?;
                 if semantic_scan.blocked {
                     return Ok(dlp_blocked_output_response());
                 }
@@ -1023,7 +1069,22 @@ async fn completions_inner(
         // escalated response. Every successful upstream call is billed, so
         // the discarded attempt's tokens must not be lost.
         let mut settled_usage = usage_tokens(&payload);
-        let first_scan = scan_response_payload(&state, &dlp_policy, &payload, &mut dlp_verdict)?;
+        let initial_tier = format_tier(effective_tier);
+        let mut output_dlp_ctx = DlpEventContext::output(
+            &request_id,
+            &dlp_policy,
+            dlp_key_id.as_deref(),
+            Some(&selected_route.model),
+            Some(&initial_tier),
+        );
+        let first_scan = scan_response_payload(
+            &state,
+            &dlp_engine,
+            &dlp_policy,
+            &payload,
+            &mut dlp_verdict,
+            &output_dlp_ctx,
+        )?;
         if first_scan.blocked {
             record_usage(
                 &state,
@@ -1165,11 +1226,15 @@ async fn completions_inner(
                                             usage_tokens(&escalated_payload);
                                         settled_usage.0 += escalated_prompt;
                                         settled_usage.1 += escalated_completion;
+                                        output_dlp_ctx.model = Some(escalated_model.clone());
+                                        output_dlp_ctx.tier = Some(format_tier(escalated_tier));
                                         let escalated_scan = scan_response_payload(
                                             &state,
+                                            &dlp_engine,
                                             &dlp_policy,
                                             &escalated_payload,
                                             &mut dlp_verdict,
+                                            &output_dlp_ctx,
                                         )?;
                                         let escalated_blocked = escalated_scan.blocked;
                                         let escalated_payload =
@@ -1365,6 +1430,123 @@ async fn completions_inner(
                 HeaderValue::from_str(&classification.confidence.to_string()).unwrap(),
             )
             .body(axum::body::Body::from(payload))
+            .map_err(internal);
+    }
+    // Output DLP on a streaming request must see the whole logical response
+    // before releasing bytes: a secret can be split across arbitrary SSE
+    // delta chunks, and a block cannot retract bytes already on the wire.
+    // Buffer the upstream stream, scan the reassembled fields, then replay
+    // sanitized SSE frames (or return 403 before any headers are sent).
+    if stream_requested
+        && upstream.status().is_success()
+        && dlp_enabled
+        && dlp_engine.has_output_rules(&dlp_policy)
+    {
+        let status = upstream.status();
+        let safe_headers = safe_response_headers(upstream.headers());
+        let content_type = safe_headers
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let estimated_tokens = estimated_call_tokens(&request);
+        if let Some(key) = &authenticated_key {
+            charge_budget(&state, key, estimated_tokens);
+        }
+        let payload = match upstream.bytes().await {
+            Ok(payload) => payload,
+            Err(error) => {
+                state.metrics.upstream_errors_total.inc();
+                state.report_upstream_outcome(effective_tier, &route.model, None);
+                return Err(internal(error));
+            }
+        };
+        let (prompt_tokens, completion_tokens) =
+            usage_from_sse(&payload).unwrap_or((0, estimated_tokens as u64));
+        let tier_name = format_tier(effective_tier);
+        record_usage(
+            &state,
+            authenticated_key.as_ref(),
+            &route.model,
+            &requested_model,
+            &tier_name,
+            prompt_tokens,
+            completion_tokens,
+            started.elapsed(),
+            false,
+            status.as_u16(),
+            &request_id,
+        );
+        let output_ctx = DlpEventContext::output(
+            &request_id,
+            &dlp_policy,
+            dlp_key_id.as_deref(),
+            Some(&route.model),
+            Some(&tier_name),
+        );
+        let scan =
+            miser_dlp::stream::scan_output_body(&dlp_engine, &dlp_policy, &content_type, &payload)
+                .map_err(dlp_error_response)?;
+        if !scan.outcome.is_clean() {
+            state
+                .metrics
+                .dlp_findings_total
+                .inc_by(scan.outcome.findings.len() as u64);
+        }
+        if scan.outcome.changed {
+            state.metrics.dlp_redactions_total.inc();
+        }
+        dlp_verdict = dlp_verdict.merge(DlpVerdict::from_outcome(&scan.outcome));
+        if !scan.outcome.is_clean() {
+            state
+                .dlp
+                .emit_findings(&output_ctx, &scan.outcome, dlp_verdict.as_str());
+            tracing::warn!(
+                request_id = %request_id,
+                policy = %dlp_policy,
+                findings = scan.outcome.findings.len(),
+                action = dlp_verdict.as_str(),
+                "DLP findings on streamed response"
+            );
+        }
+        if scan.blocked {
+            state.metrics.dlp_blocked_total.inc();
+            tracing::warn!(
+                request_id = %request_id,
+                policy = %dlp_policy,
+                "DLP blocked streamed model output"
+            );
+            return Ok(dlp_blocked_output_response());
+        }
+        let body = bytes::Bytes::from(scan.body);
+        let mut response = Response::builder().status(status);
+        for (name, value) in &safe_headers {
+            response = response.header(name, value);
+        }
+        response = response
+            .header(
+                "x-miser-request-id",
+                HeaderValue::from_str(&request_id).unwrap(),
+            )
+            .header("x-miser-cache", HeaderValue::from_static("miss"))
+            .header("x-miser-tier", HeaderValue::from_str(&tier_name).unwrap())
+            .header(
+                "x-miser-model",
+                HeaderValue::from_str(&route.model).unwrap(),
+            )
+            .header(
+                "x-miser-classifier",
+                HeaderValue::from_str(&classification.classifier).unwrap(),
+            )
+            .header(
+                "x-miser-confidence",
+                HeaderValue::from_str(&classification.confidence.to_string()).unwrap(),
+            );
+        if dlp_enabled {
+            response = response.header("x-miser-dlp", dlp_verdict.as_str());
+        }
+        return response
+            .body(axum::body::Body::from(body))
             .map_err(internal);
     }
     let status = upstream.status();
@@ -1796,6 +1978,390 @@ fn internal<E: std::fmt::Display>(error: E) -> (StatusCode, Json<Value>) {
         StatusCode::BAD_GATEWAY,
         Json(json!({"error":{"message":error.to_string()}})),
     )
+}
+
+fn require_admin(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if auth::admin_auth(headers, &state.admin_key) {
+        Ok(())
+    } else {
+        Err(auth::json_error(
+            "admin access required",
+            StatusCode::UNAUTHORIZED,
+        ))
+    }
+}
+
+fn audit_dlp(state: &AppState, headers: &axum::http::HeaderMap, action: &str, target: &str) {
+    let actor = state.admin_actor(headers);
+    let _ = state
+        .audit
+        .append_outcome(&actor, action, target, "success");
+}
+
+fn key_policy_conflict(state: &AppState, config: &DlpConfig) -> Option<String> {
+    let keys = state.auth.list_keys().ok()?;
+    for key in keys {
+        if let Some(policy) = key
+            .dlp_policy
+            .as_deref()
+            .filter(|policy| !policy.is_empty())
+        {
+            if !config.policies.contains_key(policy) {
+                return Some(format!(
+                    "API key '{}' is assigned DLP policy '{policy}', which the new configuration removes",
+                    key.id
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn keys_referencing_policy(state: &AppState, policy_name: &str) -> Vec<String> {
+    state
+        .auth
+        .list_keys()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|key| key.dlp_policy.as_deref() == Some(policy_name))
+        .map(|key| key.id)
+        .collect()
+}
+
+fn required_patch<T>(body: &Value, field: &str) -> Result<Option<T>, (StatusCode, Json<Value>)>
+where
+    T: serde::de::DeserializeOwned,
+{
+    match patch_field::<T>(body, field)
+        .map_err(|message| auth::json_error(&message, StatusCode::BAD_REQUEST))?
+    {
+        None => Ok(None),
+        Some(Some(value)) => Ok(Some(value)),
+        Some(None) => Err(auth::json_error(
+            &format!("{field} must not be null"),
+            StatusCode::BAD_REQUEST,
+        )),
+    }
+}
+
+async fn get_dlp(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_admin(&state, &headers)?;
+    Ok(Json(state.dlp.status_value()))
+}
+
+async fn replace_dlp(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_admin(&state, &headers)?;
+    let config: DlpConfig = serde_json::from_value(body).map_err(|error| {
+        auth::json_error(
+            &format!("dlp config is invalid: {error}"),
+            StatusCode::BAD_REQUEST,
+        )
+    })?;
+    if let Some(conflict) = key_policy_conflict(&state, &config) {
+        return Err(auth::json_error(&conflict, StatusCode::CONFLICT));
+    }
+    let status = state
+        .dlp
+        .update_engine(|current| {
+            *current = config.clone();
+            Ok(())
+        })
+        .map_err(|message| auth::json_error(&message, StatusCode::BAD_REQUEST))?;
+    state.metrics.dlp_policy_reloads_total.inc();
+    audit_dlp(&state, &headers, "update_dlp", "config");
+    Ok(Json(status))
+}
+
+async fn patch_dlp(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_admin(&state, &headers)?;
+    let Some(object) = body.as_object() else {
+        return Err(auth::json_error(
+            "request body must be a JSON object",
+            StatusCode::BAD_REQUEST,
+        ));
+    };
+    for key in object.keys() {
+        if !["mode", "default_policy", "max_scan_bytes"].contains(&key.as_str()) {
+            return Err(auth::json_error(
+                &format!("unknown or unsupported DLP field '{key}'"),
+                StatusCode::BAD_REQUEST,
+            ));
+        }
+    }
+    let mode = required_patch::<DlpMode>(&body, "mode")?;
+    let default_policy = required_patch::<String>(&body, "default_policy")?;
+    let max_scan_bytes = required_patch::<usize>(&body, "max_scan_bytes")?;
+    let status = state
+        .dlp
+        .update_engine(|current| {
+            if let Some(mode) = mode {
+                current.mode = mode;
+            }
+            if let Some(default_policy) = &default_policy {
+                current.default_policy = default_policy.clone();
+            }
+            if let Some(max_scan_bytes) = max_scan_bytes {
+                if max_scan_bytes == 0 {
+                    return Err("max_scan_bytes must be greater than 0".to_string());
+                }
+                current.max_scan_bytes = max_scan_bytes;
+            }
+            Ok(())
+        })
+        .map_err(|message| auth::json_error(&message, StatusCode::BAD_REQUEST))?;
+    state.metrics.dlp_policy_reloads_total.inc();
+    audit_dlp(&state, &headers, "update_dlp", "config");
+    Ok(Json(status))
+}
+
+async fn get_dlp_policy(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_admin(&state, &headers)?;
+    let config = state.dlp.config();
+    let Some(policy) = config.policies.get(&name) else {
+        return Err(auth::json_error(
+            "DLP policy not found",
+            StatusCode::NOT_FOUND,
+        ));
+    };
+    Ok(Json(serde_json::to_value(policy).map_err(internal)?))
+}
+
+async fn put_dlp_policy(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_admin(&state, &headers)?;
+    if name.trim().is_empty() {
+        return Err(auth::json_error(
+            "DLP policy name must not be empty",
+            StatusCode::BAD_REQUEST,
+        ));
+    }
+    let policy: DlpPolicyConfig = serde_json::from_value(body).map_err(|error| {
+        auth::json_error(
+            &format!("DLP policy is invalid: {error}"),
+            StatusCode::BAD_REQUEST,
+        )
+    })?;
+    let policy_for_update = policy.clone();
+    let status = state
+        .dlp
+        .update_engine(|current| {
+            current.policies.insert(name.clone(), policy_for_update);
+            Ok(())
+        })
+        .map_err(|message| auth::json_error(&message, StatusCode::BAD_REQUEST))?;
+    state.metrics.dlp_policy_reloads_total.inc();
+    audit_dlp(&state, &headers, "update_dlp_policy", &name);
+    Ok(Json(status))
+}
+
+async fn delete_dlp_policy(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_admin(&state, &headers)?;
+    let config = state.dlp.config();
+    if !config.policies.contains_key(&name) {
+        return Err(auth::json_error(
+            "DLP policy not found",
+            StatusCode::NOT_FOUND,
+        ));
+    }
+    if config.default_policy == name {
+        return Err(auth::json_error(
+            "cannot delete the default DLP policy",
+            StatusCode::CONFLICT,
+        ));
+    }
+    let references = keys_referencing_policy(&state, &name);
+    if !references.is_empty() {
+        return Err(auth::json_error(
+            &format!(
+                "DLP policy '{name}' is assigned to API key(s): {}",
+                references.join(", ")
+            ),
+            StatusCode::CONFLICT,
+        ));
+    }
+    let status = state
+        .dlp
+        .update_engine(|current| {
+            current.policies.remove(&name);
+            Ok(())
+        })
+        .map_err(|message| auth::json_error(&message, StatusCode::BAD_REQUEST))?;
+    state.metrics.dlp_policy_reloads_total.inc();
+    audit_dlp(&state, &headers, "delete_dlp_policy", &name);
+    Ok(Json(status))
+}
+
+async fn reload_dlp(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_admin(&state, &headers)?;
+    let Some(path) = state.config_path.clone() else {
+        return Err(auth::json_error(
+            "gateway was started without a config file path",
+            StatusCode::BAD_REQUEST,
+        ));
+    };
+    let raw = tokio::fs::read_to_string(&path).await.map_err(|error| {
+        auth::json_error(
+            &format!("failed to read config: {error}"),
+            StatusCode::BAD_REQUEST,
+        )
+    })?;
+    let parsed: GatewayConfig = toml::from_str(&raw).map_err(|error| {
+        auth::json_error(
+            &format!("config parse failed: {error}"),
+            StatusCode::BAD_REQUEST,
+        )
+    })?;
+    if let Some(conflict) = key_policy_conflict(&state, &parsed.dlp) {
+        return Err(auth::json_error(&conflict, StatusCode::CONFLICT));
+    }
+    let candidate = parsed.dlp;
+    let status = state
+        .dlp
+        .update_engine(|current| {
+            let sentiel = current.sentiel.clone();
+            *current = candidate.clone();
+            current.sentiel = sentiel;
+            Ok(())
+        })
+        .map_err(|message| auth::json_error(&message, StatusCode::BAD_REQUEST))?;
+    state.metrics.dlp_policy_reloads_total.inc();
+    audit_dlp(&state, &headers, "reload_dlp", "config");
+    Ok(Json(status))
+}
+
+async fn rollback_dlp(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_admin(&state, &headers)?;
+    let generation = match body.get("generation") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(serde_json::from_value::<u64>(value.clone()).map_err(|_| {
+            auth::json_error(
+                "generation must be a non-negative integer",
+                StatusCode::BAD_REQUEST,
+            )
+        })?),
+    };
+    let status = state
+        .dlp
+        .rollback(generation)
+        .map_err(|message| auth::json_error(&message, StatusCode::BAD_REQUEST))?;
+    state.metrics.dlp_policy_reloads_total.inc();
+    audit_dlp(
+        &state,
+        &headers,
+        "rollback_dlp",
+        &generation.map_or_else(|| "previous".to_string(), |value| value.to_string()),
+    );
+    Ok(Json(status))
+}
+
+async fn list_dlp_versions(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_admin(&state, &headers)?;
+    Ok(Json(state.dlp.versions_value()))
+}
+
+async fn simulate_dlp(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_admin(&state, &headers)?;
+    let Some(policy) = body
+        .get("policy")
+        .and_then(Value::as_str)
+        .filter(|policy| !policy.trim().is_empty())
+    else {
+        return Err(auth::json_error(
+            "policy is required",
+            StatusCode::BAD_REQUEST,
+        ));
+    };
+    let direction_name = body
+        .get("direction")
+        .and_then(Value::as_str)
+        .unwrap_or("input");
+    let direction = match direction_name {
+        "input" => DlpDirection::Input,
+        "output" => DlpDirection::Output,
+        other => {
+            return Err(auth::json_error(
+                &format!("unknown DLP direction '{other}' (expected input or output)"),
+                StatusCode::BAD_REQUEST,
+            ));
+        }
+    };
+    let Some(text) = body.get("text").and_then(Value::as_str) else {
+        return Err(auth::json_error(
+            "text is required",
+            StatusCode::BAD_REQUEST,
+        ));
+    };
+    let engine = state.dlp.snapshot();
+    let mut sanitized = text.to_string();
+    let outcome = engine
+        .inspect_text(policy, direction, "content", &mut sanitized)
+        .map_err(dlp_error_response)?;
+    let findings: Vec<Value> = outcome
+        .findings
+        .iter()
+        .map(|finding| {
+            json!({
+                "rule": finding.rule,
+                "severity": finding.severity.as_str(),
+                "field": finding.field,
+                "count": finding.count,
+            })
+        })
+        .collect();
+    let text = if outcome.is_blocked() {
+        Value::Null
+    } else {
+        Value::String(sanitized)
+    };
+    Ok(Json(json!({
+        "policy": policy,
+        "direction": direction_name,
+        "mode": engine.mode().as_str(),
+        "action": outcome.action.as_str(),
+        "changed": outcome.changed,
+        "findings": findings,
+        "text": text,
+    })))
 }
 
 async fn create_key(
@@ -2379,9 +2945,14 @@ mod integration_tests {
         let keys_file = unique_temp_path("miser_test_keys", "json");
         let usage_file = unique_temp_path("miser_test_usage", "jsonl");
         let audit_file = unique_temp_path("miser_test_audit", "jsonl");
+        let metrics = Arc::new(metrics::Metrics::new().unwrap());
+        let dlp = Arc::new(
+            DlpRuntime::new(config.dlp.clone(), Arc::clone(&metrics)).expect("dlp config compiles"),
+        );
         AppState {
+            config_path: None,
             classifier: create_classifier(config.classifier.clone()).unwrap(),
-            dlp: Arc::new(DlpEngine::compile(&config.dlp).expect("dlp config compiles")),
+            dlp,
             policy: PolicyEngine::new(config.clone()),
             provider: Provider::new(ProviderConfig {
                 base_url,
@@ -2394,7 +2965,7 @@ mod integration_tests {
             auth: Arc::new(auth::AuthManager::new(keys_file).expect("fresh test key store loads")),
             quotas: Arc::new(auth::QuotaEnforcer::new()),
             usage: Arc::new(usage::UsageLedger::new(usage_file)),
-            metrics: Arc::new(metrics::Metrics::new().unwrap()),
+            metrics,
             audit: Arc::new(auth::AuditLog::new(audit_file)),
             catalog: Arc::new(catalog::CatalogRouter::load_or_seed(&config)),
             semantic_cache: Arc::new(semantic_cache::SemanticCache::new(
@@ -2511,6 +3082,61 @@ mod integration_tests {
     impl Drop for MockUpstream {
         fn drop(&mut self) {
             self.handle.abort();
+        }
+    }
+
+    struct MockSentiel {
+        url: String,
+        events: Arc<tokio::sync::Mutex<Vec<(axum::http::HeaderMap, Value)>>>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockSentiel {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    async fn spawn_mock_sentiel(status: StatusCode) -> MockSentiel {
+        let events: Arc<tokio::sync::Mutex<Vec<(axum::http::HeaderMap, Value)>>> = Arc::default();
+        let capture = Arc::clone(&events);
+        let app = Router::new().route(
+            "/api/events",
+            post(
+                move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+                    let capture = Arc::clone(&capture);
+                    async move {
+                        capture.lock().await.push((headers, body));
+                        (status, Json(json!({"id": "mock-event"})))
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("localhost:0")
+            .await
+            .expect("bind mock sentiel");
+        let address = listener.local_addr().expect("sentiel addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        MockSentiel {
+            url: format!("http://{address}"),
+            events,
+            handle,
+        }
+    }
+
+    async fn wait_for_sentiel_event(sentiel: &MockSentiel) -> (axum::http::HeaderMap, Value) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(event) = sentiel.events.lock().await.first().cloned() {
+                return event;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no DLP event arrived at mock Sentiel within 3s"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
@@ -5452,6 +6078,26 @@ mod integration_tests {
         .unwrap()
     }
 
+    fn sse_chat_body(chunks: &[&str]) -> String {
+        let mut body = String::new();
+        for (index, content) in chunks.iter().enumerate() {
+            let frame = json!({
+                "id": "mock-chunk",
+                "object": "chat.completion.chunk",
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": content},
+                    "finish_reason": if index + 1 == chunks.len() { json!("stop") } else { Value::Null }
+                }]
+            });
+            body.push_str("data: ");
+            body.push_str(&serde_json::to_string(&frame).unwrap());
+            body.push_str("\n\n");
+        }
+        body.push_str("data: [DONE]\n\n");
+        body
+    }
+
     fn user_prompt(content: &str) -> Value {
         json!({"model": "auto", "messages": [{"role": "user", "content": content}]})
     }
@@ -5920,9 +6566,69 @@ mod integration_tests {
     }
 
     #[tokio::test]
-    async fn dlp_enforce_rejects_streaming_when_output_policy_is_active() {
-        let upstream =
-            spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
+    async fn dlp_enforce_redacts_streamed_output_across_chunks() {
+        let sse = sse_chat_body(&["contact alice@exa", "mple.com now"]);
+        let upstream = spawn_mock_upstream(
+            Duration::ZERO,
+            StatusCode::OK,
+            "text/event-stream",
+            Some(sse),
+        )
+        .await;
+        let state = test_state_with("admin-secret", upstream.base_url.clone(), |config| {
+            config.dlp = dlp_config(
+                "enforce",
+                "both",
+                json!({
+                    "both": {
+                        "direction": "both",
+                        "on_match": "redact",
+                        "rules": {"email": {"action": "redact", "severity": "medium"}}
+                    }
+                }),
+            );
+        });
+        let app = build_router(state);
+        let key = dlp_key(&app, "admin-secret", None).await;
+        let payload = json!({
+            "model": "auto",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        let (status, headers, bytes) = send_raw(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            Some(&key),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            response_header(&headers, "content-type"),
+            Some("text/event-stream")
+        );
+        assert_eq!(response_header(&headers, "x-miser-dlp"), Some("redacted"));
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            !text.contains("alice@example.com"),
+            "raw email leaked: {text}"
+        );
+        assert!(text.contains("[REDACTED:email]"), "{text}");
+        assert!(text.contains("[DONE]"), "{text}");
+        assert_eq!(upstream.requests().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dlp_enforce_blocks_streamed_output_before_headers() {
+        let sse = sse_chat_body(&["my ssn is 123-", "45-6789"]);
+        let upstream = spawn_mock_upstream(
+            Duration::ZERO,
+            StatusCode::OK,
+            "text/event-stream",
+            Some(sse),
+        )
+        .await;
         let state = test_state_with("admin-secret", upstream.base_url.clone(), |config| {
             config.dlp = dlp_config(
                 "enforce",
@@ -5943,6 +6649,95 @@ mod integration_tests {
             "stream": true,
             "messages": [{"role": "user", "content": "hello"}]
         });
+        let (status, headers, bytes) = send_raw(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            Some(&key),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(response_header(&headers, "x-miser-dlp"), Some("blocked"));
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("dlp_blocked_output"), "{text}");
+        assert!(!text.contains("123-45-6789"), "raw SSN leaked: {text}");
+        assert_eq!(upstream.requests().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dlp_monitor_stream_reports_tagged_without_altering() {
+        let sse = sse_chat_body(&["my ssn is 123-", "45-6789"]);
+        let upstream = spawn_mock_upstream(
+            Duration::ZERO,
+            StatusCode::OK,
+            "text/event-stream",
+            Some(sse.clone()),
+        )
+        .await;
+        let state = test_state_with("admin-secret", upstream.base_url.clone(), |config| {
+            config.dlp = dlp_config(
+                "monitor",
+                "both",
+                json!({
+                    "both": {
+                        "direction": "both",
+                        "on_match": "block",
+                        "rules": {"ssn": {"action": "block", "severity": "critical"}}
+                    }
+                }),
+            );
+        });
+        let app = build_router(state);
+        let key = dlp_key(&app, "admin-secret", None).await;
+        let payload = json!({
+            "model": "auto",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        let (status, headers, bytes) = send_raw(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            Some(&key),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response_header(&headers, "x-miser-dlp"), Some("tagged"));
+        assert_eq!(bytes, sse.as_bytes());
+        assert_eq!(upstream.requests().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dlp_malformed_sse_output_fails_closed() {
+        let upstream = spawn_mock_upstream(
+            Duration::ZERO,
+            StatusCode::OK,
+            "text/event-stream",
+            Some("data: not-json\n\n".to_string()),
+        )
+        .await;
+        let state = test_state_with("admin-secret", upstream.base_url.clone(), |config| {
+            config.dlp = dlp_config(
+                "enforce",
+                "both",
+                json!({
+                    "both": {
+                        "direction": "both",
+                        "on_match": "redact",
+                        "rules": {"email": {"action": "redact", "severity": "medium"}}
+                    }
+                }),
+            );
+        });
+        let app = build_router(state);
+        let key = dlp_key(&app, "admin-secret", None).await;
+        let payload = json!({
+            "model": "auto",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hello"}]
+        });
         let (status, _headers, bytes) = send_raw(
             app,
             "POST",
@@ -5951,10 +6746,9 @@ mod integration_tests {
             Some(payload),
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
         let text = String::from_utf8_lossy(&bytes);
-        assert!(text.contains("dlp_streaming_output_unsupported"), "{text}");
-        assert_eq!(upstream.requests().await.len(), 0);
+        assert!(text.contains("dlp_scan_failed"), "{text}");
     }
 
     #[tokio::test]
@@ -6029,5 +6823,438 @@ mod integration_tests {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         let (status_ok, body_ok) = create_dlp_key(&app, "admin-secret", Some("standard")).await;
         assert_eq!(status_ok, StatusCode::OK, "{body_ok}");
+    }
+
+    #[tokio::test]
+    async fn dlp_admin_hot_updates_policy_and_rolls_back() {
+        let upstream =
+            spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
+        let state = test_state_with("admin-secret", upstream.base_url.clone(), |config| {
+            config.dlp = dlp_config(
+                "enforce",
+                "standard",
+                json!({
+                    "standard": {
+                        "direction": "input",
+                        "on_match": "redact",
+                        "rules": {"email": {"action": "redact", "severity": "medium"}}
+                    }
+                }),
+            );
+        });
+        let app = build_router(state);
+        let key = dlp_key(&app, "admin-secret", None).await;
+        let email = concat!("alice", "@", "example.com");
+        let payload = user_prompt(&format!("mail {email}"));
+        let (status, headers, _) = send_raw(
+            app.clone(),
+            "POST",
+            "/v1/chat/completions",
+            Some(&key),
+            Some(payload.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response_header(&headers, "x-miser-dlp"), Some("redacted"));
+        assert_eq!(upstream.requests().await.len(), 1);
+
+        let (status, body) = send(
+            app.clone(),
+            "PUT",
+            "/admin/dlp/policies/strict",
+            Some("admin-secret"),
+            Some(json!({
+                "direction": "input",
+                "on_match": "block",
+                "rules": {"email": {"action": "block", "severity": "high"}}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["policies"]["strict"]["rules"]["email"]["action"],
+            "block"
+        );
+
+        let (status, body) = send(
+            app.clone(),
+            "PATCH",
+            "/admin/dlp",
+            Some("admin-secret"),
+            Some(json!({"default_policy": "strict"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["default_policy"], "strict");
+
+        let (status, headers, bytes) = send_raw(
+            app.clone(),
+            "POST",
+            "/v1/chat/completions",
+            Some(&key),
+            Some(payload.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(response_header(&headers, "x-miser-dlp"), Some("blocked"));
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("dlp_blocked"), "{text}");
+        assert_eq!(upstream.requests().await.len(), 1);
+
+        let (status, _) = send(
+            app.clone(),
+            "PUT",
+            "/admin/dlp/policies/broken",
+            Some("admin-secret"),
+            Some(json!({
+                "direction": "input",
+                "rules": {"x": {"pattern": "("}}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, config) =
+            send(app.clone(), "GET", "/admin/dlp", Some("admin-secret"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(config["policies"].get("broken").is_none());
+
+        let (status, versions) = send(
+            app.clone(),
+            "GET",
+            "/admin/dlp/versions",
+            Some("admin-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(versions["versions"].as_array().unwrap().len() >= 3);
+
+        let (status, rolled) = send(
+            app.clone(),
+            "POST",
+            "/admin/dlp/rollback",
+            Some("admin-secret"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{rolled}");
+        assert_eq!(rolled["default_policy"], "standard");
+        assert!(
+            rolled["policies"].get("strict").is_some(),
+            "rollback restores the previous policy set"
+        );
+
+        let (status, headers, _) = send_raw(
+            app.clone(),
+            "POST",
+            "/v1/chat/completions",
+            Some(&key),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response_header(&headers, "x-miser-dlp"), Some("redacted"));
+
+        let (status, _) = send(
+            app.clone(),
+            "DELETE",
+            "/admin/dlp/policies/standard",
+            Some("admin-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (status, audit) = send(
+            app.clone(),
+            "GET",
+            "/admin/audit/verify",
+            Some("admin-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(audit["valid"], true);
+    }
+
+    #[tokio::test]
+    async fn dlp_admin_replace_rejects_in_use_policy_and_simulates() {
+        let state = test_state_with("admin-secret", "http://localhost:9".to_string(), |config| {
+            config.dlp = dlp_config(
+                "enforce",
+                "standard",
+                json!({
+                    "standard": {
+                        "direction": "input",
+                        "on_match": "redact",
+                        "rules": {
+                            "email": {"action": "redact", "severity": "medium"},
+                            "ssn": {"action": "block", "severity": "critical"}
+                        }
+                    }
+                }),
+            );
+        });
+        let app = build_router(state);
+        let _key = dlp_key(&app, "admin-secret", Some("standard")).await;
+        let email = concat!("alice", "@", "example.com");
+
+        let (status, policy) = send(
+            app.clone(),
+            "GET",
+            "/admin/dlp/policies/standard",
+            Some("admin-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(policy["rules"]["email"]["action"], "redact");
+
+        let replacement = json!({
+            "mode": "enforce",
+            "default_policy": "other",
+            "max_scan_bytes": 1048576,
+            "policies": {
+                "other": {
+                    "direction": "input",
+                    "on_match": "redact",
+                    "rules": {"email": {"action": "redact"}}
+                }
+            }
+        });
+        let (status, body) = send(
+            app.clone(),
+            "PUT",
+            "/admin/dlp",
+            Some("admin-secret"),
+            Some(replacement),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (_, current) = send(app.clone(), "GET", "/admin/dlp", Some("admin-secret"), None).await;
+        assert!(current["policies"].get("standard").is_some());
+
+        let (status, simulated) = send(
+            app.clone(),
+            "POST",
+            "/admin/dlp/simulate",
+            Some("admin-secret"),
+            Some(json!({
+                "policy": "standard",
+                "direction": "input",
+                "text": format!("mail {email}")
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{simulated}");
+        assert_eq!(simulated["action"], "redact");
+        assert_eq!(simulated["findings"][0]["rule"], "email");
+        assert_eq!(simulated["text"], json!("mail [REDACTED:email]"));
+
+        let (status, blocked) = send(
+            app.clone(),
+            "POST",
+            "/admin/dlp/simulate",
+            Some("admin-secret"),
+            Some(json!({
+                "policy": "standard",
+                "direction": "input",
+                "text": "ssn 123-45-6789"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(blocked["action"], "block");
+        assert!(blocked["text"].is_null());
+
+        let (status, _) = send(
+            app.clone(),
+            "POST",
+            "/admin/dlp/simulate",
+            Some("admin-secret"),
+            Some(json!({
+                "policy": "standard",
+                "direction": "sideways",
+                "text": "hello"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn dlp_admin_endpoints_require_admin_key() {
+        let app = build_router(test_state("admin-secret"));
+        for (method, uri) in [
+            ("GET", "/admin/dlp"),
+            ("GET", "/admin/dlp/versions"),
+            ("POST", "/admin/dlp/rollback"),
+            ("POST", "/admin/dlp/reload"),
+        ] {
+            let body = if method == "POST" {
+                Some(json!({}))
+            } else {
+                None
+            };
+            let (status, _) = send(app.clone(), method, uri, None, body).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dlp_reloads_policies_from_config_file() {
+        let upstream =
+            spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
+        let config_path = unique_temp_path("miser_dlp_reload", "toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[classifier]
+mode = "heuristic"
+
+[provider]
+base_url = "http://localhost:9"
+api_key = "test"
+
+[tiers.trivial]
+model = "test/model"
+
+[dlp]
+mode = "monitor"
+default_policy = "standard"
+
+[dlp.policies.standard]
+direction = "input"
+on_match = "redact"
+
+[dlp.policies.standard.rules]
+email = { action = "redact", severity = "medium" }
+"#,
+        )
+        .expect("write reload config");
+        let mut state = test_state_with("admin-secret", upstream.base_url.clone(), |config| {
+            config.dlp = dlp_config(
+                "enforce",
+                "standard",
+                json!({
+                    "standard": {
+                        "direction": "input",
+                        "on_match": "redact",
+                        "rules": {"email": {"action": "block", "severity": "high"}}
+                    }
+                }),
+            );
+        });
+        state.config_path = Some(config_path.clone());
+        let app = build_router(state);
+        let key = dlp_key(&app, "admin-secret", None).await;
+        let email = concat!("alice", "@", "example.com");
+        let prompt = format!("mail {email}");
+
+        let (status, _headers, _bytes) = send_raw(
+            app.clone(),
+            "POST",
+            "/v1/chat/completions",
+            Some(&key),
+            Some(user_prompt(&prompt)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, reloaded) = send(
+            app.clone(),
+            "POST",
+            "/admin/dlp/reload",
+            Some("admin-secret"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reloaded}");
+        assert_eq!(reloaded["mode"], "monitor");
+
+        let (status, headers, _) = send_raw(
+            app.clone(),
+            "POST",
+            "/v1/chat/completions",
+            Some(&key),
+            Some(user_prompt(&prompt)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response_header(&headers, "x-miser-dlp"), Some("tagged"));
+        let requests = upstream.requests().await;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["messages"][0]["content"], prompt);
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[tokio::test]
+    async fn dlp_sentiel_receives_metadata_only_event() {
+        let sentiel = spawn_mock_sentiel(StatusCode::OK).await;
+        let sentiel_url = sentiel.url.clone();
+        let upstream =
+            spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
+        let state = test_state_with("admin-secret", upstream.base_url.clone(), move |config| {
+            config.dlp = dlp_config(
+                "enforce",
+                "standard",
+                json!({
+                    "standard": {
+                        "direction": "input",
+                        "on_match": "redact",
+                        "rules": {"email": {"action": "redact", "severity": "medium"}}
+                    }
+                }),
+            );
+            config.dlp.sentiel = serde_json::from_value(json!({
+                "enabled": true,
+                "url": sentiel_url,
+                "token_env": "SENTIEL_INGEST_TOKEN_UNSET_FOR_TEST",
+                "token": "ingest-secret",
+                "timeout_ms": 1000,
+                "queue_capacity": 16
+            }))
+            .expect("sentiel config parses");
+        });
+        let app = build_router(state);
+        let key = dlp_key(&app, "admin-secret", None).await;
+        let email = concat!("alice", "@", "example.com");
+        let (status, headers, _) = send_raw(
+            app.clone(),
+            "POST",
+            "/v1/chat/completions",
+            Some(&key),
+            Some(user_prompt(&format!("mail {email}"))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response_header(&headers, "x-miser-dlp"), Some("redacted"));
+        let request_id = response_header(&headers, "x-miser-request-id")
+            .expect("request id")
+            .to_string();
+
+        let (sentiel_headers, event) = wait_for_sentiel_event(&sentiel).await;
+        assert_eq!(
+            sentiel_headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer ingest-secret")
+        );
+        assert_eq!(event["source"], "miser");
+        assert_eq!(event["event_type"], "llm_cost");
+        assert_eq!(event["session_id"], request_id);
+        assert_eq!(event["severity"], "medium");
+        assert_eq!(event["data"]["kind"], "dlp_finding");
+        assert_eq!(event["data"]["phase"], "input");
+        assert_eq!(event["data"]["policy"], "standard");
+        assert_eq!(event["data"]["verdict"], "redacted");
+        assert_eq!(event["data"]["action"], "redact");
+        assert_eq!(event["data"]["findings"][0]["rule"], "email");
+        assert_eq!(event["data"]["findings"][0]["count"], 1);
+        assert!(
+            !event.to_string().contains(email),
+            "raw value leaked: {event}"
+        );
+        assert!(!event.to_string().contains("[REDACTED"));
     }
 }

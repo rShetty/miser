@@ -647,6 +647,94 @@ curl -X DELETE https://miser.rajeev.me/admin/keys/{key_id} \
 
 Keys are validated on every request using constant-time hash comparison. The raw key is returned only once at creation time.
 
+## Data-loss prevention (DLP)
+
+Miser enforces policy-based DLP inline, before prompts reach the classifier,
+cache, or upstream provider and before model output reaches the client. The
+engine lives in `crates/miser-dlp`; configuration is the `[dlp]` section of
+`config/miser.toml`.
+
+### Modes and actions
+
+- **Modes:** `off` (no-op), `monitor` (detect, report, never alter traffic),
+  `enforce` (apply rule actions).
+- **Actions:** `allow`, `tag`, `redact`, `block`; precedence is
+  `block > redact > tag > allow`.
+- **Built-in detectors:** `email`, `ssn`, `credit_card` (Luhn-validated),
+  `phone`, `api_key`, `aws_key`, `github_token`, `slack_token`,
+  `private_key`, `jwt`, and `entropy_secret` (32+ character high-entropy
+  credential heuristic).
+- **Per-key policies:** `dlp_policy` on an API key overrides the default
+  policy. Keys without one use `dlp.default_policy`.
+- **Allowlists:** a policy's `allowlist` is a list of regexes matched against
+  the full rule match; matching spans are ignored (for example a shared
+  support mailbox).
+- **Fail-closed limits:** content beyond `max_scan_bytes` returns
+  `413 dlp_scan_limit_exceeded`.
+
+### Streaming and output DLP
+
+Input scans run before cache lookup and classification. Output policies cover
+non-streaming responses, quality-escalated retries, cache hits, and streaming
+SSE responses. Because a secret can be split across SSE delta chunks, a
+streaming response under an output policy is buffered until the upstream
+finishes, scanned as reassembled content/tool-argument fields, and then
+replayed as sanitized SSE frames. A block returns `403 dlp_blocked_output`
+before any SSE bytes or success headers are sent; malformed upstream SSE fails
+closed with `502 dlp_scan_failed`. Streams under input-only policies keep
+pass-through streaming. Response header `x-miser-dlp` reports
+`clean|tagged|redacted|blocked`.
+
+### Hot policy management
+
+Policy changes take effect atomically without restarting the gateway. Every
+change records a generation (last 20 retained) in an append-only audit log,
+and requests snapshot one engine generation so input and output cannot mix
+policies. Admin endpoints require the admin bearer key:
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /admin/dlp` | Current mode, default policy, policies, Sentiel status, generation, config hash |
+| `PUT /admin/dlp` | Replace the full DLP config (validated atomically) |
+| `PATCH /admin/dlp` | Change `mode`, `default_policy`, or `max_scan_bytes` |
+| `GET/PUT/DELETE /admin/dlp/policies/{name}` | Read, upsert, or delete one policy |
+| `POST /admin/dlp/reload` | Reload `[dlp]` from the gateway's `--config` file |
+| `POST /admin/dlp/rollback` | Restore the previous generation (or `{"generation": N}`) |
+| `GET /admin/dlp/versions` | List retained generations |
+| `POST /admin/dlp/simulate` | Dry-run a policy on `{policy, direction, text}` |
+
+Invalid patterns, missing default policies, removing a policy referenced by an
+API key, and unparseable config files are rejected with `400`/`409` and leave
+the running engine unchanged. `GET /admin/dlp` never returns the Sentiel token.
+Sentiel sink settings are startup-only; reloading `[dlp]` replaces the
+enforcement engine and keeps the running sink.
+
+### Sentiel audit events
+
+Enable `[dlp.sentiel]` to asynchronously POST finding metadata to Sentiel's
+`POST /api/events` endpoint (source `miser`, event type `llm_cost`, data kind
+`dlp_finding`). Events contain request id, policy, phase, verdict, rule names,
+severity, field paths, and counts only — never matched values or redaction
+placeholders. Delivery uses a bounded queue (`queue_capacity`), bearer token
+from `token_env` (or startup-only `token` fallback), and one retry for 5xx or
+transport failures. Drops are counted as `miser_dlp_events_dropped_total` and
+never block or fail the request. Sentiel's own DLP scan sees only this metadata.
+
+### Offline simulator and end-to-end proof
+
+Dry-run a policy locally without a gateway:
+
+```bash
+cargo run -p miser-evals -- --dlp --dlp-mode enforce --config config/miser.toml \
+  --dlp-policy standard --dlp-direction input --dlp-text 'mail [EMAIL]'
+```
+
+The process-level harness `crates/miser-gateway/tests/dlp_e2e.rs` starts the real
+`miser-gateway` binary against a mock OpenAI upstream (including chunked SSE)
+and a mock Sentiel endpoint, then walks input block/redact, output redact,
+streaming redaction and block before headers, per-key strict policy, async
+metadata events, hot policy updates, and the admin simulator over real TCP.
+
 ## Deployment
 
 The included `Dockerfile` creates a non-root image. `deploy/miser.service` provides a hardened systemd unit. Copy `config/miser.toml` and a mode-600 environment file containing `OPENROUTER_API_KEY` to the server.

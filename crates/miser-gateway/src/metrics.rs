@@ -43,6 +43,14 @@ pub struct Metrics {
     pub dlp_blocked_total: IntCounter,
     /// Requests or responses redacted by a DLP policy.
     pub dlp_redactions_total: IntCounter,
+    /// DLP finding events successfully delivered to Sentiel.
+    pub dlp_events_sent_total: IntCounter,
+    /// DLP finding events Sentiel rejected or could not be sent to.
+    pub dlp_events_failed_total: IntCounter,
+    /// DLP finding events dropped because the Sentiel queue was full.
+    pub dlp_events_dropped_total: IntCounter,
+    /// Successful hot reloads of DLP policy configuration.
+    pub dlp_policy_reloads_total: IntCounter,
     /// Times a catalog tier's active model was swapped for the next
     /// candidate after repeated upstream failures.
     pub catalog_failovers_total: IntCounter,
@@ -104,6 +112,22 @@ impl Metrics {
             "miser_dlp_redactions_total",
             "Requests or responses redacted by a DLP policy.",
         )?;
+        let dlp_events_sent_total = IntCounter::new(
+            "miser_dlp_events_sent_total",
+            "DLP finding events delivered to Sentiel.",
+        )?;
+        let dlp_events_failed_total = IntCounter::new(
+            "miser_dlp_events_failed_total",
+            "DLP finding events Sentiel rejected or could not be sent to.",
+        )?;
+        let dlp_events_dropped_total = IntCounter::new(
+            "miser_dlp_events_dropped_total",
+            "DLP finding events dropped because the Sentiel queue was full.",
+        )?;
+        let dlp_policy_reloads_total = IntCounter::new(
+            "miser_dlp_policy_reloads_total",
+            "Successful hot reloads of DLP policy configuration.",
+        )?;
         let catalog_failovers_total = IntCounter::new(
             "miser_catalog_failovers_total",
             "Catalog tier active models swapped to the next candidate after repeated upstream failures.",
@@ -121,6 +145,10 @@ impl Metrics {
         registry.register(Box::new(dlp_findings_total.clone()))?;
         registry.register(Box::new(dlp_blocked_total.clone()))?;
         registry.register(Box::new(dlp_redactions_total.clone()))?;
+        registry.register(Box::new(dlp_events_sent_total.clone()))?;
+        registry.register(Box::new(dlp_events_failed_total.clone()))?;
+        registry.register(Box::new(dlp_events_dropped_total.clone()))?;
+        registry.register(Box::new(dlp_policy_reloads_total.clone()))?;
         registry.register(Box::new(catalog_failovers_total.clone()))?;
 
         Ok(Self {
@@ -138,6 +166,10 @@ impl Metrics {
             dlp_findings_total,
             dlp_blocked_total,
             dlp_redactions_total,
+            dlp_events_sent_total,
+            dlp_events_failed_total,
+            dlp_events_dropped_total,
+            dlp_policy_reloads_total,
         })
     }
 

@@ -594,6 +594,16 @@ pub enum DlpMode {
     Enforce,
 }
 
+impl DlpMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DlpMode::Off => "off",
+            DlpMode::Monitor => "monitor",
+            DlpMode::Enforce => "enforce",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum DlpDirection {
@@ -611,6 +621,26 @@ pub enum DlpAction {
     Tag,
     Redact,
     Block,
+}
+
+impl DlpAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DlpAction::Allow => "allow",
+            DlpAction::Tag => "tag",
+            DlpAction::Redact => "redact",
+            DlpAction::Block => "block",
+        }
+    }
+
+    pub fn rank(self) -> u8 {
+        match self {
+            DlpAction::Allow => 0,
+            DlpAction::Tag => 1,
+            DlpAction::Redact => 2,
+            DlpAction::Block => 3,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -631,6 +661,18 @@ fn default_dlp_severity() -> DlpSeverity {
     DlpSeverity::Medium
 }
 
+fn default_sentiel_token_env() -> String {
+    "SENTIEL_INGEST_TOKEN".to_string()
+}
+
+fn default_sentiel_timeout_ms() -> u64 {
+    2_000
+}
+
+fn default_sentiel_queue_capacity() -> usize {
+    1_024
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct DlpConfig {
@@ -638,6 +680,10 @@ pub struct DlpConfig {
     pub default_policy: String,
     pub max_scan_bytes: usize,
     pub policies: BTreeMap<String, DlpPolicyConfig>,
+    /// Optional asynchronous audit sink for DLP findings. Sentiel is the
+    /// compliance store; findings are emitted as metadata only (rule names,
+    /// counts, field paths), never raw matched values.
+    pub sentiel: DlpSentielConfig,
 }
 
 impl Default for DlpConfig {
@@ -647,6 +693,37 @@ impl Default for DlpConfig {
             default_policy: String::new(),
             max_scan_bytes: default_dlp_max_scan_bytes(),
             policies: BTreeMap::new(),
+            sentiel: DlpSentielConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DlpSentielConfig {
+    pub enabled: bool,
+    /// Sentiel base URL, or the full `/api/events` URL.
+    pub url: String,
+    pub token_env: String,
+    /// Literal fallback when `token_env` is unset/empty. Admin responses mask
+    /// this value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(default = "default_sentiel_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_sentiel_queue_capacity")]
+    pub queue_capacity: usize,
+}
+
+impl Default for DlpSentielConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: String::new(),
+            token_env: default_sentiel_token_env(),
+            token: None,
+            timeout_ms: default_sentiel_timeout_ms(),
+            queue_capacity: default_sentiel_queue_capacity(),
         }
     }
 }
@@ -657,6 +734,11 @@ pub struct DlpPolicyConfig {
     pub direction: DlpDirection,
     pub on_match: DlpAction,
     pub rules: BTreeMap<String, DlpRuleConfig>,
+    /// Regex patterns matched against a complete rule match. A match whose
+    /// text matches any allowlist pattern is ignored (suppresses known
+    /// false positives such as a shared support mailbox).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowlist: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -679,6 +761,17 @@ impl Default for DlpRuleConfig {
             severity: default_dlp_severity(),
             pattern: None,
             validate: None,
+        }
+    }
+}
+
+impl DlpSeverity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DlpSeverity::Low => "low",
+            DlpSeverity::Medium => "medium",
+            DlpSeverity::High => "high",
+            DlpSeverity::Critical => "critical",
         }
     }
 }
