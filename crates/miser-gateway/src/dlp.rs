@@ -6,6 +6,7 @@
 //! generation history for rollback and never re-send the Sentiel token.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -350,6 +351,42 @@ fn unix_now() -> u64 {
 struct DlpEventSink {
     tx: mpsc::Sender<Value>,
     metrics: Arc<Metrics>,
+    drops: Arc<AtomicU64>,
+    drop_alert_threshold: u64,
+}
+
+fn append_spool(path: &str, event: &Value) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let line = serde_json::to_string(event).map_err(std::io::Error::other)?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    writeln!(file, "{line}")
+}
+
+/// Read and clear the JSONL spool at startup. Malformed lines are skipped;
+/// the spool only ever contains metadata-only finding events.
+fn take_spool(path: Option<&str>) -> Vec<Value> {
+    let Some(path) = path else {
+        return Vec::new();
+    };
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let events = content
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect::<Vec<_>>();
+    if !events.is_empty() {
+        let _ = std::fs::write(path, "");
+    }
+    events
 }
 
 impl DlpEventSink {
@@ -374,10 +411,22 @@ impl DlpEventSink {
             .map_err(|_| "dlp.sentiel requires a Tokio runtime".to_string())?;
         let (tx, mut rx) = mpsc::channel::<Value>(capacity);
         let worker_metrics = Arc::clone(&metrics);
+        let max_attempts = config.max_attempts.max(1);
+        let retry_backoff = Duration::from_millis(config.retry_backoff_ms.max(1));
+        let spool_path = config.spool_path.clone();
+        let mut pending: VecDeque<Value> = take_spool(spool_path.as_deref()).into();
         tokio::spawn(async move {
-            while let Some(event) = rx.recv().await {
+            loop {
+                let event = if let Some(event) = pending.pop_front() {
+                    event
+                } else {
+                    match rx.recv().await {
+                        Some(event) => event,
+                        None => break,
+                    }
+                };
                 let mut delivered = false;
-                for attempt in 0..2 {
+                for attempt in 0..max_attempts {
                     let mut request = client.post(&endpoint).json(&event);
                     if let Some(token) = token.as_deref() {
                         request = request.bearer_auth(token);
@@ -388,8 +437,11 @@ impl DlpEventSink {
                             delivered = true;
                             break;
                         }
-                        Ok(response) if attempt == 0 && response.status().is_server_error() => {
-                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        Ok(response)
+                            if attempt + 1 < max_attempts
+                                && response.status().is_server_error() =>
+                        {
+                            tokio::time::sleep(retry_backoff).await;
                         }
                         Ok(response) => {
                             tracing::warn!(
@@ -398,12 +450,12 @@ impl DlpEventSink {
                             );
                             break;
                         }
-                        Err(error) if attempt == 0 => {
+                        Err(error) if attempt + 1 < max_attempts => {
                             tracing::warn!(
                                 error = %error,
-                                "Sentiel DLP event delivery failed; retrying once"
+                                "Sentiel DLP event delivery failed; retrying"
                             );
-                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            tokio::time::sleep(retry_backoff).await;
                         }
                         Err(error) => {
                             tracing::warn!(
@@ -415,10 +467,23 @@ impl DlpEventSink {
                 }
                 if !delivered {
                     worker_metrics.dlp_events_failed_total.inc();
+                    if let Some(path) = &spool_path {
+                        if let Err(error) = append_spool(path, &event) {
+                            tracing::warn!(
+                                error = %error,
+                                "failed to spool undelivered Sentiel DLP event"
+                            );
+                        }
+                    }
                 }
             }
         });
-        Ok(Self { tx, metrics })
+        Ok(Self {
+            tx,
+            metrics,
+            drops: Arc::new(AtomicU64::new(0)),
+            drop_alert_threshold: config.drop_alert_threshold,
+        })
     }
 
     fn try_send(&self, event: Value) {
@@ -427,7 +492,18 @@ impl DlpEventSink {
             Ok(()) => {}
             Err(TrySendError::Full(_)) | Err(TrySendError::Closed(_)) => {
                 self.metrics.dlp_events_dropped_total.inc();
-                tracing::warn!("Sentiel DLP event queue is full or closed; dropping finding event");
+                let dropped = self.drops.fetch_add(1, Ordering::Relaxed) + 1;
+                let threshold = self.drop_alert_threshold;
+                if threshold > 0 && dropped % threshold == 0 {
+                    tracing::error!(
+                        dropped,
+                        "Sentiel DLP event queue is full or closed; dropping finding events"
+                    );
+                } else {
+                    tracing::warn!(
+                        "Sentiel DLP event queue is full or closed; dropping finding event"
+                    );
+                }
             }
         }
     }
@@ -496,6 +572,7 @@ mod tests {
             token: Some("literal-fallback".to_string()),
             timeout_ms: 1_000,
             queue_capacity: 4,
+            ..DlpSentielConfig::default()
         };
         assert_eq!(
             resolve_sentiel_token(&config).unwrap().as_deref(),
@@ -503,6 +580,46 @@ mod tests {
         );
         let _ = std::fs::remove_file(&path);
         assert!(resolve_sentiel_token(&config).is_err());
+    }
+
+    #[test]
+    fn spool_round_trips_metadata_events_and_clears_file() {
+        let path = std::env::temp_dir().join(format!(
+            "miser_sentiel_spool_{}.jsonl",
+            std::process::id()
+        ));
+        let path_text = path.to_string_lossy().into_owned();
+        let event = json!({"source": "miser", "data": {"kind": "dlp_finding"}});
+        append_spool(&path_text, &event).unwrap();
+        append_spool(&path_text, &event).unwrap();
+        let events = take_spool(Some(&path_text));
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|item| item == &event));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn queue_full_increments_drop_metric_and_alerts_at_threshold() {
+        let metrics = metrics();
+        let config = DlpSentielConfig {
+            enabled: true,
+            url: "http://localhost:1".to_string(),
+            token_env: "MISER_TEST_SENTIEL_ENV_UNSET".to_string(),
+            token_file: None,
+            token: None,
+            timeout_ms: 50,
+            queue_capacity: 1,
+            max_attempts: 1,
+            retry_backoff_ms: 1,
+            spool_path: None,
+            drop_alert_threshold: 5,
+        };
+        let sink = DlpEventSink::new(&config, Arc::clone(&metrics)).unwrap();
+        for _ in 0..100 {
+            sink.try_send(json!({"source": "miser"}));
+        }
+        assert!(metrics.dlp_events_dropped_total.get() >= 50);
     }
 
     #[test]

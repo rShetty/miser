@@ -673,6 +673,18 @@ fn default_sentiel_queue_capacity() -> usize {
     1_024
 }
 
+fn default_sentiel_max_attempts() -> u32 {
+    2
+}
+
+fn default_sentiel_retry_backoff_ms() -> u64 {
+    100
+}
+
+fn default_sentiel_drop_alert_threshold() -> u64 {
+    100
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct DlpConfig {
@@ -722,6 +734,19 @@ pub struct DlpSentielConfig {
     pub timeout_ms: u64,
     #[serde(default = "default_sentiel_queue_capacity")]
     pub queue_capacity: usize,
+    /// Delivery attempts per event (including the first) before spooling/failing.
+    #[serde(default = "default_sentiel_max_attempts")]
+    pub max_attempts: u32,
+    /// Delay before retrying a failed delivery.
+    #[serde(default = "default_sentiel_retry_backoff_ms")]
+    pub retry_backoff_ms: u64,
+    /// Optional JSONL disk spool for events that fail all delivery attempts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spool_path: Option<String>,
+    /// Log a drop alert every N dropped events (0 disables the log alert;
+    /// metric `miser_dlp_events_dropped_total` always increments).
+    #[serde(default = "default_sentiel_drop_alert_threshold")]
+    pub drop_alert_threshold: u64,
 }
 
 impl Default for DlpSentielConfig {
@@ -734,6 +759,10 @@ impl Default for DlpSentielConfig {
             token: None,
             timeout_ms: default_sentiel_timeout_ms(),
             queue_capacity: default_sentiel_queue_capacity(),
+            max_attempts: default_sentiel_max_attempts(),
+            retry_backoff_ms: default_sentiel_retry_backoff_ms(),
+            spool_path: None,
+            drop_alert_threshold: default_sentiel_drop_alert_threshold(),
         }
     }
 }

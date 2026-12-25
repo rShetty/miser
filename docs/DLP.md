@@ -339,6 +339,10 @@ token_env = "SENTIEL_INGEST_TOKEN"
 # token_file = "/run/secrets/sentiel_token"  # mode-600 secret-file reference
 timeout_ms = 2000
 queue_capacity = 1024
+max_attempts = 2              # attempts per event before spool/fail
+retry_backoff_ms = 100        # delay between attempts
+# spool_path = "/var/lib/miser/dlp-sentiel-spool.jsonl"  # retry on startup
+drop_alert_threshold = 100    # error-log every N dropped events (0 disables)
 # token = "..."               # optional startup-only literal fallback (masked in admin responses)
 ```
 
@@ -531,18 +535,27 @@ own DLP scanner sees only this metadata.
 - Background worker with a bounded queue (`queue_capacity`, default 1024).
 - Non-blocking `try_send` from the request path; full/closed queue increments
   `miser_dlp_events_dropped_total` and logs a warning, never fails the request.
+  Every `drop_alert_threshold` drops (default 100; 0 disables) also emits an
+  error-level log for alerting.
+- Failed deliveries use configurable attempts (`max_attempts`, default 2) and
+  backoff (`retry_backoff_ms`, default 100 ms). Events that still fail are
+  appended as JSONL to the optional `spool_path` (metadata only, never raw
+  values); the spool is replayed on the next startup. Without `spool_path`,
+  events are counted as failed and dropped.
 - Bearer token resolved from `token_env` (default `SENTIEL_INGEST_TOKEN`),
   then startup-only `token_file` (read and trimmed at startup; unreadable files
   fail startup), then startup-only literal `token` as fallback. Prefer env vars
   or `token_file` over storing a literal token in the config file.
-- One retry after 100 ms for 5xx responses or transport errors. Final failure
-  increments `miser_dlp_events_failed_total`; success increments
-  `miser_dlp_events_sent_total`.
+- Retries cover 5xx responses and transport errors; final failure increments
+  `miser_dlp_events_failed_total` (and spools when configured); success
+  increments `miser_dlp_events_sent_total`.
 - Sentiel events are emitted for monitor and enforce findings (input and
   output, including cache-hit scans), never in off mode.
 - Sentiel sink settings are startup-only; admin reloads preserve the running
   sink. Missing token is allowed for local/debug Sentiel deployments without
   auth.
+- Queue-full behavior is covered by a unit test asserting
+  `miser_dlp_events_dropped_total`; spool append/read/clear is unit-tested.
 
 ### Enabling Sentiel locally
 
