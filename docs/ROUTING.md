@@ -193,4 +193,25 @@ price_in = 0.042        # USD per 1M input tokens
 price_out = 0.0
 ```
 
-Tune the thresholds against real traffic before enabling either in production.
+### Tuning and rollout
+
+Keep both stages off in the shipped config. Tune on an approved, labelled
+sample and use a separate held-out set for the promotion decision. Pin the Jev
+model version for both baseline and candidate runs; rerun the comparison when
+changing models, prompts, or thresholds.
+
+1. **Start with the security screen in `tag`.** Use a small canary for a week,
+   then label a sample from across the `security_risk` range. Keep unscored
+   requests separate from low-risk ones. Pick a threshold from the false
+   positives and false negatives, not from the raw score histogram alone.
+   Measure added spend on Jev calls and do not retain raw prompts for tuning.
+2. **Tune the cascade separately.** Start with a low `verify_below` and replay
+   the same labelled requests with and without the cascade using `miser-evals
+   --config`. Compare `under_routing`, `exact_accuracy`, `cascaded_rate`, and
+   `latency_p95_ms`. Increase `verify_below` only while under-routing improves
+   without dropping accuracy or exceeding the agreed canary cost and latency
+   budgets. Count unavailable and inconclusive verifications separately.
+3. **Promote one change at a time.** Move from `tag` to `escalate` only after
+   reviewing false positives. Do not enable `refuse` without a separate review
+   of the false-refusal rate on benign traffic and a tested rollback. If quality
+   regresses, disable the stage you changed and restore the baseline config.
