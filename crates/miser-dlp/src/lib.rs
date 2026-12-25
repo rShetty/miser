@@ -620,6 +620,11 @@ fn visit_response_fields(body: &mut Value, visit: &mut dyn FnMut(&str, &mut Stri
                 if let Some(Value::String(text)) = message.get_mut("content") {
                     visit(&format!("choices[{index}].message.content"), text);
                 }
+                for field in ["reasoning", "reasoning_content", "refusal"] {
+                    if let Some(Value::String(text)) = message.get_mut(field) {
+                        visit(&format!("choices[{index}].message.{field}"), text);
+                    }
+                }
                 if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
                     for (call_index, call) in calls.iter_mut().enumerate() {
                         if let Some(Value::String(arguments)) =
@@ -866,6 +871,47 @@ mod tests {
             body["messages"][0]["content"],
             "key [REDACTED:entropy_secret]"
         );
+    }
+
+    #[test]
+    fn scans_reasoning_content_and_refusal_in_non_streaming_responses() {
+        let engine = engine(
+            DlpMode::Enforce,
+            policy(
+                DlpDirection::Output,
+                json!({"email": {"action": "redact", "severity": "medium"}}),
+            ),
+        );
+        let email = ["alice", "@", "example.com"].concat();
+        let mut body = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "ok",
+                    "reasoning_content": format!("thinking about {email}"),
+                    "refusal": format!("cannot share {email}")
+                }
+            }]
+        });
+        let outcome = engine.inspect_response("standard", &mut body).unwrap();
+        assert!(outcome.changed);
+        assert_eq!(body["choices"][0]["message"]["content"], "ok");
+        assert_eq!(
+            body["choices"][0]["message"]["reasoning_content"],
+            "thinking about [REDACTED:email]"
+        );
+        assert_eq!(
+            body["choices"][0]["message"]["refusal"],
+            "cannot share [REDACTED:email]"
+        );
+        assert!(outcome
+            .findings
+            .iter()
+            .any(|finding| finding.field == "choices[0].message.reasoning_content"));
+        assert!(outcome
+            .findings
+            .iter()
+            .any(|finding| finding.field == "choices[0].message.refusal"));
     }
 
     #[test]
