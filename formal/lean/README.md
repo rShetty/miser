@@ -1,8 +1,9 @@
 # Lean 4 formal model: DLP policy and redaction
 
 This directory contains a Lean 4 model of Miser's DLP evaluation semantics and
-the redaction span algorithm. It is built in CI by
-`.github/workflows/lean.yml` with `lake build` (no Mathlib dependency).
+the redaction span algorithm. It has no Mathlib dependency and builds with
+`lake build`; CI can run the same command via `leanprover/lean-action` using
+`lean-toolchain` in this directory.
 
 ## Model
 
@@ -55,3 +56,5 @@ the redaction span algorithm. It is built in CI by
 # with elan/lean installed
 cd formal/lean && lake build
 ```
+
+The pinned toolchain is `leanprover/lean4:v4.37.1` (`lean-toolchain`).
