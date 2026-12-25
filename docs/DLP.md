@@ -1,0 +1,772 @@
+# Data-Loss Prevention (DLP)
+
+This document is the exhaustive reference for Miser's inline DLP subsystem:
+what is scanned, how decisions are made, configuration, admin APIs, Sentiel
+integration, streaming behavior, observability, testing, formal verification,
+and operational guidance.
+
+DLP Phase 1 (PR #96) introduced the engine and gateway integration. This
+document covers Phase 2 (PR #98), Phase 3 (PR #99), and the Lean 4 formal
+verification pass that found and fixed three edge-case defects.
+
+---
+
+## 1. Goals and non-goals
+
+**Goals**
+
+- Stop sensitive prompts from reaching the classifier, cache, or upstream
+  provider before a request is made.
+- Stop sensitive model output from reaching the client, including output split
+  across SSE delta chunks or tool-call argument fragments.
+- Prevent sensitive values from being written to the response cache, logs,
+  metrics, error bodies, or audit events.
+- Work without new runtime services: enforcement is inline in the gateway.
+  Sentiel is an optional asynchronous audit sink.
+
+**Non-goals in the current implementation**
+
+- ML-based classification or semantic PII models. Detection is regex plus
+  validators (`luhn`, `entropy`).
+- Binary / non-text payload scanning. Only JSON string fields listed in §4 are
+  scanned.
+- Streaming output at zero added latency. Output DLP on streams buffers until
+  the upstream finishes; see §5 for the tradeoff.
+- Hot-reloading the Sentiel sink endpoint/token. Sentiel settings are
+  startup-only; hot reload replaces the enforcement engine.
+- A DLP policy authoring UI or Sentiel distributed policy store.
+
+---
+
+## 2. Request lifecycle
+
+```
+HTTP request
+  │
+  ├─ auth key → resolve DLP policy (key.dlp_policy or dlp.default_policy)
+  ├─ snapshot DLP engine generation for the whole request
+  ├─ quota / request validation
+  │
+  ├─ INPUT DLP scan  (before cache lookup, classification, upstream)
+  │     block   → 403 dlp_blocked (no cache/classifier/upstream calls)
+  │     redact  → mutate request, continue
+  │     tag/allow → continue logged/tagged
+  │     findings → metrics + structured log (rule counts only) + Sentiel event
+  │
+  ├─ exact/semantic cache lookup
+  │     hit → OUTPUT DLP scan of cached body (sanitized cache only)
+  │
+  ├─ classifier / routing / provider forward
+  │
+  ├─ OUTPUT DLP scan (non-streaming JSON)
+  │     block → 403 dlp_blocked_output
+  │     redact → mutate response, cache only the sanitized body
+  │     findings → metrics + Sentiel event
+  │
+  ├─ OUTPUT DLP scan (streaming SSE under output policy)
+  │     buffer upstream → reassemble logical fields → scan
+  │     block → 403 dlp_blocked_output before headers/SSE bytes
+  │     redact/tag → replay sanitized SSE frames
+  │
+  └─ response (`x-miser-dlp` header when DLP is enabled)
+```
+
+The engine snapshot is taken once per request, so a concurrent admin policy
+reload cannot mix input and output policy generations.
+
+---
+
+## 3. Modes, actions, verdicts
+
+### Modes (`[dlp].mode`)
+
+| Mode | Scan | Mutate | Block | Findings/counts/events | `x-miser-dlp` |
+|---|---|---|---|---|---|
+| `off` | no | no | no | no | absent |
+| `monitor` | yes | no | no | yes (action reported as `tag`) | `tagged` when findings, else `clean` |
+| `enforce` | yes | per rule action | per rule action | yes | per verdict below |
+
+### Rule actions
+
+Precedence is total and deterministic: **`block` > `redact` > `tag` > `allow`**.
+The overall action for a field is the highest-ranked matched rule action (in
+`monitor` mode every matched rule reports `tag`, regardless of its configured
+action).
+
+- `allow`: content is unchanged. The match is still a finding; because
+  findings exist, the gateway verdict is `tagged` and an event is emitted. Use
+  a policy `allowlist` (not a rule with action `allow`) when a match must be
+  suppressed completely.
+- `tag`: content unchanged, finding reported, verdict `tagged`.
+- `redact`: matched spans are replaced with `[REDACTED:<rule-name>]`. Only
+  possible in `enforce` mode. Overlapping redact spans are merged into their
+  union, labeled with the first rule in the sorted overlap.
+- `block`: request/response rejected. Only possible in `enforce` mode.
+
+### `x-miser-dlp` verdict header
+
+`clean`, `tagged`, `redacted`, or `blocked`. The header is omitted when DLP is
+`off` at request snapshot time. Blocked responses always carry `blocked`.
+
+### Scanning order and limits
+
+- `max_scan_bytes` (default 1,048,576) counts bytes of scanned field text per
+  request/response. Exceeding it returns `413 dlp_scan_limit_exceeded`
+  (fail-closed).
+- `direction` per policy: `input`, `output`, or `both`.
+- A policy with no rules (or rules with no matching detector) is a no-op.
+
+---
+
+## 4. What gets scanned
+
+### Input (`direction = input | both`)
+
+- `messages[*].content` when it is a JSON string
+- `messages[*].content[*].text` for content parts whose `type == "text"`
+- `messages[*].tool_calls[*].function.arguments`
+- `tools[*].function.description`
+- all string values under `tools[*].function.parameters`
+- assistant/tool messages are included because they are in `messages`
+
+### Non-streaming output (`direction = output | both`)
+
+- `choices[*].message.content`
+- `choices[*].message.tool_calls[*].function.arguments`
+- `choices[*].text` (legacy completions)
+
+### Streaming output (`direction = output | both`, SSE)
+
+The scanner reassembles these logical groups across all SSE delta chunks
+before applying rules:
+
+- `choices[*].delta.content`
+- `choices[*].delta.reasoning`, `choices[*].delta.reasoning_content`,
+  `choices[*].delta.refusal`
+- `choices[*].delta.tool_calls[*].function.arguments` (grouped by tool call
+  `index`, falling back to array position)
+
+`choices` without a `delta` (usage frames, `data: [DONE]`, SSE comments) pass
+through untouched.
+
+### Known coverage boundaries
+
+- `developer`/`system` message content is part of `messages[*].content`, so it
+  is scanned like user content.
+- Tool result content stored in message content is scanned; arbitrary unknown
+  JSON extension fields are not walked except under tool parameters.
+- Streaming `function.name` and non-streaming tool names are not rewritten;
+  rewriting a function name would break client tool dispatch. Arguments and
+  content are scanned.
+- Non-streaming reasoning fields are not currently part of the response walker;
+  streaming reasoning deltas are scanned.
+- No binary/base64 decoding is performed on image/audio parts.
+
+---
+
+## 5. Streaming output DLP semantics
+
+Under an output-capable policy and `stream: true`, the gateway **buffers the
+upstream SSE response until the upstream finishes**. This is intentional:
+
+1. A secret can be split across arbitrary delta chunks, so scanning each chunk
+   independently leaks it. The scanner concatenates chunks per logical field
+   before matching.
+2. A block cannot retract bytes already sent. Buffering lets the gateway return
+   `403 dlp_blocked_output` before sending success headers or SSE bytes.
+3. The verdict header (`redacted`/`tagged`/`blocked`) is known before headers
+   are sent.
+
+After scanning:
+
+- If no redaction occurred, the original body bytes are returned unchanged.
+- If redaction occurred, modified SSE frames are rebuilt. For each redacted
+  logical field, the full sanitized text is written into the **first** chunk
+  carrying that field and later fragments for that field are emptied. Clients
+  that concatenate deltas observe exactly the sanitized text.
+- If a block rule matched any field, the body is discarded (never returned)
+  and the gateway responds `403 dlp_blocked_output` as JSON.
+- Malformed JSON inside an SSE `data:` frame (other than `[DONE]`) fails closed
+  with `502 dlp_scan_failed`. Non-`text/event-stream` success bodies answered
+  through the streaming branch are scanned as JSON; malformed JSON fails
+  closed as well.
+- Input-only policies keep true pass-through streaming (the SSE response is
+  relayed as it arrives; input was already scanned before upstream).
+- Monitor mode still buffers under an output policy so it can report findings
+  and set `x-miser-dlp: tagged`; it returns the original bytes unchanged.
+- Output DLP on streams is not cached.
+
+### Tradeoff
+
+Buffering adds latency equal to upstream generation time for responses under
+an output policy. This is the leak-proof choice for arbitrary regex patterns,
+which have no bounded match length. A future mode could release bytes
+incrementally only when all output rules are proven bounded.
+
+---
+
+## 6. Detectors
+
+Built-in detector names mirror Sentiel's default pattern names for dashboard
+correlation, plus Miser's `entropy_secret`.
+
+| Detector | Summary | Validator |
+|---|---|---|
+| `email` | email addresses | none |
+| `ssn` | US SSN pattern | none |
+| `credit_card` | card-number pattern | `luhn` (auto when built-in pattern used) |
+| `phone` | phone-number pattern | none |
+| `api_key` | labeled API key/token/secret/password assignment | none |
+| `aws_key` | AWS access key id | none |
+| `github_token` | `ghp_`/`gho_`/... style tokens | none |
+| `slack_token` | Slack token pattern | none |
+| `private_key` | PEM private-key header | none |
+| `jwt` | JWS compact serialization | none |
+| `entropy_secret` | generic 32+ char base64/url-safe/hex candidate | `entropy` (auto when built-in pattern used) |
+
+Rules may override `pattern` and `validate`. `validate` accepts `luhn` or
+`entropy`; an unknown validator is a config error. A custom rule name must
+provide `pattern` unless it shares a built-in name. Supplying a custom
+`pattern` disables the automatic validator unless `validate` is explicit.
+
+### Luhn validation
+
+Credit-card candidates are accepted only if the digits pass the Luhn check.
+Non-Luhn-valid card-like numbers produce no finding.
+
+### Entropy validation (`entropy_secret`)
+
+Candidates are 32+ characters from `[A-Za-z0-9+/=_-]`. They are accepted only
+when:
+
+- they include at least one digit and at least two character classes;
+- all-hex candidates have Shannon entropy ≥ 3.5 bits; otherwise candidates
+  need at least three character classes and entropy ≥ 4.0 bits.
+
+This accepts random base64/hex credentials while rejecting long lowercase
+identifiers, repeated characters, and prose-like tokens.
+
+### Regular expressions
+
+Patterns are compiled with Rust's `regex` crate (linear-time engine, no
+backtracking). Invalid patterns fail config validation at startup or at admin
+update time. Zero-length matches are ignored so patterns like `a*` or `""`
+cannot insert placeholders everywhere.
+
+### Allowlists
+
+A policy may define `allowlist` (array of regex strings). A rule match is
+suppressed **only when an allowlist regex fully matches the matched text**
+(`find` starts at 0 and ends at the match length). Substring matches do not
+allowlist a span. Allowlisted matches are removed before finding counts,
+verdict calculation, redaction, metrics, and Sentiel events.
+
+Example: `allowlist = ["^support@example\\.com$"]` suppresses that mailbox but
+still redacts other addresses and does not suppress
+`notsupport@example.com`. An unanchored pattern
+`support@example\\.com` also requires a full-span match.
+
+### Overlapping matches
+
+Redact spans from all matching rules are sorted and overlapping spans are
+merged into their union before placeholders are emitted. This prevents a later
+overlapping match from leaking its non-overlapping tail. Adjacent
+(non-overlapping) spans remain separate placeholders.
+
+---
+
+## 7. Configuration
+
+`[dlp]` in `config/miser.toml` (or the file passed with `--config`):
+
+```toml
+[dlp]
+mode = "off"                  # off | monitor | enforce
+default_policy = "standard"
+max_scan_bytes = 1048576
+
+[dlp.policies.standard]
+direction = "both"            # input | output | both
+on_match = "redact"           # fallback action for rules without action
+allowlist = ["^support@example\\.com$"]  # optional, full-match regexes
+
+[dlp.policies.standard.rules]
+email = { action = "redact", severity = "medium" }
+ssn = { action = "block", severity = "critical" }
+api_key = { action = "block", severity = "high" }
+credit_card = { action = "redact", severity = "critical", validate = "luhn" }
+phone = { action = "tag", severity = "low" }
+custom_code = { action = "block", severity = "high", pattern = "PROJ-[0-9]{6}" }
+entropy_secret = { action = "block", severity = "high" }
+
+[dlp.sentiel]
+enabled = false
+url = "http://localhost:8585" # base URL, or full /api/events URL
+token_env = "SENTIEL_INGEST_TOKEN"
+timeout_ms = 2000
+queue_capacity = 1024
+# token = "..."               # optional startup-only literal fallback (masked in admin responses)
+```
+
+Field reference:
+
+- `mode`: `off` by default (safe rollout default).
+- `default_policy`: required when mode is not `off` and when `mode = off`? The
+  engine compiles policies; a missing default is rejected when enforcing.
+- `max_scan_bytes`: per-request/response scan cap; `0` rejected by admin PATCH.
+- `policies.<name>`: `direction`, `on_match`, `rules`, optional `allowlist`.
+- `rules.<name>`: optional `action`, `severity` (default `medium`), optional
+  `pattern`, optional `validate`; unknown rule with no pattern is rejected.
+- `sentiel`: see §9. Sink configuration is startup-only; admin reloads keep
+  the running sink.
+
+Startup validation (`validate.rs`) compiles the engine so bad patterns,
+allowlist regexes, unknown validators, or missing defaults fail before serving.
+It also rejects `sentiel.enabled = true` with an empty `url`.
+
+### Per-key policies
+
+API keys accept an optional `dlp_policy` string (at create or update time via
+the existing `/admin/keys` routes). A key with `dlp_policy` uses that policy;
+keys without one use the current engine's `default_policy`. Admin create/update
+rejects a policy name that does not exist in the current DLP engine with
+`400 dlp_unknown_policy`.
+
+---
+
+## 8. Admin API
+
+All routes require the admin bearer key. Successful mutations append an entry
+to the tamper-evident audit log.
+
+| Endpoint | Auth | Purpose |
+|---|---|---|
+| `GET /admin/dlp` | admin | Current status/config (token masked) |
+| `PUT /admin/dlp` | admin | Atomically replace enforcement config |
+| `PATCH /admin/dlp` | admin | Partial update: `mode`, `default_policy`, `max_scan_bytes` |
+| `GET /admin/dlp/policies/{name}` | admin | Read one policy |
+| `PUT /admin/dlp/policies/{name}` | admin | Upsert one policy (JSON policy body) |
+| `DELETE /admin/dlp/policies/{name}` | admin | Delete a non-default, unreferenced policy |
+| `POST /admin/dlp/reload` | admin | Reload `[dlp]` from the gateway `--config` file |
+| `GET /admin/dlp/versions` | admin | List retained generations (last 20 + current) |
+| `POST /admin/dlp/rollback` | admin | Restore previous generation or `{"generation": N}` |
+| `POST /admin/dlp/simulate` | admin | Dry-run `{policy, direction, text}` on the live engine |
+
+### `GET /admin/dlp`
+
+Response fields: `generation`, `config_hash`, `mode`, `default_policy`,
+`max_scan_bytes`, `policies`, and `sentiel` status
+(`enabled`, `url`, `token_env`, `token_configured`, `timeout_ms`,
+`queue_capacity`). The literal Sentiel token is never returned and is masked as
+`[redacted]` in any serialized config.
+
+### `PUT /admin/dlp`
+
+Body is a full `DlpConfig` JSON object (`mode`, `default_policy`,
+`max_scan_bytes`, `policies`, optional `sentiel`). Sentiel fields in the body
+are ignored to preserve the startup-only sink; the enforcement config is
+compiled and swapped atomically. Removing a policy assigned to an API key is
+rejected with `409`.
+
+### `PATCH /admin/dlp`
+
+Allowed fields: `mode`, `default_policy`, `max_scan_bytes`. Unknown fields are
+rejected with `400`; null values are rejected for these fields; invalid values
+or an uncompilable resulting config return `400` without changing the running
+engine.
+
+### Policy body (`PUT /admin/dlp/policies/{name}`)
+
+```json
+{
+  "direction": "both",
+  "on_match": "redact",
+  "allowlist": ["^support@example\\.com$"],
+  "rules": {
+    "email": { "action": "redact", "severity": "medium" },
+    "custom_code": {
+      "action": "block",
+      "severity": "high",
+      "pattern": "PROJ-[0-9]{6}"
+    }
+  }
+}
+```
+
+### Delete rules
+
+`DELETE` rejects the current default policy (`409`) and any policy assigned to
+an API key (`409`, lists key ids). Unknown policy `404`. Successful deletion
+returns the new status document.
+
+### `POST /admin/dlp/reload`
+
+Reads the gateway's `--config` file, parses it, validates its DLP policies and
+key references, then swaps only `[dlp]`. File read/parse/config errors return
+`400`/`409` and leave the running engine unchanged. The response is the new
+status document.
+
+### Generations and rollback
+
+Every engine change that differs from the current config increments
+`generation` and pushes the previous config onto a 20-entry history. Rollback
+with `{}` restores the most recent history entry; `{"generation": N}` restores
+that retained generation. A rollback itself creates a new generation and
+pushes the pre-rollback config into history, so rollback is reversible.
+`GET /admin/dlp/versions` lists each retained generation with its config hash,
+mode, default policy, and policy names.
+
+### `POST /admin/dlp/simulate`
+
+Body: `{"policy": "standard", "direction": "input" | "output", "text": "..."}`.
+Response:
+
+```json
+{
+  "policy": "standard",
+  "direction": "input",
+  "mode": "enforce",
+  "action": "block",
+  "changed": false,
+  "findings": [
+    { "rule": "ssn", "severity": "critical", "field": "content", "count": 1 }
+  ],
+  "text": null
+}
+```
+
+For blocked results `text` is `null` (the dry run never echoes the blocked
+input); for non-blocked results `text` is the sanitized (or monitor-mode
+unchanged) string. Admin simulate is not logged with raw text.
+
+### Audit log actions
+
+Admin mutations append `update_dlp`, `update_dlp_policy`, `delete_dlp_policy`,
+`reload_dlp`, and `rollback_dlp` entries with a target (`config` or policy
+name/generation). `/admin/audit/verify` validates the chain.
+
+---
+
+## 9. Sentiel integration
+
+Enable `[dlp.sentiel]` to emit metadata-only finding events asynchronously to
+Sentiel's `POST /api/events` endpoint. Sentiel remains the compliance/audit
+store; Miser never performs a synchronous Sentiel lookup in the request path.
+
+### Event shape
+
+Miser sends the existing Sentiel ingest schema (`event_type` limited to
+`llm_cost`, `authz_decision`, or `tool_call`), using `llm_cost` with a
+`data.kind = "dlp_finding"` discriminator:
+
+```json
+{
+  "source": "miser",
+  "session_id": "<request-id>",
+  "principal_id": "<key-id>",
+  "event_type": "llm_cost",
+  "severity": "medium",
+  "data": {
+    "kind": "dlp_finding",
+    "request_id": "<request-id>",
+    "policy": "standard",
+    "phase": "input",
+    "verdict": "redacted",
+    "action": "redact",
+    "mode": "enforce",
+    "findings": [
+      { "rule": "email", "severity": "medium", "field": "messages[0].content", "count": 1 }
+    ],
+    "key_id": "<key-id>",
+    "model": null,
+    "tier": null,
+    "timestamp": 1760000000
+  }
+}
+```
+
+`findings` contain only rule names, severities, field paths, and counts.
+Matched values and `[REDACTED:...]` placeholders are never included. Sentiel's
+own DLP scanner sees only this metadata.
+
+### Delivery behavior
+
+- Background worker with a bounded queue (`queue_capacity`, default 1024).
+- Non-blocking `try_send` from the request path; full/closed queue increments
+  `miser_dlp_events_dropped_total` and logs a warning, never fails the request.
+- Bearer token resolved from `token_env` (default `SENTIEL_INGEST_TOKEN`),
+  falling back to startup-only `token` if the env var is unset/empty.
+- One retry after 100 ms for 5xx responses or transport errors. Final failure
+  increments `miser_dlp_events_failed_total`; success increments
+  `miser_dlp_events_sent_total`.
+- Sentiel events are emitted for monitor and enforce findings (input and
+  output, including cache-hit scans), never in off mode.
+- Sentiel sink settings are startup-only; admin reloads preserve the running
+  sink. Missing token is allowed for local/debug Sentiel deployments without
+  auth.
+
+### Enabling Sentiel locally
+
+```toml
+[dlp.sentiel]
+enabled = true
+url = "http://localhost:8585"
+token_env = "SENTIEL_INGEST_TOKEN"
+```
+
+```bash
+export SENTIEL_INGEST_TOKEN=...
+miser-gateway --config config/miser.toml
+```
+
+If Sentiel is unreachable, gateway requests still succeed; delivery failures
+appear in metrics and warning logs.
+
+---
+
+## 10. Errors and headers
+
+| Condition | Status | `error.code` | `x-miser-dlp` |
+|---|---|---|---|
+| Request blocked | 403 | `dlp_blocked` | `blocked` |
+| Model output blocked | 403 | `dlp_blocked_output` | `blocked` |
+| Scan limit exceeded | 413 | `dlp_scan_limit_exceeded` | (error response; no success header) |
+| Malformed SSE/JSON output under output DLP | 502 | `dlp_scan_failed` | (error response) |
+| Unknown policy at scan time | 500 | `dlp_unknown_policy` | (error response) |
+| Key references unknown policy at admin create/update | 400 | `dlp_unknown_policy` | n/a |
+
+Normal admin validation prevents unknown-policy requests; the 500 case is a
+defensive path (for example an unknown policy supplied to admin simulate).
+
+Response headers on successful requests when DLP is enabled:
+`x-miser-dlp: clean|tagged|redacted|blocked`. Existing headers
+`x-miser-request-id`, `x-miser-cache`, `x-miser-tier`, `x-miser-model`,
+`x-miser-classifier`, `x-miser-confidence` are unchanged.
+
+Error response bodies contain only the DLP error code/message, never the matched
+value.
+
+---
+
+## 11. Observability and data hygiene
+
+### Metrics
+
+| Metric | Meaning |
+|---|---|
+| `miser_dlp_findings_total` | Total finding entries across scans |
+| `miser_dlp_blocked_total` | Blocked input or output scans |
+| `miser_dlp_redactions_total` | Requests/responses where content was redacted |
+| `miser_dlp_events_sent_total` | Sentiel events delivered |
+| `miser_dlp_events_failed_total` | Sentiel events that failed after retry |
+| `miser_dlp_events_dropped_total` | Sentiel events dropped due to full/closed queue |
+| `miser_dlp_policy_reloads_total` | Successful admin/reload/rollback DLP config updates |
+
+### Logs
+
+Structured logs include request id, policy name, finding count, and verdict/action
+only. Raw matched values and redaction placeholders are not logged. Gateway
+logs, metrics, response errors, cache bodies, and Sentiel events are checked for
+raw values by the process-level e2e harness.
+
+### Cache
+
+Only sanitized response bodies are cached. Output DLP is re-run against cached
+bodies on cache hits (exact and semantic), so a cache entry created under a
+permissive key cannot leak raw values to a stricter key. Blocked responses are
+not cached.
+
+---
+
+## 12. Offline simulator
+
+`miser-evals` includes a dry-run simulator that compiles the DLP section of a
+gateway config and scans text without starting the gateway:
+
+```bash
+cargo run --ignore-rust-version -p miser-evals -- \
+  --dlp --dlp-mode enforce --config config/miser.toml \
+  --dlp-policy standard --dlp-direction input --dlp-text 'mail [EMAIL]'
+```
+
+Flags:
+
+- `--dlp`: run the simulator instead of the classifier evaluation.
+- `--config PATH`: gateway config to read (default `config/miser.toml`).
+- `--dlp-policy NAME`: policy name (default `standard`).
+- `--dlp-direction input|output`: direction to simulate (default `input`).
+- `--dlp-mode off|monitor|enforce`: optional override of the configured mode
+  (useful with the shipped `mode = "off"` config).
+- `--dlp-text TEXT`: input text; when omitted, stdin is read.
+
+Output is JSON with `policy`, `direction`, `mode`, `action`, `changed`,
+`findings`, and `text` (`null` when blocked; otherwise sanitized/unchanged).
+Allowlists, validators, custom patterns, and overlap merging use the same
+`miser-dlp` engine as the gateway.
+
+---
+
+## 13. Testing and formal verification
+
+### Unit tests (`crates/miser-dlp`)
+
+- Built-in email/SSN/credit-card/entropy detection and redaction
+- Luhn filtering, entropy validator acceptance/rejection
+- Monitor mode non-mutation, enforce block/redact, unknown policy, scan limit
+- Allowlist suppression + full-match-only behavior
+- Overlapping redact span union coverage
+- Zero-length regex match skipping
+- Streaming SSE tests: cross-chunk email redaction, cross-chunk block and body
+  discard, tool-call argument redaction, monitor pass-through, malformed SSE
+  fail-closed, total stream scan limit, JSON fallback scanning
+
+### Gateway tests (`crates/miser-gateway`)
+
+In-process router tests cover DLP integration across cache hits, quality
+escalation, streaming branches, admin CRUD/reload/rollback, Sentiel event
+metadata, and input-only streaming. These use the real router and a mock
+upstream without spawning a process.
+
+### Process-level e2e harness (`crates/miser-gateway/tests/dlp_e2e.rs`)
+
+The harness starts the **real `miser-gateway` binary** with a temporary config,
+keys file, usage ledger, audit file, and log capture, plus:
+
+- a mock OpenAI-compatible upstream that captures requests and returns
+  non-streaming JSON or delayed chunked SSE frames;
+- a mock Sentiel server capturing `POST /api/events` headers/body.
+
+It drives the full matrix over real TCP and asserts the results end to end:
+
+| Area | Scenarios |
+|---|---|
+| Input enforce actions | SSN block, email redact, phone tag, custom regex block, strict-key block, allow-action pass-through, output-only policy leaving input raw |
+| Output (non-streaming) | email redact, SSN block, phone tag, custom regex block, clean response, strict-key block, output_only redact, allow-action pass-through |
+| Output streaming | email split across chunks redacted, SSN split across chunks blocked before headers, phone tag unchanged, custom regex split across chunks blocked, strict streaming email block, tool-call arguments split across chunks redacted |
+| Policy/modes | monitor tags without mutating input, response, or streaming; off bypasses scanning (no header, no events); hot policy PUT + PATCH default policy takes effect without restart |
+| Cache | repeated output redaction request hits exact cache and returns sanitized body only |
+| Sentiel | input + output metadata events, bearer auth, no raw values/placeholders |
+| Phase 3 | allowlisted email passes raw while other email redacts; entropy token input/output block; admin simulate redact and block (`text: null`) |
+| Data hygiene | metrics, gateway logs, error bodies, cache responses, and Sentiel events contain no raw sample values |
+
+Run:
+
+```bash
+cargo test --ignore-rust-version -p miser-gateway --test dlp_e2e -- --nocapture
+```
+
+`--ignore-rust-version` is only needed on local toolchains older than the
+workspace MSRV; CI uses the project toolchain.
+
+### Lean 4 formal verification (`formal/lean`)
+
+A dependency-free Lean 4 project models DLP policy semantics and the redaction
+span algorithm; CI builds it with `leanprover/lean-action`. See
+`formal/lean/README.md` for the full mapping. The Lean pass found and drove
+fixes for three issues:
+
+1. **Overlapping redact spans leaked tails.** The old cursor-skip algorithm
+   dropped a later overlapping span; Lean proves the counterexample
+   (`old_skip_leaks_coverage`) and proves merged spans cover the union
+   (`merged_pair_covers`). Rust now merges overlapping spans.
+2. **Allowlist substring matching.** `Regex::is_match` allowed a substring
+   pattern to suppress a full rule match; Lean models full vs substring
+   (`substring_is_not_full_match`). Rust now requires a full-span match.
+3. **Zero-length matches.** Empty regex matches created placeholder noise; Lean
+   proves `empty_span_covers_nothing`. Rust skips zero-length matches.
+
+Rust regression tests for all three live in `crates/miser-dlp/src/lib.rs`.
+Build the model locally with `cd formal/lean && lake build`.
+
+---
+
+## 14. Operational runbook
+
+### Recommended rollout
+
+1. **Baseline:** keep `[dlp].mode = "off"`; configure policies and Sentiel.
+2. **Monitor:** set `mode = "monitor"` via `PATCH /admin/dlp` or config +
+   reload. Watch `miser_dlp_findings_total`, message/response patterns, and
+   Sentiel events. Use `POST /admin/dlp/simulate` or the offline simulator to
+   tune allowlists and thresholds.
+3. **Enforce:** switch to `mode = "enforce"`. Start with high-confidence
+   `block` rules (SSN, api_key) and `redact`/`tag` for lower-confidence rules.
+4. **Iterate safely:** update one policy via `PUT /admin/dlp/policies/{name}` or
+   reload the file; use `GET /admin/dlp/versions` and rollback if needed.
+
+### Troubleshooting
+
+- **`403 dlp_blocked` on a normal prompt:** check the key's `dlp_policy` and
+  findings in logs/Sentiel; use `/admin/dlp/simulate` on the same text to see
+  the rule, or temporarily switch to monitor.
+- **`413 dlp_scan_limit_exceeded`:** raise `max_scan_bytes` if intentional, or
+  split the request. Input and output use the same cap.
+- **`502 dlp_scan_failed`:** upstream returned malformed SSE/JSON under an
+  output policy; inspect upstream health. This fail-closed response prevents
+  uninspected output from passing.
+- **Streaming latency increased:** expected under output policies; streaming is
+  buffered. Use an input-only policy if only prompt inspection is required.
+- **No Sentiel events:** confirm `enabled = true`, URL is reachable, token env
+  is set, and check `miser_dlp_events_failed_total` /
+  `miser_dlp_events_dropped_total` plus warning logs. Sentiel settings require
+  restart, not just DLP reload.
+- **Policy delete rejected:** the policy is the default or assigned to an API
+  key; reassign keys/default or use `PUT /admin/dlp` with a compatible config.
+- **Old tokens in admin responses:** config hashes and status mask the Sentiel
+  token; `PUT /admin/dlp` ignores sentiel fields.
+
+### Security properties asserted by tests and model
+
+- Blocked input never reaches cache, classifier, or upstream.
+- Output block returns no upstream body/SSE bytes.
+- Output DLP scans cache hits; only sanitized output is cached.
+- Streaming secrets split across chunks are detected; malformed streams fail
+  closed.
+- Raw matched values never appear in logs, metrics, error bodies, cache
+  responses, or Sentiel events.
+- Monitor/off never mutate or block traffic.
+- Overlapping redact spans cannot leak tails; allowlists require full-span
+  matches; zero-length matches do nothing.
+
+---
+
+## 15. Limitations and future work
+
+- Streaming under output policies is buffered, not incremental (see §5).
+- Sink configuration (Sentiel URL/token/queue) is startup-only.
+- Detector coverage is regex/validator based; no ML models and no non-text
+  scanning.
+- Streaming `function.name` is not rewritten; non-streaming reasoning fields are
+  not yet in the response walker.
+- Sentiel event type uses `llm_cost` with `data.kind = "dlp_finding"` because
+  the current Sentiel ingest schema does not define a dedicated `dlp_finding`
+  event type; the metadata carries the phase/verdict/findings.
+- Central remote policy distribution is file + admin API today, not a pull from
+  Sentiel.
+- Unknown policy at scan time maps to the defensive `500 dlp_unknown_policy`
+  path; normal admin validation blocks such configs.
+
+---
+
+## 16. Change map
+
+| Phase | PR | Main areas |
+|---|---|---|
+| Phase 1 | #96 | `crates/miser-dlp` engine, `GatewayConfig.dlp`, per-key policies, inline input/output scan, metrics, default-off config |
+| Phase 2 | #98 | `miser-dlp::stream` SSE scanner, `gateway/src/dlp.rs` runtime/Sentiel sink, admin API, history/rollback, full-matrix e2e harness |
+| Phase 3 | #99 | `entropy_secret`, allowlists, `miser-evals --dlp` simulator, admin simulate, phase-3 e2e scenarios |
+| Verification | (this stack) | `formal/lean`, Lean CI, span/allowlist/zero-length fixes and regression tests |
+| Docs | (this stack) | `docs/DLP.md`, docs index, README links |
+
+Key source files:
+
+- `crates/miser-dlp/src/lib.rs` - policy model, detectors, scanning, redaction
+- `crates/miser-dlp/src/stream.rs` - SSE reassembly and sanitized replay
+- `crates/miser-types/src/lib.rs` - DLP config types
+- `crates/miser-gateway/src/dlp.rs` - hot runtime, history, Sentiel sink
+- `crates/miser-gateway/src/main.rs` - request/output integration, admin API
+- `crates/miser-gateway/src/validate.rs` - startup validation
+- `crates/miser-gateway/src/metrics.rs` - DLP metrics
+- `crates/miser-gateway/tests/dlp_e2e.rs` - process-level harness
+- `crates/miser-evals/src/dlp.rs` - offline simulator
+- `formal/lean/` - Lean 4 model and proofs
