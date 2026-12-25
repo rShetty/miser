@@ -43,6 +43,12 @@ pub struct Metrics {
     pub dlp_blocked_total: IntCounter,
     /// Requests or responses redacted by a DLP policy.
     pub dlp_redactions_total: IntCounter,
+    /// Findings by rule, policy, direction, and action (bounded by config).
+    pub dlp_findings_labeled_total: IntCounterVec,
+    /// Blocked scans by policy, direction, and action.
+    pub dlp_blocked_labeled_total: IntCounterVec,
+    /// Redacted scans by policy, direction, and action.
+    pub dlp_redactions_labeled_total: IntCounterVec,
     /// DLP finding events successfully delivered to Sentiel.
     pub dlp_events_sent_total: IntCounter,
     /// DLP finding events Sentiel rejected or could not be sent to.
@@ -112,6 +118,27 @@ impl Metrics {
             "miser_dlp_redactions_total",
             "Requests or responses redacted by a DLP policy.",
         )?;
+        let dlp_findings_labeled_total = IntCounterVec::new(
+            Opts::new(
+                "miser_dlp_findings_labeled_total",
+                "DLP findings by rule, policy, direction, and action.",
+            ),
+            &["rule", "policy", "direction", "action"],
+        )?;
+        let dlp_blocked_labeled_total = IntCounterVec::new(
+            Opts::new(
+                "miser_dlp_blocked_labeled_total",
+                "Blocked DLP scans by policy, direction, and action.",
+            ),
+            &["policy", "direction", "action"],
+        )?;
+        let dlp_redactions_labeled_total = IntCounterVec::new(
+            Opts::new(
+                "miser_dlp_redactions_labeled_total",
+                "Redacted DLP scans by policy, direction, and action.",
+            ),
+            &["policy", "direction", "action"],
+        )?;
         let dlp_events_sent_total = IntCounter::new(
             "miser_dlp_events_sent_total",
             "DLP finding events delivered to Sentiel.",
@@ -145,6 +172,9 @@ impl Metrics {
         registry.register(Box::new(dlp_findings_total.clone()))?;
         registry.register(Box::new(dlp_blocked_total.clone()))?;
         registry.register(Box::new(dlp_redactions_total.clone()))?;
+        registry.register(Box::new(dlp_findings_labeled_total.clone()))?;
+        registry.register(Box::new(dlp_blocked_labeled_total.clone()))?;
+        registry.register(Box::new(dlp_redactions_labeled_total.clone()))?;
         registry.register(Box::new(dlp_events_sent_total.clone()))?;
         registry.register(Box::new(dlp_events_failed_total.clone()))?;
         registry.register(Box::new(dlp_events_dropped_total.clone()))?;
@@ -166,6 +196,9 @@ impl Metrics {
             dlp_findings_total,
             dlp_blocked_total,
             dlp_redactions_total,
+            dlp_findings_labeled_total,
+            dlp_blocked_labeled_total,
+            dlp_redactions_labeled_total,
             dlp_events_sent_total,
             dlp_events_failed_total,
             dlp_events_dropped_total,

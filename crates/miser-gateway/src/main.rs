@@ -464,6 +464,44 @@ fn dlp_blocked_output_response() -> Response {
     )
 }
 
+fn record_dlp_outcome_metrics(
+    state: &AppState,
+    policy: &str,
+    direction: &str,
+    outcome: &Outcome,
+) {
+    if !outcome.is_clean() {
+        state
+            .metrics
+            .dlp_findings_total
+            .inc_by(outcome.findings.len() as u64);
+    }
+    let action = outcome.action.as_str();
+    for finding in &outcome.findings {
+        state
+            .metrics
+            .dlp_findings_labeled_total
+            .with_label_values(&[finding.rule.as_str(), policy, direction, action])
+            .inc();
+    }
+    if outcome.changed {
+        state.metrics.dlp_redactions_total.inc();
+        state
+            .metrics
+            .dlp_redactions_labeled_total
+            .with_label_values(&[policy, direction, action])
+            .inc();
+    }
+    if outcome.is_blocked() {
+        state.metrics.dlp_blocked_total.inc();
+        state
+            .metrics
+            .dlp_blocked_labeled_total
+            .with_label_values(&[policy, direction, action])
+            .inc();
+    }
+}
+
 fn dlp_blocked_with(code: &'static str, message: &'static str) -> Response {
     let mut response = (
         StatusCode::FORBIDDEN,
@@ -508,18 +546,11 @@ fn scan_response_payload(
         .inspect_response(policy, &mut value)
         .map_err(dlp_error_response)?;
     *verdict = verdict.merge(DlpVerdict::from_outcome(&outcome));
+    record_dlp_outcome_metrics(state, policy, ctx.phase, &outcome);
     if !outcome.is_clean() {
-        state
-            .metrics
-            .dlp_findings_total
-            .inc_by(outcome.findings.len() as u64);
         state.dlp.emit_findings(ctx, &outcome, verdict.as_str());
     }
-    if outcome.changed {
-        state.metrics.dlp_redactions_total.inc();
-    }
     if outcome.is_blocked() {
-        state.metrics.dlp_blocked_total.inc();
         return Ok(DlpScan {
             payload: payload.to_vec(),
             blocked: true,
@@ -747,20 +778,13 @@ async fn completions_inner(
             .inspect_request(&dlp_policy, &mut value)
             .map_err(dlp_error_response)?;
         dlp_verdict = dlp_verdict.merge(DlpVerdict::from_outcome(&outcome));
+        record_dlp_outcome_metrics(&state, &dlp_policy, "input", &outcome);
         if !outcome.is_clean() {
-            state
-                .metrics
-                .dlp_findings_total
-                .inc_by(outcome.findings.len() as u64);
             state
                 .dlp
                 .emit_findings(&input_dlp_ctx, &outcome, dlp_verdict.as_str());
         }
-        if outcome.changed {
-            state.metrics.dlp_redactions_total.inc();
-        }
         if outcome.is_blocked() {
-            state.metrics.dlp_blocked_total.inc();
             tracing::warn!(
                 request_id = %request_id,
                 policy = %dlp_policy,
@@ -1487,16 +1511,8 @@ async fn completions_inner(
         let scan =
             miser_dlp::stream::scan_output_body(&dlp_engine, &dlp_policy, &content_type, &payload)
                 .map_err(dlp_error_response)?;
-        if !scan.outcome.is_clean() {
-            state
-                .metrics
-                .dlp_findings_total
-                .inc_by(scan.outcome.findings.len() as u64);
-        }
-        if scan.outcome.changed {
-            state.metrics.dlp_redactions_total.inc();
-        }
         dlp_verdict = dlp_verdict.merge(DlpVerdict::from_outcome(&scan.outcome));
+        record_dlp_outcome_metrics(&state, &dlp_policy, "output", &scan.outcome);
         if !scan.outcome.is_clean() {
             state
                 .dlp
@@ -1510,7 +1526,6 @@ async fn completions_inner(
             );
         }
         if scan.blocked {
-            state.metrics.dlp_blocked_total.inc();
             tracing::warn!(
                 request_id = %request_id,
                 policy = %dlp_policy,

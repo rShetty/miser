@@ -575,12 +575,23 @@ value.
 | Metric | Meaning |
 |---|---|
 | `miser_dlp_findings_total` | Total finding entries across scans |
+| `miser_dlp_findings_labeled_total{rule,policy,direction,action}` | Findings by detector, policy, input/output, and action (bounded by configured rules/policies) |
 | `miser_dlp_blocked_total` | Blocked input or output scans |
+| `miser_dlp_blocked_labeled_total{policy,direction,action}` | Blocked scans by policy/direction/action |
 | `miser_dlp_redactions_total` | Requests/responses where content was redacted |
+| `miser_dlp_redactions_labeled_total{policy,direction,action}` | Redacted scans by policy/direction/action |
 | `miser_dlp_events_sent_total` | Sentiel events delivered |
 | `miser_dlp_events_failed_total` | Sentiel events that failed after retry |
 | `miser_dlp_events_dropped_total` | Sentiel events dropped due to full/closed queue |
 | `miser_dlp_policy_reloads_total` | Successful admin/reload/rollback DLP config updates |
+
+**Dashboard guidance:** use `miser_dlp_findings_labeled_total` in monitor mode
+to find noisy detectors (`rule`) and affected policies/directions before
+enforcing. Alert on unexpected spikes in blocked/redaction series, on
+`miser_dlp_events_failed_total`/`miser_dlp_events_dropped_total` for audit
+delivery gaps, and on `miser_dlp_policy_reloads_total` changes outside a
+planned policy rollout. Label cardinality is bounded by configured detector
+and policy names; avoid adding unbounded labels such as request ids.
 
 ### Logs
 
