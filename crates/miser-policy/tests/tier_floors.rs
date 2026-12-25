@@ -427,11 +427,21 @@ fn next_returns_the_configured_route_for_the_escalated_tier() {
             .clone();
 
         let c = classification(from, 0.99);
-        let escalated = engine
-            .next(&req, &c)
-            .expect("no error")
-            .expect("a tier above exists, so next() must not return None");
-
+        let current = config
+            .tiers
+            .get(&from)
+            .expect("shipped config defines current tier")
+            .model
+            .clone();
+        let escalated = engine.next(&req, &c).expect("no error");
+        if expected == current {
+            assert!(
+                escalated.is_none(),
+                "duplicate parent route must be skipped rather than issued as a paid no-op"
+            );
+            continue;
+        }
+        let escalated = escalated.expect("a distinct tier above exists");
         assert_eq!(
             escalated.model, expected,
             "next() from {from:?} must return the route configured for {parent:?}"

@@ -43,12 +43,24 @@ impl PolicyEngine {
         let Some(next_tier) = self.escalated_tier(request, classification) else {
             return Ok(None);
         };
-        self.config
+        let route = self
+            .config
             .tiers
             .get(&next_tier)
             .cloned()
-            .map(Some)
-            .ok_or(PolicyError::MissingRoute(next_tier))
+            .ok_or(PolicyError::MissingRoute(next_tier))?;
+        // A parent tier configured to the same model as the current tier is a
+        // paid no-op: skip escalation rather than issuing an identical request.
+        if let Some(current) = self
+            .config
+            .tiers
+            .get(&self.effective_tier(request, classification))
+        {
+            if current.model == route.model {
+                return Ok(None);
+            }
+        }
+        Ok(Some(route))
     }
 
     /// One tier above the effective tier, when one exists. Drives
