@@ -142,13 +142,19 @@ To suppress a rule, use `allow`, remove it, or add a policy `allowlist` entry.
 
 - `choices[*].message.content`
 - `choices[*].message.reasoning`, `reasoning_content`, and `refusal`
-- `choices[*].message.tool_calls[*].function.arguments`
+- `choices[*].message.tool_calls[*].function.arguments` and legacy
+  `choices[*].message.function_call.arguments` (JSON string or object/array)
 - `choices[*].text` (legacy completions)
+
+Findings use `*` for arbitrary object-property names in nested arguments or
+schemas. The scanner walks string values, not property names; the latter
+remain in the payload but do not become audit metadata.
 
 ### Streaming output (`direction = output | both`, SSE)
 
-The scanner reassembles these logical groups across all SSE delta chunks
-before applying rules:
+The scanner reassembles logical groups by choice index across SSE delta chunks
+before applying rules. It accepts standard SSE line endings, including CRLF
+and CR, and never adds an event terminator to an incomplete upstream tail:
 
 - `choices[*].delta.content`
 - `choices[*].delta.reasoning`, `choices[*].delta.reasoning_content`,
@@ -453,7 +459,13 @@ Every engine change that differs from the current config increments
 `generation` and pushes the previous config onto a 20-entry history. Rollback
 with `{}` restores the most recent history entry; `{"generation": N}` restores
 that retained generation. A rollback itself creates a new generation and
-pushes the pre-rollback config into history, so rollback is reversible.
+pushes the pre-rollback config into history, so rollback is reversible. A
+rollback that would remove a policy still assigned to an API key returns
+`409` without changing the active generation or history.
+
+Policy mutations report `audit_recorded`: `false` means the change was
+published but the audit append failed. Inspect the gateway logs and audit
+storage rather than treating that response as a rollback.
 `GET /admin/dlp/versions` lists each retained generation with its config hash,
 mode, default policy, and policy names.
 
@@ -636,10 +648,11 @@ raw values by the process-level e2e harness.
 
 ### Cache
 
-Only sanitized response bodies are cached. Output DLP is re-run against cached
-bodies on cache hits (exact and semantic), so a cache entry created under a
-permissive key cannot leak raw values to a stricter key. Blocked responses are
-not cached.
+Cached responses store the body after policy evaluation; permissive policies
+may allow an unchanged body. With DLP enabled, both cache layers are scoped to
+the effective policy and its generation. A response previously redacted under
+one policy cannot satisfy a stricter policy, even after an edit or rollback.
+Cache hits are re-scanned, and blocked responses are not cached.
 
 ---
 
@@ -712,7 +725,7 @@ It drives the full matrix over real TCP and asserts the results end to end:
 | Cache | repeated output redaction request hits exact cache and returns sanitized body only |
 | Sentiel | input + output metadata events, bearer auth, no raw values/placeholders |
 | Phase 3 | allowlisted email passes raw while other email redacts; entropy token input/output block; admin simulate redact and block (`text: null`) |
-| Multi-tenant cache | key A (allow) caches raw response; key B (strict) blocks the cache hit; key C (redact) receives a cache hit sanitized for its own policy; upstream called once |
+| Multi-tenant cache | allow, block, and redact policies evaluate fresh upstream responses independently; the redact policy reuses its own sanitized result |
 | Data hygiene | metrics, gateway logs, error bodies, cache responses, and Sentiel events contain no raw sample values |
 
 Run:

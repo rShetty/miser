@@ -902,7 +902,12 @@ impl QuotaEnforcer {
         }
         let mut spend = self.spend.lock().unwrap_or_else(|e| e.into_inner());
         let entry = spend.entry(key_id.to_string()).or_insert((window, 0.0));
-        if entry.0 != window {
+        if window < entry.0 {
+            // A stream reserved before midnight must not replace spend that
+            // has already accumulated in the new month.
+            return;
+        }
+        if window > entry.0 {
             *entry = (window, 0.0);
         }
         entry.1 = (entry.1 + delta_usd).max(0.0);
@@ -986,6 +991,17 @@ mod quota_tests {
             calendar_month_index(feb - 1),
             "the boundary must fall on the day boundary"
         );
+    }
+
+    #[test]
+    fn late_stream_reconciliation_leaves_current_month_spend_intact() {
+        let quotas = QuotaEnforcer::new();
+        let month = QuotaEnforcer::current_window();
+        quotas.adjust_spend("tenant", 0.8, month - 1);
+        quotas.adjust_spend("tenant", 0.5, month);
+        quotas.adjust_spend("tenant", -0.7, month - 1);
+        assert!(!quotas.check_budget("tenant", 0.5));
+        assert!(quotas.check_budget("tenant", 0.6));
     }
 
     /// Regression: the old index was `secs / 2_629_800`, an average month, so

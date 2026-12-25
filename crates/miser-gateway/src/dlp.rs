@@ -86,6 +86,12 @@ impl DlpEventContext {
     }
 }
 
+#[derive(Debug)]
+pub enum RollbackError {
+    Invalid(String),
+    KeyPolicyConflict(String),
+}
+
 impl DlpRuntime {
     pub fn new(config: DlpConfig, metrics: Arc<Metrics>) -> Result<Self, String> {
         let engine = Arc::new(DlpEngine::compile(&config)?);
@@ -106,8 +112,12 @@ impl DlpRuntime {
     }
 
     pub fn snapshot(&self) -> Arc<DlpEngine> {
+        self.snapshot_with_generation().0
+    }
+
+    pub fn snapshot_with_generation(&self) -> (Arc<DlpEngine>, u64) {
         let state = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        state.engine.clone()
+        (Arc::clone(&state.engine), state.generation)
     }
 
     pub fn config(&self) -> DlpConfig {
@@ -116,10 +126,6 @@ impl DlpRuntime {
             .unwrap_or_else(|e| e.into_inner())
             .config
             .clone()
-    }
-
-    pub fn mode(&self) -> DlpMode {
-        self.snapshot().mode()
     }
 
     pub fn policy_exists(&self, name: &str) -> bool {
@@ -155,7 +161,11 @@ impl DlpRuntime {
         Ok(status_value(&state))
     }
 
-    pub fn rollback(&self, generation: Option<u64>) -> Result<Value, String> {
+    pub fn rollback(
+        &self,
+        generation: Option<u64>,
+        key_policy_conflict: impl FnOnce(&DlpConfig) -> Option<String>,
+    ) -> Result<Value, RollbackError> {
         let mut state = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let target = match generation {
             Some(generation) => state
@@ -164,14 +174,23 @@ impl DlpRuntime {
                 .rev()
                 .find(|entry| entry.generation == generation)
                 .cloned()
-                .ok_or_else(|| format!("no DLP configuration at generation {generation}"))?,
+                .ok_or_else(|| {
+                    RollbackError::Invalid(format!(
+                        "no DLP configuration at generation {generation}"
+                    ))
+                })?,
             None => state.history.back().cloned().ok_or_else(|| {
-                "no previous DLP configuration is available to roll back to".to_string()
+                RollbackError::Invalid(
+                    "no previous DLP configuration is available to roll back to".to_string(),
+                )
             })?,
         };
         let mut candidate = target.config;
+        if let Some(message) = key_policy_conflict(&candidate) {
+            return Err(RollbackError::KeyPolicyConflict(message));
+        }
         candidate.sentiel = state.config.sentiel.clone();
-        let engine = DlpEngine::compile(&candidate)?;
+        let engine = DlpEngine::compile(&candidate).map_err(RollbackError::Invalid)?;
         let previous = std::mem::replace(&mut state.config, candidate);
         let previous_generation = state.generation;
         state.history.push_back(HistoryEntry {
@@ -219,7 +238,13 @@ impl DlpRuntime {
 
     /// Emit finding metadata to Sentiel when the sink is enabled. Dropped
     /// events never affect the request path.
-    pub fn emit_findings(&self, ctx: &DlpEventContext, outcome: &Outcome, verdict: &str) {
+    pub fn emit_findings(
+        &self,
+        ctx: &DlpEventContext,
+        outcome: &Outcome,
+        verdict: &str,
+        mode: DlpMode,
+    ) {
         if outcome.findings.is_empty() {
             return;
         }
@@ -262,7 +287,7 @@ impl DlpRuntime {
                 "phase": ctx.phase,
                 "verdict": verdict,
                 "action": outcome.action.as_str(),
-                "mode": self.mode().as_str(),
+                "mode": mode.as_str(),
                 "findings": findings,
                 "key_id": ctx.key_id.as_deref(),
                 "model": ctx.model.as_deref(),
@@ -588,7 +613,7 @@ mod tests {
         assert_eq!(updated["mode"], "monitor");
         assert_eq!(updated["generation"].as_u64(), Some(first_generation + 1));
 
-        let rolled = runtime.rollback(None).expect("rollback");
+        let rolled = runtime.rollback(None, |_| None).expect("rollback");
         assert_eq!(rolled["mode"], "enforce");
         assert_eq!(rolled["generation"].as_u64(), Some(first_generation + 2));
         let versions = runtime.versions_value();

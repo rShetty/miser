@@ -19,7 +19,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::{delete, get, patch, post, put},
+    routing::{delete, get, patch, post},
 };
 use clap::Parser;
 use dlp::{DlpEventContext, DlpRuntime};
@@ -71,6 +71,9 @@ struct AppState {
     config_path: Option<std::path::PathBuf>,
     classifier: Arc<dyn ClassifierBackend>,
     dlp: Arc<DlpRuntime>,
+    // Serializes key-policy assignments with policy mutations. Request auth
+    // and the engine snapshot take a short read guard for a coherent pair.
+    dlp_bindings: Arc<std::sync::RwLock<()>>,
     policy: PolicyEngine,
     provider: Provider,
     cache: Arc<cache::ResponseCache>,
@@ -218,9 +221,10 @@ async fn main() -> anyhow::Result<()> {
         config_path: Some(config_path),
         classifier: create_classifier(classifier_config)?,
         dlp,
+        dlp_bindings: Default::default(),
         policy: PolicyEngine::new(config.clone()),
         provider: Provider::new(provider_config)?,
-        cache: Arc::new(cache::ResponseCache::new(10000, 300)),
+        cache: Arc::new(cache::ResponseCache::new(config.cache.max_entries, 300)),
         session: Arc::new(session::SessionTracker::new(
             config.session.max_entries,
             config.session.ttl_seconds,
@@ -547,10 +551,13 @@ fn scan_response_payload(
     let outcome = engine
         .inspect_response(policy, &mut value)
         .map_err(dlp_error_response)?;
-    *verdict = verdict.merge(DlpVerdict::from_outcome(&outcome));
+    let output_verdict = DlpVerdict::from_outcome(&outcome);
+    *verdict = verdict.merge(output_verdict);
     record_dlp_outcome_metrics(state, policy, ctx.phase, &outcome);
     if !outcome.is_clean() {
-        state.dlp.emit_findings(ctx, &outcome, verdict.as_str());
+        state
+            .dlp
+            .emit_findings(ctx, &outcome, output_verdict.as_str(), engine.mode());
     }
     if outcome.is_blocked() {
         return Ok(DlpScan {
@@ -578,6 +585,23 @@ fn build_router(state: AppState) -> Router {
         .filter(|limit| *limit > 0)
         .unwrap_or(DEFAULT_CONCURRENCY_LIMIT as u64) as usize;
     let request_timeout = request_timeout(&state.config);
+    let state = Arc::new(state);
+    let dlp_admin = Router::new()
+        .route("/admin/dlp", get(get_dlp).put(replace_dlp).patch(patch_dlp))
+        .route(
+            "/admin/dlp/policies/{name}",
+            get(get_dlp_policy)
+                .put(put_dlp_policy)
+                .delete(delete_dlp_policy),
+        )
+        .route("/admin/dlp/reload", post(reload_dlp))
+        .route("/admin/dlp/rollback", post(rollback_dlp))
+        .route("/admin/dlp/versions", get(list_dlp_versions))
+        .route("/admin/dlp/simulate", post(simulate_dlp))
+        .route_layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_dlp_admin,
+        ));
     Router::new()
         .route("/health/live", get(live))
         .route("/health/ready", get(ready))
@@ -596,17 +620,8 @@ fn build_router(state: AppState) -> Router {
         .route("/admin/usage/clients", get(usage_clients))
         .route("/admin/catalog", get(catalog_status))
         .route("/admin/catalog/refresh", post(refresh_catalog))
-        .route("/admin/dlp", get(get_dlp))
-        .route("/admin/dlp", put(replace_dlp))
-        .route("/admin/dlp", patch(patch_dlp))
-        .route("/admin/dlp/policies/{name}", get(get_dlp_policy))
-        .route("/admin/dlp/policies/{name}", put(put_dlp_policy))
-        .route("/admin/dlp/policies/{name}", delete(delete_dlp_policy))
-        .route("/admin/dlp/reload", post(reload_dlp))
-        .route("/admin/dlp/rollback", post(rollback_dlp))
-        .route("/admin/dlp/versions", get(list_dlp_versions))
-        .route("/admin/dlp/simulate", post(simulate_dlp))
-        .with_state(Arc::new(state))
+        .merge(dlp_admin)
+        .with_state(state)
         .layer(CatchPanicLayer::new())
         .layer(TraceLayer::new_for_http())
         .layer(ConcurrencyLimitLayer::new(concurrency_limit))
@@ -700,51 +715,58 @@ async fn completions_inner(
 ) -> Result<Response, (StatusCode, Json<Value>)> {
     let started = Instant::now();
     let bearer = auth::extract_bearer(&headers).unwrap_or_default();
-    let mut authenticated_key: Option<auth::ApiKey> = None;
-    if state.admin_key.is_empty() && state.auth.list_keys().map(|k| k.is_empty()).unwrap_or(true) {
-        // No auth configured — open access for initial setup
-    } else {
-        match state.auth.validate(&bearer) {
-            Ok(api_key) => authenticated_key = Some(api_key),
-            Err(auth::AuthError::Inactive) => {
-                return Err(auth::json_error("API key inactive", StatusCode::FORBIDDEN));
-            }
-            Err(auth::AuthError::Expired) => {
-                return Err(auth::json_error("API key expired", StatusCode::FORBIDDEN));
-            }
-            Err(_) => {
-                if !auth::admin_auth(&headers, &state.admin_key) {
-                    return Err(auth::json_error(
-                        "invalid API key",
-                        StatusCode::UNAUTHORIZED,
-                    ));
+    let (authenticated_key, dlp_engine, dlp_generation) = {
+        let _bindings = state.dlp_bindings.read().unwrap_or_else(|e| e.into_inner());
+        let mut authenticated_key: Option<auth::ApiKey> = None;
+        if state.admin_key.is_empty()
+            && state.auth.list_keys().map(|k| k.is_empty()).unwrap_or(true)
+        {
+            // No auth configured — open access for initial setup
+        } else {
+            match state.auth.validate(&bearer) {
+                Ok(api_key) => authenticated_key = Some(api_key),
+                Err(auth::AuthError::Inactive) => {
+                    return Err(auth::json_error("API key inactive", StatusCode::FORBIDDEN));
                 }
-                // The shared admin key is deliberately usable on the data plane
-                // so an operator can smoke-test without minting a key. It is
-                // still real traffic against the operator's upstream account, so
-                // it is attributed to a synthetic key rather than dropped:
-                // leaving this `None` made `record_usage` a no-op, and the spend
-                // was invisible in `/admin/usage/summary`.
-                //
-                // No rate limit, no budget and an empty tier allowlist, so the
-                // quota and gating block below stays a no-op for it -- exactly
-                // as it was when the key was `None`. Only attribution changes.
-                authenticated_key = Some(auth::ApiKey {
-                    id: ADMIN_KEY_ATTRIBUTION_ID.to_owned(),
-                    key_hash: String::new(),
-                    owner: "admin-key".to_owned(),
-                    client: "admin-key".to_owned(),
-                    created_at: unix_now(),
-                    active: true,
-                    allowed_tiers: Vec::new(),
-                    rate_limit_rpm: None,
-                    monthly_budget_usd: None,
-                    expires_at: None,
-                    dlp_policy: None,
-                });
+                Err(auth::AuthError::Expired) => {
+                    return Err(auth::json_error("API key expired", StatusCode::FORBIDDEN));
+                }
+                Err(_) => {
+                    if !auth::admin_auth(&headers, &state.admin_key) {
+                        return Err(auth::json_error(
+                            "invalid API key",
+                            StatusCode::UNAUTHORIZED,
+                        ));
+                    }
+                    // The shared admin key is deliberately usable on the data plane
+                    // so an operator can smoke-test without minting a key. It is
+                    // still real traffic against the operator's upstream account, so
+                    // it is attributed to a synthetic key rather than dropped:
+                    // leaving this `None` made `record_usage` a no-op, and the spend
+                    // was invisible in `/admin/usage/summary`.
+                    //
+                    // No rate limit, no budget and an empty tier allowlist, so the
+                    // quota and gating block below stays a no-op for it -- exactly
+                    // as it was when the key was `None`. Only attribution changes.
+                    authenticated_key = Some(auth::ApiKey {
+                        id: ADMIN_KEY_ATTRIBUTION_ID.to_owned(),
+                        key_hash: String::new(),
+                        owner: "admin-key".to_owned(),
+                        client: "admin-key".to_owned(),
+                        created_at: unix_now(),
+                        active: true,
+                        allowed_tiers: Vec::new(),
+                        rate_limit_rpm: None,
+                        monthly_budget_usd: None,
+                        expires_at: None,
+                        dlp_policy: None,
+                    });
+                }
             }
         }
-    }
+        let (engine, generation) = state.dlp.snapshot_with_generation();
+        (authenticated_key, engine, generation)
+    };
     if let Some(key) = &authenticated_key {
         if let Some(rpm) = key.rate_limit_rpm {
             if !state.quotas.check_rate_limit(&key.id, rpm) {
@@ -768,9 +790,9 @@ async fn completions_inner(
     // request.model; the usage ledger records both.
     let requested_model = request.model.clone();
     let stream_requested = request.stream.unwrap_or(false);
-    let dlp_engine = state.dlp.snapshot();
     let dlp_enabled = dlp_engine.is_enabled();
     let dlp_policy = resolve_dlp_policy(&dlp_engine, authenticated_key.as_ref());
+    let cache_scope = dlp_enabled.then_some((dlp_policy.as_str(), dlp_generation));
     let dlp_key_id = authenticated_key.as_ref().map(|key| key.id.clone());
     let mut dlp_verdict = DlpVerdict::Clean;
     let input_dlp_ctx = DlpEventContext::input(&request_id, &dlp_policy, dlp_key_id.as_deref());
@@ -782,9 +804,12 @@ async fn completions_inner(
         dlp_verdict = dlp_verdict.merge(DlpVerdict::from_outcome(&outcome));
         record_dlp_outcome_metrics(&state, &dlp_policy, "input", &outcome);
         if !outcome.is_clean() {
-            state
-                .dlp
-                .emit_findings(&input_dlp_ctx, &outcome, dlp_verdict.as_str());
+            state.dlp.emit_findings(
+                &input_dlp_ctx,
+                &outcome,
+                dlp_verdict.as_str(),
+                dlp_engine.mode(),
+            );
         }
         if outcome.is_blocked() {
             tracing::warn!(
@@ -809,9 +834,13 @@ async fn completions_inner(
         }
     }
     let body = serde_json::to_value(&request).map_err(internal)?;
-    let cache_key = cache::request_hash(&body);
+    let cache_key = state
+        .config
+        .cache
+        .enabled
+        .then(|| cache::scoped_request_hash(&body, cache_scope));
     if let Some((cached_body, cached_status, cached_headers, cached_tier)) =
-        state.cache.get(cache_key)
+        cache_key.and_then(|key| state.cache.get(key))
     {
         // A hit short-circuits classification, so the per-key tier allowlist
         // has to be applied here or not at all. Previously this gate lived
@@ -905,19 +934,19 @@ async fn completions_inner(
     // The exact-match cache still covers these requests -- `request_hash`
     // keeps `tools` and the full transcript in the key -- so only genuinely
     // different prompts miss.
-    if state.config.cache.enabled
+    let semantic_partition = (state.config.cache.enabled
         && state.config.cache.semantic_enabled
         && request.response_format.is_none()
         && request.tools.as_ref().is_none_or(Vec::is_empty)
         && request.tool_choice.is_none()
         && !miser_policy::has_tool_history(&request)
-        && !stream_requested
-    {
+        && !stream_requested)
+        .then(|| semantic_tenant(authenticated_key.as_ref(), cache_scope));
+    if let Some(tenant) = &semantic_partition {
         let embedding_text = semantic_cache::request_text_for_embedding(&body);
-        let candidate = state.semantic_cache.lookup(
-            &semantic_cache::embed_prompt(&embedding_text),
-            &semantic_tenant(authenticated_key.as_ref()),
-        );
+        let candidate = state
+            .semantic_cache
+            .lookup(&semantic_cache::embed_prompt(&embedding_text), tenant);
         if let Some(hit) = candidate {
             let new_prompt = judge::last_user_text(&request);
             let validated = match state.quality_judge.as_ref() {
@@ -1383,13 +1412,15 @@ async fn completions_inner(
         // response, i.e. the escalated tier if the quality gate fired, so a
         // later hit is gated against the tier it is really being credited to.
         let served_tier = format_tier(effective_tier);
-        state.cache.store(
-            cache_key,
-            payload.clone(),
-            settled_status,
-            settled_headers.clone(),
-            served_tier.clone(),
-        );
+        if let Some(cache_key) = cache_key {
+            state.cache.store(
+                cache_key,
+                payload.clone(),
+                settled_status,
+                settled_headers.clone(),
+                served_tier.clone(),
+            );
+        }
         // Semantic cache gets the final (quality-gated, possibly escalated)
         // response so near-duplicate requests reuse the best answer.
         //
@@ -1407,10 +1438,7 @@ async fn completions_inner(
                     .map(|calls| !calls.is_empty())
             })
             .unwrap_or(false);
-        if state.config.cache.enabled
-            && state.config.cache.semantic_enabled
-            && !response_has_tool_calls
-        {
+        if let Some(tenant) = semantic_partition.filter(|_| !response_has_tool_calls) {
             let embedding_text = semantic_cache::request_text_for_embedding(&body);
             state.semantic_cache.store(
                 semantic_cache::embed_prompt(&embedding_text),
@@ -1420,7 +1448,7 @@ async fn completions_inner(
                     status: settled_status,
                     headers: settled_headers.clone(),
                     tier: served_tier,
-                    tenant: semantic_tenant(authenticated_key.as_ref()),
+                    tenant,
                 },
             );
         }
@@ -1478,8 +1506,12 @@ async fn completions_inner(
             .unwrap_or_default()
             .to_string();
         let estimated_tokens = estimated_call_tokens(&request);
-        if let Some(key) = &authenticated_key {
-            charge_budget(&state, key, estimated_tokens);
+        let reserved_window = auth::QuotaEnforcer::current_window();
+        let price = price_per_1k(&state);
+        if let (Some(key), Some(price)) = (&authenticated_key, price) {
+            state
+                .quotas
+                .adjust_spend(&key.id, estimated_tokens / 1000.0 * price, reserved_window);
         }
         let payload = match upstream.bytes().await {
             Ok(payload) => payload,
@@ -1489,8 +1521,22 @@ async fn completions_inner(
                 return Err(internal(error));
             }
         };
+        let reported_usage = if miser_dlp::stream::is_sse_content_type(&content_type) {
+            usage_from_sse(&payload)
+        } else {
+            usage_from_json(&payload)
+        };
+        if let (Some(key), Some(price), Some((prompt, completion))) =
+            (&authenticated_key, price, reported_usage)
+        {
+            state.quotas.adjust_spend(
+                &key.id,
+                (prompt as f64 + completion as f64 - estimated_tokens) / 1000.0 * price,
+                reserved_window,
+            );
+        }
         let (prompt_tokens, completion_tokens) =
-            usage_from_sse(&payload).unwrap_or((0, estimated_tokens as u64));
+            reported_usage.unwrap_or((0, estimated_tokens as u64));
         let tier_name = format_tier(effective_tier);
         record_usage(
             &state,
@@ -1515,12 +1561,16 @@ async fn completions_inner(
         let scan =
             miser_dlp::stream::scan_output_body(&dlp_engine, &dlp_policy, &content_type, &payload)
                 .map_err(dlp_error_response)?;
-        dlp_verdict = dlp_verdict.merge(DlpVerdict::from_outcome(&scan.outcome));
+        let output_verdict = DlpVerdict::from_outcome(&scan.outcome);
+        dlp_verdict = dlp_verdict.merge(output_verdict);
         record_dlp_outcome_metrics(&state, &dlp_policy, "output", &scan.outcome);
         if !scan.outcome.is_clean() {
-            state
-                .dlp
-                .emit_findings(&output_ctx, &scan.outcome, dlp_verdict.as_str());
+            state.dlp.emit_findings(
+                &output_ctx,
+                &scan.outcome,
+                output_verdict.as_str(),
+                dlp_engine.mode(),
+            );
             tracing::warn!(
                 request_id = %request_id,
                 policy = %dlp_policy,
@@ -1701,10 +1751,11 @@ async fn completions_inner(
 /// produced it. Open-access mode (no admin key and an empty key store) has no
 /// tenants to separate, and every caller is the same operator, so it shares one
 /// partition rather than each getting a private one that could never hit.
-fn semantic_tenant(key: Option<&auth::ApiKey>) -> String {
-    match key {
-        Some(key) => key.id.clone(),
-        None => OPEN_ACCESS_TENANT.to_owned(),
+fn semantic_tenant(key: Option<&auth::ApiKey>, scope: Option<(&str, u64)>) -> String {
+    let tenant = key.map_or(OPEN_ACCESS_TENANT, |key| key.id.as_str());
+    match scope {
+        Some((policy, generation)) => format!("{generation}:{tenant}:{policy}"),
+        None => tenant.to_owned(),
     }
 }
 
@@ -1789,22 +1840,16 @@ fn record_usage(
 /// `usage.prompt_tokens` / `usage.completion_tokens` from a provider payload,
 /// defaulting to 0 when the provider reported no usage block.
 fn usage_tokens(payload: &[u8]) -> (u64, u64) {
-    serde_json::from_slice::<Value>(payload)
-        .ok()
-        .and_then(|body| body.get("usage").cloned())
-        .map(|usage| {
-            (
-                usage
-                    .get("prompt_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-                usage
-                    .get("completion_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            )
-        })
-        .unwrap_or((0, 0))
+    usage_from_json(payload).unwrap_or((0, 0))
+}
+
+fn usage_from_json(payload: &[u8]) -> Option<(u64, u64)> {
+    let body: Value = serde_json::from_slice(payload).ok()?;
+    let usage = body.get("usage")?;
+    let prompt = usage.get("prompt_tokens").and_then(Value::as_u64);
+    let completion = usage.get("completion_tokens").and_then(Value::as_u64);
+    (prompt.is_some() || completion.is_some())
+        .then(|| (prompt.unwrap_or(0), completion.unwrap_or(0)))
 }
 
 /// Conservative token estimate for one upstream call, used for budget
@@ -1999,12 +2044,13 @@ fn internal<E: std::fmt::Display>(error: E) -> (StatusCode, Json<Value>) {
     )
 }
 
-fn require_admin(
-    state: &AppState,
-    headers: &axum::http::HeaderMap,
-) -> Result<(), (StatusCode, Json<Value>)> {
-    if auth::admin_auth(headers, &state.admin_key) {
-        Ok(())
+async fn require_dlp_admin(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    if auth::admin_auth(request.headers(), &state.admin_key) {
+        Ok(next.run(request).await)
     } else {
         Err(auth::json_error(
             "admin access required",
@@ -2013,11 +2059,26 @@ fn require_admin(
     }
 }
 
-fn audit_dlp(state: &AppState, headers: &axum::http::HeaderMap, action: &str, target: &str) {
+fn dlp_change_response(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    action: &str,
+    target: &str,
+    mut status: Value,
+) -> Json<Value> {
+    state.metrics.dlp_policy_reloads_total.inc();
     let actor = state.admin_actor(headers);
-    let _ = state
+    status["audit_recorded"] = match state
         .audit
-        .append_outcome(&actor, action, target, "success");
+        .append_outcome(&actor, action, target, "success")
+    {
+        Ok(()) => Value::Bool(true),
+        Err(error) => {
+            tracing::error!(%error, action, "DLP change applied, but audit append failed");
+            Value::Bool(false)
+        }
+    };
+    Json(status)
 }
 
 fn key_policy_conflict(state: &AppState, config: &DlpConfig) -> Option<String> {
@@ -2066,12 +2127,8 @@ where
     }
 }
 
-async fn get_dlp(
-    State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    require_admin(&state, &headers)?;
-    Ok(Json(state.dlp.status_value()))
+async fn get_dlp(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(state.dlp.status_value())
 }
 
 async fn replace_dlp(
@@ -2079,7 +2136,10 @@ async fn replace_dlp(
     headers: axum::http::HeaderMap,
     Json(config): Json<DlpConfig>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    require_admin(&state, &headers)?;
+    let _bindings = state
+        .dlp_bindings
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(conflict) = key_policy_conflict(&state, &config) {
         return Err(auth::json_error(&conflict, StatusCode::CONFLICT));
     }
@@ -2090,9 +2150,13 @@ async fn replace_dlp(
             Ok(())
         })
         .map_err(|message| auth::json_error(&message, StatusCode::BAD_REQUEST))?;
-    state.metrics.dlp_policy_reloads_total.inc();
-    audit_dlp(&state, &headers, "update_dlp", "config");
-    Ok(Json(status))
+    Ok(dlp_change_response(
+        &state,
+        &headers,
+        "update_dlp",
+        "config",
+        status,
+    ))
 }
 
 async fn patch_dlp(
@@ -2100,7 +2164,6 @@ async fn patch_dlp(
     headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    require_admin(&state, &headers)?;
     let Some(object) = body.as_object() else {
         return Err(auth::json_error(
             "request body must be a JSON object",
@@ -2118,6 +2181,10 @@ async fn patch_dlp(
     let mode = required_patch::<DlpMode>(&body, "mode")?;
     let default_policy = required_patch::<String>(&body, "default_policy")?;
     let max_scan_bytes = required_patch::<usize>(&body, "max_scan_bytes")?;
+    let _bindings = state
+        .dlp_bindings
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
     let status = state
         .dlp
         .update_engine(|current| {
@@ -2136,17 +2203,19 @@ async fn patch_dlp(
             Ok(())
         })
         .map_err(|message| auth::json_error(&message, StatusCode::BAD_REQUEST))?;
-    state.metrics.dlp_policy_reloads_total.inc();
-    audit_dlp(&state, &headers, "update_dlp", "config");
-    Ok(Json(status))
+    Ok(dlp_change_response(
+        &state,
+        &headers,
+        "update_dlp",
+        "config",
+        status,
+    ))
 }
 
 async fn get_dlp_policy(
     State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    require_admin(&state, &headers)?;
     let config = state.dlp.config();
     let Some(policy) = config.policies.get(&name) else {
         return Err(auth::json_error(
@@ -2163,7 +2232,6 @@ async fn put_dlp_policy(
     Path(name): Path<String>,
     Json(policy): Json<DlpPolicyConfig>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    require_admin(&state, &headers)?;
     if name.trim().is_empty() {
         return Err(auth::json_error(
             "DLP policy name must not be empty",
@@ -2171,6 +2239,10 @@ async fn put_dlp_policy(
         ));
     }
     let policy_for_update = policy;
+    let _bindings = state
+        .dlp_bindings
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
     let status = state
         .dlp
         .update_engine(|current| {
@@ -2178,9 +2250,13 @@ async fn put_dlp_policy(
             Ok(())
         })
         .map_err(|message| auth::json_error(&message, StatusCode::BAD_REQUEST))?;
-    state.metrics.dlp_policy_reloads_total.inc();
-    audit_dlp(&state, &headers, "update_dlp_policy", &name);
-    Ok(Json(status))
+    Ok(dlp_change_response(
+        &state,
+        &headers,
+        "update_dlp_policy",
+        &name,
+        status,
+    ))
 }
 
 async fn delete_dlp_policy(
@@ -2188,7 +2264,10 @@ async fn delete_dlp_policy(
     headers: axum::http::HeaderMap,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    require_admin(&state, &headers)?;
+    let _bindings = state
+        .dlp_bindings
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
     let config = state.dlp.config();
     if !config.policies.contains_key(&name) {
         return Err(auth::json_error(
@@ -2219,16 +2298,19 @@ async fn delete_dlp_policy(
             Ok(())
         })
         .map_err(|message| auth::json_error(&message, StatusCode::BAD_REQUEST))?;
-    state.metrics.dlp_policy_reloads_total.inc();
-    audit_dlp(&state, &headers, "delete_dlp_policy", &name);
-    Ok(Json(status))
+    Ok(dlp_change_response(
+        &state,
+        &headers,
+        "delete_dlp_policy",
+        &name,
+        status,
+    ))
 }
 
 async fn reload_dlp(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    require_admin(&state, &headers)?;
     let Some(path) = state.config_path.clone() else {
         return Err(auth::json_error(
             "gateway was started without a config file path",
@@ -2247,6 +2329,10 @@ async fn reload_dlp(
             StatusCode::BAD_REQUEST,
         )
     })?;
+    let _bindings = state
+        .dlp_bindings
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(conflict) = key_policy_conflict(&state, &parsed.dlp) {
         return Err(auth::json_error(&conflict, StatusCode::CONFLICT));
     }
@@ -2260,9 +2346,13 @@ async fn reload_dlp(
             Ok(())
         })
         .map_err(|message| auth::json_error(&message, StatusCode::BAD_REQUEST))?;
-    state.metrics.dlp_policy_reloads_total.inc();
-    audit_dlp(&state, &headers, "reload_dlp", "config");
-    Ok(Json(status))
+    Ok(dlp_change_response(
+        &state,
+        &headers,
+        "reload_dlp",
+        "config",
+        status,
+    ))
 }
 
 async fn rollback_dlp(
@@ -2270,7 +2360,6 @@ async fn rollback_dlp(
     headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    require_admin(&state, &headers)?;
     let generation = match body.get("generation") {
         None | Some(Value::Null) => None,
         Some(value) => Some(serde_json::from_value::<u64>(value.clone()).map_err(|_| {
@@ -2280,34 +2369,40 @@ async fn rollback_dlp(
             )
         })?),
     };
+    let _bindings = state
+        .dlp_bindings
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
     let status = state
         .dlp
-        .rollback(generation)
-        .map_err(|message| auth::json_error(&message, StatusCode::BAD_REQUEST))?;
-    state.metrics.dlp_policy_reloads_total.inc();
-    audit_dlp(
+        .rollback(generation, |candidate| {
+            key_policy_conflict(&state, candidate)
+        })
+        .map_err(|error| match error {
+            dlp::RollbackError::Invalid(message) => {
+                auth::json_error(&message, StatusCode::BAD_REQUEST)
+            }
+            dlp::RollbackError::KeyPolicyConflict(message) => {
+                auth::json_error(&message, StatusCode::CONFLICT)
+            }
+        })?;
+    Ok(dlp_change_response(
         &state,
         &headers,
         "rollback_dlp",
         &generation.map_or_else(|| "previous".to_string(), |value| value.to_string()),
-    );
-    Ok(Json(status))
+        status,
+    ))
 }
 
-async fn list_dlp_versions(
-    State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    require_admin(&state, &headers)?;
-    Ok(Json(state.dlp.versions_value()))
+async fn list_dlp_versions(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(state.dlp.versions_value())
 }
 
 async fn simulate_dlp(
     State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    require_admin(&state, &headers)?;
     let Some(policy) = body
         .get("policy")
         .and_then(Value::as_str)
@@ -2442,6 +2537,10 @@ async fn create_key(
     let dlp_policy = patch_field::<String>(&body, "dlp_policy")
         .map_err(|message| auth::json_error(&message, StatusCode::BAD_REQUEST))?
         .map(|inner| inner.filter(|value| !value.trim().is_empty()));
+    let _bindings = state
+        .dlp_bindings
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(Some(policy)) = &dlp_policy {
         if !state.dlp.policy_exists(policy) {
             return Err(auth::json_error(
@@ -2610,6 +2709,10 @@ async fn update_key(
     let dlp_policy = patch_field::<String>(&body, "dlp_policy")
         .map_err(|message| auth::json_error(&message, StatusCode::BAD_REQUEST))?
         .map(|inner| inner.filter(|value| !value.trim().is_empty()));
+    let _bindings = state
+        .dlp_bindings
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(Some(policy)) = &dlp_policy {
         if !state.dlp.policy_exists(policy) {
             return Err(auth::json_error(
@@ -2965,6 +3068,7 @@ mod integration_tests {
             config_path: None,
             classifier: create_classifier(config.classifier.clone()).unwrap(),
             dlp,
+            dlp_bindings: Default::default(),
             policy: PolicyEngine::new(config.clone()),
             provider: Provider::new(ProviderConfig {
                 base_url,
@@ -6658,7 +6762,7 @@ mod integration_tests {
     }
 
     #[tokio::test]
-    async fn dlp_cache_hit_applies_the_requesting_keys_output_policy() {
+    async fn dlp_tighter_output_policy_does_not_reuse_a_permissive_keys_cache() {
         let upstream = spawn_mock_upstream(
             Duration::ZERO,
             StatusCode::OK,
@@ -6708,7 +6812,144 @@ mod integration_tests {
         let text_b = String::from_utf8_lossy(&bytes_b);
         assert!(text_b.contains("dlp_blocked_output"), "{text_b}");
         assert!(!text_b.contains("123-45-6789"), "raw SSN leaked: {text_b}");
-        assert_eq!(upstream.requests().await.len(), 1);
+        assert_eq!(upstream.requests().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn disabling_cache_disables_exact_hits_too() {
+        let upstream =
+            spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
+        let state = test_state_with("", upstream.base_url.clone(), |config| {
+            config.cache.enabled = false
+        });
+        let app = build_router(state);
+        for _ in 0..2 {
+            let (status, headers, _) = send_raw(
+                app.clone(),
+                "POST",
+                "/v1/chat/completions",
+                None,
+                Some(user_prompt("hello")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(response_header(&headers, "x-miser-cache"), Some("miss"));
+        }
+        assert_eq!(upstream.requests().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn dlp_policy_reload_invalidates_exact_and_semantic_results() {
+        let upstream = spawn_mock_upstream(
+            Duration::ZERO,
+            StatusCode::OK,
+            "application/json",
+            Some(chat_completion_with_content("review-marker")),
+        )
+        .await;
+        let mut state = test_state_with("admin-secret", upstream.base_url.clone(), |config| {
+            config.dlp = dlp_config(
+                "enforce",
+                "standard",
+                json!({
+                    "standard": {"direction": "output", "rules": {"fixture": {"pattern": "review-marker", "action": "redact"}}}
+                }),
+            );
+        });
+        state.config.cache.semantic_enabled = true;
+        let app = build_router(state);
+        let key = dlp_key(&app, "admin-secret", None).await;
+        let first = user_prompt("what is the weather in paris");
+        let equivalent = user_prompt("what  is  the  weather  in  paris");
+        for (payload, cache) in [
+            (&first, "miss"),
+            (&first, "hit-exact"),
+            (&equivalent, "hit-semantic"),
+        ] {
+            let (status, headers, body) = send_raw(
+                app.clone(),
+                "POST",
+                "/v1/chat/completions",
+                Some(&key),
+                Some(payload.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(response_header(&headers, "x-miser-cache"), Some(cache));
+            assert!(String::from_utf8_lossy(&body).contains("[REDACTED:fixture]"));
+        }
+        let (changed, _) = send(app.clone(), "PUT", "/admin/dlp/policies/standard", Some("admin-secret"), Some(json!({
+            "direction": "output", "rules": {"fixture": {"pattern": "review-marker", "action": "block"}}
+        }))).await;
+        assert_eq!(changed, StatusCode::OK);
+        for payload in [first, equivalent] {
+            let (status, headers, _) = send_raw(
+                app.clone(),
+                "POST",
+                "/v1/chat/completions",
+                Some(&key),
+                Some(payload),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(response_header(&headers, "x-miser-dlp"), Some("blocked"));
+        }
+        assert_eq!(upstream.requests().await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn dlp_buffered_stream_charges_reported_usage_even_when_blocked() {
+        let usage = json!({"prompt_tokens": 2, "completion_tokens": 3});
+        for (kind, payload, expected) in [
+            (
+                "text/event-stream; charset=utf-8",
+                format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"review-marker\"}}}}]}}\n\ndata: {{\"usage\":{usage},\"choices\":[]}}\n\ndata: [DONE]\n\n"
+                ),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "application/json",
+                json!({"usage": usage, "choices":[{"message":{"content":"ordinary response"}}]})
+                    .to_string(),
+                StatusCode::OK,
+            ),
+        ] {
+            let upstream =
+                spawn_mock_upstream(Duration::ZERO, StatusCode::OK, kind, Some(payload)).await;
+            let state = test_state_with("admin-secret", upstream.base_url.clone(), |config| {
+                config.extra.insert("price_per_1k_usd".into(), json!(0.001));
+                config.dlp = dlp_config(
+                    "enforce",
+                    "output",
+                    json!({
+                        "output": {"direction": "output", "rules": {"fixture": {"pattern": "review-marker", "action": "block"}}}
+                    }),
+                );
+            });
+            let (id, key) = state
+                .auth
+                .create_key_full("metered", "-", vec![], None, Some(0.00003), None)
+                .unwrap();
+            let usage_ledger = Arc::clone(&state.usage);
+            let app = build_router(state);
+            for _ in 0..2 {
+                let mut request = user_prompt("hello");
+                request["stream"] = json!(true);
+                let (status, _, _) = send_raw(
+                    app.clone(),
+                    "POST",
+                    "/v1/chat/completions",
+                    Some(&key),
+                    Some(request),
+                )
+                .await;
+                assert_eq!(status, expected, "{kind}");
+            }
+            let used = usage_ledger.summarize(None, Some(&id), None);
+            assert_eq!((used.prompt_tokens, used.completion_tokens), (4, 6));
+            assert_eq!(upstream.requests().await.len(), 2);
+        }
     }
 
     #[tokio::test]
@@ -7302,6 +7543,160 @@ mod integration_tests {
             let (status, _) = send(app.clone(), method, uri, None, body).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
         }
+    }
+
+    #[tokio::test]
+    async fn dlp_admin_authorizes_before_reading_request_bodies() {
+        let app = build_router(test_state("admin-secret"));
+        let tenant = dlp_key(&app, "admin-secret", None).await;
+        for (bearer, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(tenant.as_str()), StatusCode::UNAUTHORIZED),
+            (Some("admin-secret"), StatusCode::BAD_REQUEST),
+        ] {
+            let mut request = axum::http::Request::builder()
+                .method("PATCH")
+                .uri("/admin/dlp")
+                .header("content-type", "application/json");
+            if let Some(bearer) = bearer {
+                request = request.header("authorization", format!("Bearer {bearer}"));
+            }
+            let body = Body::from_stream(futures_util::stream::once(async move {
+                assert_eq!(
+                    expected,
+                    StatusCode::BAD_REQUEST,
+                    "unauthorized body was polled"
+                );
+                Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"{"))
+            }));
+            let result = app
+                .clone()
+                .oneshot(request.body(body).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(result.status(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn dlp_rollback_preserves_policy_bindings() {
+        let state = test_state_with("admin-secret", "http://127.0.0.1:9".into(), |config| {
+            config.dlp = dlp_config(
+                "enforce",
+                "standard",
+                json!({"standard":{"direction":"input"}}),
+            );
+        });
+        let app = build_router(state);
+        let (status, before) =
+            send(app.clone(), "GET", "/admin/dlp", Some("admin-secret"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, after) = send(app.clone(), "PUT", "/admin/dlp/policies/strict", Some("admin-secret"), Some(json!({"direction":"input", "rules":{"fixture":{"pattern":"review-marker","action":"block"}}}))).await;
+        assert_eq!(status, StatusCode::OK);
+        let tenant = dlp_key(&app, "admin-secret", Some("strict")).await;
+        let (status, _) = send(
+            app.clone(),
+            "POST",
+            "/admin/dlp/rollback",
+            Some("admin-secret"),
+            Some(json!({"generation": before["generation"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (_, current) = send(app.clone(), "GET", "/admin/dlp", Some("admin-secret"), None).await;
+        assert_eq!(current["generation"], after["generation"]);
+        let (status, _) = send(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            Some(&tenant),
+            Some(user_prompt("review-marker")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn dlp_events_use_the_mode_that_scanned_the_response() {
+        let sentiel = spawn_mock_sentiel(StatusCode::OK).await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let upstream = Router::new().route(
+            "/chat/completions",
+            post({
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                move || async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    Json(json!({"choices":[{"message":{"content":"review-marker"}}]}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let state = test_state_with("admin-secret", base_url, |config| {
+            config.dlp = dlp_config(
+                "enforce",
+                "standard",
+                json!({"standard": {
+                    "direction": "output", "rules": {"fixture": {"pattern": "review-marker", "action": "block"}}
+                }}),
+            );
+            config.dlp.sentiel.enabled = true;
+            config.dlp.sentiel.url = sentiel.url.clone();
+        });
+        let app = build_router(state);
+        let in_flight = tokio::spawn(send_raw(
+            app.clone(),
+            "POST",
+            "/v1/chat/completions",
+            Some("admin-secret"),
+            Some(user_prompt("hello")),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .unwrap();
+        let (status, changed) = send(
+            app,
+            "PATCH",
+            "/admin/dlp",
+            Some("admin-secret"),
+            Some(json!({"mode":"monitor"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(changed["mode"], "monitor");
+        release.notify_one();
+        assert_eq!(in_flight.await.unwrap().0, StatusCode::FORBIDDEN);
+        let (_, event) = wait_for_sentiel_event(&sentiel).await;
+        assert_eq!(event["data"]["verdict"], "blocked");
+        assert_eq!(event["data"]["mode"], "enforce");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dlp_reports_when_a_published_change_cannot_be_audited() {
+        let mut state = test_state("admin-secret");
+        let path = unique_temp_path("miser_test_audit_directory", "test");
+        std::fs::create_dir(&path).unwrap();
+        state.audit = Arc::new(auth::AuditLog::new(path.clone()));
+        let app = build_router(state);
+        let (status, changed) = send(
+            app.clone(),
+            "PUT",
+            "/admin/dlp/policies/review",
+            Some("admin-secret"),
+            Some(json!({"direction":"output"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(changed["audit_recorded"], false);
+        let (_, current) = send(app, "GET", "/admin/dlp", Some("admin-secret"), None).await;
+        assert_eq!(current["generation"], changed["generation"]);
+        assert!(current["policies"]["review"].is_object());
+        std::fs::remove_dir(path).unwrap();
     }
 
     #[tokio::test]

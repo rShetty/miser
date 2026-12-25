@@ -1007,15 +1007,15 @@ async fn dlp_multi_tenant_cache_isolation() {
     let email = sample_email();
     let prompt = "shared OUTPUT_EMAIL";
 
-    // Tenant A's permissive policy lets the raw response enter the shared cache.
+    // Tenant A's permissive policy can reuse its own response, but not
+    // a differently governed tenant's cache entry.
     let response = harness.chat(&allow_only, prompt, false).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body: Value = response.json().await.unwrap();
     assert!(body.to_string().contains(&email));
     let upstream_after_first = harness.upstream_count().await;
 
-    // Tenant B's strict output policy must block the cached raw response rather
-    // than serving tenant A's unredacted answer.
+    // Tenant B must see its own output policy applied to a fresh response.
     let response = harness.chat(&strict, prompt, false).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert_eq!(header(&response, "x-miser-dlp"), Some("blocked"));
@@ -1027,11 +1027,11 @@ async fn dlp_multi_tenant_cache_isolation() {
     );
     assert_eq!(
         harness.upstream_count().await,
-        upstream_after_first,
-        "cached response should be scanned before any upstream call"
+        upstream_after_first + 1,
+        "the strict policy cannot reuse tenant A's cached response"
     );
 
-    // Tenant C's redact policy receives a cache hit sanitized for its own policy.
+    // Tenant C caches only its redacted response. Tenant B cannot reuse it.
     let response = harness.chat(&standard, prompt, false).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(header(&response, "x-miser-dlp"), Some("redacted"));
@@ -1041,7 +1041,12 @@ async fn dlp_multi_tenant_cache_isolation() {
         "raw email leaked across tenants: {body}"
     );
     assert!(body.contains("[REDACTED:email]"), "{body}");
-    assert_eq!(harness.upstream_count().await, upstream_after_first);
+    assert_eq!(harness.upstream_count().await, upstream_after_first + 2);
+    let cached = harness.chat(&standard, prompt, false).await;
+    assert_eq!(header(&cached, "x-miser-cache"), Some("hit-exact"));
+    let strict_response = harness.chat(&strict, prompt, false).await;
+    assert_eq!(strict_response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(harness.upstream_count().await, upstream_after_first + 3);
 
     let log = harness.shutdown().await;
     assert!(!log.contains(&email), "raw email leaked into gateway log");

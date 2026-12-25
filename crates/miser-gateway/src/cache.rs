@@ -65,6 +65,9 @@ impl ResponseCache {
         headers: axum::http::HeaderMap,
         tier: String,
     ) {
+        if self.max_entries == 0 {
+            return;
+        }
         if let Ok(mut entries) = self.entries.lock() {
             if entries.len() >= self.max_entries {
                 if let Some(&oldest_key) = entries
@@ -116,6 +119,22 @@ pub fn request_hash(body: &serde_json::Value) -> u64 {
     hash
 }
 
+/// Namespace a request hash when the stored body may have been altered by DLP.
+/// Keep policy identity and generation in the key, not in the response body.
+pub fn scoped_request_hash(body: &serde_json::Value, scope: Option<(&str, u64)>) -> u64 {
+    let mut hash = request_hash(body);
+    if let Some((policy, generation)) = scope {
+        for byte in std::iter::once(0)
+            .chain(generation.to_le_bytes())
+            .chain(policy.bytes())
+        {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(1099511628211);
+        }
+    }
+    hash
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +153,19 @@ mod tests {
                 "trivial".into(),
             );
         }
+    }
+
+    #[test]
+    fn zero_capacity_does_not_retain_responses() {
+        let cache = ResponseCache::new(0, 60);
+        cache.store(
+            1,
+            bytes::Bytes::from_static(b"response"),
+            axum::http::StatusCode::OK,
+            Default::default(),
+            "trivial".into(),
+        );
+        assert!(cache.get(1).is_none());
     }
 
     #[test]
