@@ -578,18 +578,32 @@ fn visit_request_fields(body: &mut Value, visit: &mut dyn FnMut(&str, &mut Strin
                             }
                         }
                     }
-                    _ => {}
+                    _ => {
+                        // Non-text content parts (image_url, input_audio, file)
+                        // are deliberately excluded: they are binary/base64
+                        // payloads where regex matching is noise and unbounded.
+                        // See docs/DLP.md coverage boundaries.
+                    }
+                }
+            }
+            if let Some(function_call) = message.get_mut("function_call") {
+                if let Some(arguments) = function_call.get_mut("arguments") {
+                    visit_arguments(
+                        arguments,
+                        &format!("messages[{index}].function_call.arguments"),
+                        visit,
+                    );
                 }
             }
             if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
                 for (call_index, call) in calls.iter_mut().enumerate() {
-                    if let Some(Value::String(arguments)) = call.pointer_mut("/function/arguments")
-                    {
-                        visit(
+                    if let Some(arguments) = call.pointer_mut("/function/arguments") {
+                        visit_arguments(
+                            arguments,
                             &format!(
                                 "messages[{index}].tool_calls[{call_index}].function.arguments"
                             ),
-                            arguments,
+                            visit,
                         );
                     }
                 }
@@ -644,6 +658,19 @@ fn visit_response_fields(body: &mut Value, visit: &mut dyn FnMut(&str, &mut Stri
                 visit(&format!("choices[{index}].text"), text);
             }
         }
+    }
+}
+
+/// Visit tool arguments whether they are a JSON string (OpenAI canonical) or an
+/// object/array (some clients and providers accept structured arguments).
+fn visit_arguments(
+    value: &mut Value,
+    path: &str,
+    visit: &mut dyn FnMut(&str, &mut String),
+) {
+    match value {
+        Value::String(text) => visit(path, text),
+        other => walk_strings(other, path, visit),
     }
 }
 
@@ -912,6 +939,80 @@ mod tests {
             .findings
             .iter()
             .any(|finding| finding.field == "choices[0].message.refusal"));
+    }
+
+    #[test]
+    fn scans_legacy_function_call_and_object_form_tool_arguments() {
+        let engine = engine(
+            DlpMode::Enforce,
+            policy(
+                DlpDirection::Input,
+                json!({"email": {"action": "redact", "severity": "medium"}}),
+            ),
+        );
+        let email = ["ada", "@", "example.com"].concat();
+        let mut body = json!({
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "function_call": {
+                        "name": "send",
+                        "arguments": format!("{{\"email\":\"{email}\"}}")
+                    }
+                },
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "index": 0,
+                        "type": "function",
+                        "function": {"name": "send", "arguments": {"email": email}}
+                    }]
+                }
+            ]
+        });
+        let outcome = engine.inspect_request("standard", &mut body).unwrap();
+        assert!(outcome.changed);
+        assert_eq!(
+            body["messages"][0]["function_call"]["arguments"],
+            "{\"email\":\"[REDACTED:email]\"}"
+        );
+        assert_eq!(
+            body["messages"][1]["tool_calls"][0]["function"]["arguments"]["email"],
+            "[REDACTED:email]"
+        );
+        assert!(outcome
+            .findings
+            .iter()
+            .any(|finding| finding.field == "messages[0].function_call.arguments"));
+        assert!(outcome.findings.iter().any(|finding| {
+            finding.field == "messages[1].tool_calls[0].function.arguments.email"
+        }));
+    }
+
+    #[test]
+    fn non_text_content_parts_are_documented_exclusions() {
+        let engine = engine(
+            DlpMode::Enforce,
+            policy(
+                DlpDirection::Input,
+                json!({"email": {"action": "redact", "severity": "medium"}}),
+            ),
+        );
+        let email = ["ada", "@", "example.com"].concat();
+        let mut body = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "safe"},
+                    {"type": "image_url", "image_url": {"url": email}}
+                ]
+            }]
+        });
+        let outcome = engine.inspect_request("standard", &mut body).unwrap();
+        assert!(outcome.is_clean());
+        assert_eq!(body["messages"][0]["content"][1]["image_url"]["url"], email);
     }
 
     #[test]

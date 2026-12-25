@@ -124,14 +124,17 @@ action).
 
 - `messages[*].content` when it is a JSON string
 - `messages[*].content[*].text` for content parts whose `type == "text"`
-- `messages[*].tool_calls[*].function.arguments`
+- `messages[*].tool_calls[*].function.arguments` (JSON string or object/array; object forms are walked string-by-string)
+- legacy `messages[*].function_call.arguments` (JSON string or object/array)
 - `tools[*].function.description`
 - all string values under `tools[*].function.parameters`
 - assistant/tool messages are included because they are in `messages`
+- **Non-text content parts** (`image_url`, `input_audio`, `file`, and other non-`text` part types) are deliberately **not scanned**. They are binary or base64 payloads where regex matching produces false positives and unbounded work; they are passed through unchanged.
 
 ### Non-streaming output (`direction = output | both`)
 
 - `choices[*].message.content`
+- `choices[*].message.reasoning`, `reasoning_content`, and `refusal`
 - `choices[*].message.tool_calls[*].function.arguments`
 - `choices[*].text` (legacy completions)
 
@@ -154,13 +157,15 @@ through untouched.
 - `developer`/`system` message content is part of `messages[*].content`, so it
   is scanned like user content.
 - Tool result content stored in message content is scanned; arbitrary unknown
-  JSON extension fields are not walked except under tool parameters.
+  JSON extension fields are not walked except under tool parameters and
+  tool/function arguments.
 - Streaming `function.name` and non-streaming tool names are not rewritten;
   rewriting a function name would break client tool dispatch. Arguments and
   content are scanned.
-- Non-streaming reasoning fields are not currently part of the response walker;
-  streaming reasoning deltas are scanned.
-- No binary/base64 decoding is performed on image/audio parts.
+- Reasoning (`reasoning`, `reasoning_content`), refusal, content, and tool
+  arguments are scanned identically on streaming and non-streaming paths.
+- No binary/base64 decoding is performed on image/audio parts; non-text content
+  parts are explicitly excluded; see §4 Input.
 
 ---
 
@@ -737,8 +742,9 @@ Build the model locally with `cd formal/lean && lake build`.
 - Sink configuration (Sentiel URL/token/queue) is startup-only.
 - Detector coverage is regex/validator based; no ML models and no non-text
   scanning.
-- Streaming `function.name` is not rewritten; non-streaming reasoning fields are
-  not yet in the response walker.
+- Streaming `function.name` is not rewritten; tool/function names are left intact
+  so client dispatch works. Arguments, content, reasoning, and refusal are scanned
+  on both streaming and non-streaming paths.
 - Sentiel event type uses `llm_cost` with `data.kind = "dlp_finding"` because
   the current Sentiel ingest schema does not define a dedicated `dlp_finding`
   event type; the metadata carries the phase/verdict/findings.
