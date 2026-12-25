@@ -320,6 +320,7 @@ entropy_secret = { action = "block", severity = "high" }
 enabled = false
 url = "http://localhost:8585" # base URL, or full /api/events URL
 token_env = "SENTIEL_INGEST_TOKEN"
+# token_file = "/run/secrets/sentiel_token"  # mode-600 secret-file reference
 timeout_ms = 2000
 queue_capacity = 1024
 # token = "..."               # optional startup-only literal fallback (masked in admin responses)
@@ -376,7 +377,7 @@ to the tamper-evident audit log.
 
 Response fields: `generation`, `config_hash`, `mode`, `default_policy`,
 `max_scan_bytes`, `policies`, and `sentiel` status
-(`enabled`, `url`, `token_env`, `token_configured`, `timeout_ms`,
+(`enabled`, `url`, `token_env`, `token_file`, `token_configured`, `timeout_ms`,
 `queue_capacity`). The literal Sentiel token is never returned and is masked as
 `[redacted]` in any serialized config.
 
@@ -515,7 +516,9 @@ own DLP scanner sees only this metadata.
 - Non-blocking `try_send` from the request path; full/closed queue increments
   `miser_dlp_events_dropped_total` and logs a warning, never fails the request.
 - Bearer token resolved from `token_env` (default `SENTIEL_INGEST_TOKEN`),
-  falling back to startup-only `token` if the env var is unset/empty.
+  then startup-only `token_file` (read and trimmed at startup; unreadable files
+  fail startup), then startup-only literal `token` as fallback. Prefer env vars
+  or `token_file` over storing a literal token in the config file.
 - One retry after 100 ms for 5xx responses or transport errors. Final failure
   increments `miser_dlp_events_failed_total`; success increments
   `miser_dlp_events_sent_total`.

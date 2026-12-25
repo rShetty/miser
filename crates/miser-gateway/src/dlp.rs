@@ -269,6 +269,33 @@ impl DlpRuntime {
     }
 }
 
+fn resolve_sentiel_token(config: &DlpSentielConfig) -> Result<Option<String>, String> {
+    if let Some(token) = std::env::var(&config.token_env)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    {
+        return Ok(Some(token));
+    }
+    if let Some(path) = config
+        .token_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    {
+        let token = std::fs::read_to_string(path)
+            .map_err(|error| format!("failed to read dlp.sentiel.token_file '{path}': {error}"))?
+            .trim()
+            .to_string();
+        return Ok((!token.is_empty()).then_some(token));
+    }
+    Ok(config
+        .token
+        .clone()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty()))
+}
+
 fn status_value(state: &RuntimeState) -> Value {
     let masked = mask_config(&state.config);
     let sentiel = &state.config.sentiel;
@@ -283,7 +310,8 @@ fn status_value(state: &RuntimeState) -> Value {
             "enabled": sentiel.enabled,
             "url": sentiel.url,
             "token_env": sentiel.token_env,
-            "token_configured": sentiel.token.is_some(),
+            "token_file": sentiel.token_file,
+            "token_configured": sentiel.token.is_some() || sentiel.token_file.is_some(),
             "timeout_ms": sentiel.timeout_ms,
             "queue_capacity": sentiel.queue_capacity,
         },
@@ -335,17 +363,7 @@ impl DlpEventSink {
         } else {
             format!("{base}/api/events")
         };
-        let token = std::env::var(&config.token_env)
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .or_else(|| {
-                config
-                    .token
-                    .clone()
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-            });
+        let token = resolve_sentiel_token(config)?;
         let timeout = Duration::from_millis(config.timeout_ms.max(1));
         let capacity = config.queue_capacity.max(1);
         let client = reqwest::Client::builder()
@@ -461,6 +479,30 @@ mod tests {
         assert_eq!(rolled["generation"].as_u64(), Some(first_generation + 2));
         let versions = runtime.versions_value();
         assert!(versions["versions"].as_array().unwrap().len() >= 3);
+    }
+
+    #[test]
+    fn token_file_is_preferred_over_literal_token_and_missing_file_fails_startup() {
+        let path = std::env::temp_dir().join(format!(
+            "miser_sentiel_token_{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, "file-secret\n").expect("write token file");
+        let config = DlpSentielConfig {
+            enabled: true,
+            url: "http://localhost".to_string(),
+            token_env: "MISER_TEST_SENTIEL_ENV_UNSET".to_string(),
+            token_file: Some(path.to_string_lossy().into_owned()),
+            token: Some("literal-fallback".to_string()),
+            timeout_ms: 1_000,
+            queue_capacity: 4,
+        };
+        assert_eq!(
+            resolve_sentiel_token(&config).unwrap().as_deref(),
+            Some("file-secret")
+        );
+        let _ = std::fs::remove_file(&path);
+        assert!(resolve_sentiel_token(&config).is_err());
     }
 
     #[test]

@@ -710,8 +710,12 @@ pub struct DlpSentielConfig {
     /// Sentiel base URL, or the full `/api/events` URL.
     pub url: String,
     pub token_env: String,
-    /// Literal fallback when `token_env` is unset/empty. Admin responses mask
-    /// this value.
+    /// Optional path to a mode-600 secret file read at startup when
+    /// `token_env` is unset/empty. Preferred over a literal token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_file: Option<String>,
+    /// Literal fallback when `token_env` and `token_file` are unset/empty.
+    /// Admin responses mask this value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
     #[serde(default = "default_sentiel_timeout_ms")]
@@ -726,6 +730,7 @@ impl Default for DlpSentielConfig {
             enabled: false,
             url: String::new(),
             token_env: default_sentiel_token_env(),
+            token_file: None,
             token: None,
             timeout_ms: default_sentiel_timeout_ms(),
             queue_capacity: default_sentiel_queue_capacity(),
