@@ -752,36 +752,11 @@ place deliberately: removing them couples the operands to "```" remaining in the
 chain, and if that one is ever dropped the shell/bash checks silently become
 live again.
 
-### A real defect this found: escalation out of Hard is a paid no-op
+### A real defect this found: same-model quality escalation
 
-`next_returns_the_configured_route_for_the_escalated_tier` failed on its first
-run, and not because of a test bug. The shipped config has:
-
-```toml
-[tiers.hard]      model = "z-ai/glm-5.3"
-[tiers.reasoning] model = "z-ai/glm-5.3"
-```
-
-`next_tier(Hard) = Reasoning`, so every quality escalation out of the Hard tier
-issues a second, full-price upstream call to the same model, at a larger token
-budget, for an answer the first call already produced. The top of the ladder —
-the most expensive floor, and reachable from a false positive per finding 11 —
-is not actually stronger than the tier below it.
-
-Recorded as `escalation_is_not_a_paid_no_op`, `#[ignore]`d rather than deleted,
-because the fix is a cost decision. Issue #84.
-
-Worth noting how it surfaced: an earlier version of that test asserted
-`escalated.model != current.model`, which would have *passed* and hidden this
-entirely. Comparing against what the config says the parent tier routes to is
-what made the duplicate visible.
-
-The finding is now encoded as a **characterization test** rather than an
-`#[ignore]`d red one. The first attempt used `#[ignore]`, which was wrong for
-this repository: `#[ignore]` here means "needs a live provider key", and the
-live-contract job runs `cargo test --workspace -- --ignored` precisely to run
-everything so marked. A test meant to fail was therefore picked up by the one
-gate whose whole purpose is to run exactly those tests, and "Live Jev contract"
-went red. The test now asserts the *known* duplicate set, so it passes with the
-defect written into the expectation, and fails the moment someone gives
-Reasoning a stronger model — verified in both directions.
+The shipped Hard and Reasoning tiers both used `z-ai/glm-5.3`, so a failed
+quality check could pay for a second call to the same model (#84). The gateway
+now compares the first call's model with the candidate after applying catalog
+pins, if enabled. It skips identical model IDs and still retries if catalog
+routing resolves duplicate configured routes to distinct models. The gateway
+regression test checks the upstream call sequence in both routing modes.

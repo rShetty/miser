@@ -30,7 +30,7 @@ use miser_policy::quality::{QualityScore, deterministic_quality};
 use miser_provider::{Provider, ProviderConfig, safe_response_headers};
 use miser_types::{
     ChatCompletionRequest, ComplexityTier, DlpConfig, DlpDirection, DlpMode, DlpPolicyConfig,
-    GatewayConfig, TierModelRouteConfig,
+    GatewayConfig,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -1190,22 +1190,24 @@ async fn completions_inner(
                         })
                         .unwrap_or(true);
                     if tier_allowed {
-                        if let Some(next_route) =
-                            state.policy.next(&request, &classification).ok().flatten()
-                        {
-                            // Mirror the pre-flight gate: in `fixed` mode the
-                            // configured [tiers.*].model is authoritative, so
-                            // reading a persisted snapshot pin here silently
-                            // overrode the operator's model choice on exactly
-                            // the escalated (hardest) requests.
-                            let escalated_model = if state.catalog.enabled() {
-                                state
-                                    .catalog
-                                    .active_model(escalated_tier)
-                                    .unwrap_or_else(|| next_route.model.clone())
-                            } else {
-                                next_route.model.clone()
-                            };
+                        // Compare the models that would actually be called. A
+                        // catalog pin may replace either configured model.
+                        let next_route = state
+                            .policy
+                            .next(&request, &classification)
+                            .ok()
+                            .flatten()
+                            .and_then(|mut route| {
+                                if state.catalog.enabled() {
+                                    if let Some(model) = state.catalog.active_model(escalated_tier)
+                                    {
+                                        route.model = model;
+                                    }
+                                }
+                                (route.model != selected_route.model).then_some(route)
+                            });
+                        if let Some(next_route) = next_route {
+                            let escalated_model = &next_route.model;
                             let mut escalated_body =
                                 serde_json::to_value(&request).map_err(internal)?;
                             escalated_body["model"] = Value::String(escalated_model.clone());
@@ -1228,7 +1230,7 @@ async fn completions_inner(
                                     safe_response_headers(escalated_upstream.headers());
                                 state.report_upstream_outcome(
                                     escalated_tier,
-                                    &escalated_model,
+                                    escalated_model,
                                     Some(escalated_status),
                                 );
                                 if escalated_status.is_success() {
@@ -1306,10 +1308,7 @@ async fn completions_inner(
                                             // the discarded attempt.
                                             settled_status = escalated_status;
                                             settled_headers = escalated_headers;
-                                            selected_route = TierModelRouteConfig {
-                                                model: escalated_model,
-                                                ..next_route
-                                            };
+                                            selected_route = next_route;
                                             effective_tier = escalated_tier;
                                             escalated = true;
                                             state.metrics.quality_escalations_total.inc();
@@ -1338,7 +1337,7 @@ async fn completions_inner(
                                 state.metrics.upstream_errors_total.inc();
                                 state.report_upstream_outcome(
                                     escalated_tier,
-                                    &escalated_model,
+                                    escalated_model,
                                     None,
                                 );
                             }
@@ -4296,6 +4295,78 @@ mod integration_tests {
             Some("mock-call-1"),
             "the body came from the second call, so its headers must too"
         );
+    }
+
+    #[tokio::test]
+    async fn quality_escalation_compares_the_actual_upstream_models() {
+        use miser_types::{CatalogSnapshot, RoutingMode, TierPin};
+
+        for (configured_next, catalog_next, expected_models) in [
+            ("test/trivial", None, &["test/trivial"][..]),
+            ("test/simple", Some("catalog/first"), &["catalog/first"][..]),
+            (
+                "test/trivial",
+                Some("catalog/next"),
+                &["catalog/first", "catalog/next"][..],
+            ),
+        ] {
+            let upstream =
+                spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
+            let snapshot_path = unique_temp_path("miser_retry_pins", "json");
+            if let Some(next) = catalog_next {
+                let snapshot = CatalogSnapshot {
+                    pins: [
+                        (ComplexityTier::Trivial, "catalog/first"),
+                        (ComplexityTier::Simple, next),
+                    ]
+                    .into_iter()
+                    .map(|(tier, model)| {
+                        (
+                            tier,
+                            TierPin {
+                                model: model.into(),
+                                candidates: vec![model.into()],
+                            },
+                        )
+                    })
+                    .collect(),
+                    ..CatalogSnapshot::default()
+                };
+                std::fs::write(&snapshot_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+            }
+            let mut state = test_state_with("", upstream.base_url.clone(), |config| {
+                config.tiers.get_mut(&ComplexityTier::Simple).unwrap().model =
+                    configured_next.into();
+                config.routing.mode = if catalog_next.is_some() {
+                    RoutingMode::Catalog
+                } else {
+                    RoutingMode::Fixed
+                };
+                config.routing.cache_path = Some(snapshot_path.display().to_string());
+            });
+            if catalog_next.is_some() {
+                std::fs::remove_file(snapshot_path).unwrap();
+            }
+            state.config.quality.enabled = true;
+            state.config.quality.minimum_score = 0.99;
+            state.config.quality.escalate_on_failure = true;
+            let (status, headers, _) = send_raw(
+                build_router(state),
+                "POST",
+                "/v1/chat/completions",
+                None,
+                Some(json!({"model":"auto","messages":[{"role":"user","content":"hi"}]})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let requests = upstream.requests().await;
+            let models: Vec<_> = requests
+                .iter()
+                .map(|request| request["model"].as_str().unwrap())
+                .collect();
+            assert_eq!(models, expected_models);
+            assert_eq!(headers["x-miser-model"], *expected_models.last().unwrap());
+        }
     }
 
     /// A malformed `PATCH` must be rejected, never silently interpreted as

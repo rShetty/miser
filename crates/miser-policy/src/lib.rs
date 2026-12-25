@@ -35,6 +35,8 @@ impl PolicyEngine {
             .ok_or(PolicyError::MissingRoute(tier))
     }
 
+    /// Return the configured route for the next tier. The gateway decides
+    /// whether to retry after resolving any catalog model overrides.
     pub fn next(
         &self,
         request: &ChatCompletionRequest,
@@ -43,24 +45,12 @@ impl PolicyEngine {
         let Some(next_tier) = self.escalated_tier(request, classification) else {
             return Ok(None);
         };
-        let route = self
-            .config
+        self.config
             .tiers
             .get(&next_tier)
             .cloned()
-            .ok_or(PolicyError::MissingRoute(next_tier))?;
-        // A parent tier configured to the same model as the current tier is a
-        // paid no-op: skip escalation rather than issuing an identical request.
-        if let Some(current) = self
-            .config
-            .tiers
-            .get(&self.effective_tier(request, classification))
-        {
-            if current.model == route.model {
-                return Ok(None);
-            }
-        }
-        Ok(Some(route))
+            .map(Some)
+            .ok_or(PolicyError::MissingRoute(next_tier))
     }
 
     /// One tier above the effective tier, when one exists. Drives

@@ -394,12 +394,8 @@ fn escalation_raises_the_tier_by_one() {
 /// returning the current tier's route makes escalation a no-op that still costs
 /// a second upstream call.
 ///
-/// Compared against what the config says the parent tier routes to, not against
-/// "a different model from the current one". Two tiers are *allowed* to share a
-/// model, and asserting they differ would test the config rather than the code.
-/// Whether sharing a model is a good idea is a separate question -- see the
-/// duplicate-route finding for `[tiers.hard]` and `[tiers.reasoning]`, which
-/// both route to `z-ai/glm-5.3` and so make escalation from Hard a paid no-op.
+/// The gateway compares actual models after resolving catalog pins, so two
+/// tiers are allowed to share a configured model here.
 #[test]
 fn next_returns_the_configured_route_for_the_escalated_tier() {
     let config = config();
@@ -427,95 +423,15 @@ fn next_returns_the_configured_route_for_the_escalated_tier() {
             .clone();
 
         let c = classification(from, 0.99);
-        let current = config
-            .tiers
-            .get(&from)
-            .expect("shipped config defines current tier")
-            .model
-            .clone();
-        let escalated = engine.next(&req, &c).expect("no error");
-        if expected == current {
-            assert!(
-                escalated.is_none(),
-                "duplicate parent route must be skipped rather than issued as a paid no-op"
-            );
-            continue;
-        }
-        let escalated = escalated.expect("a distinct tier above exists");
+        let escalated = engine
+            .next(&req, &c)
+            .expect("no error")
+            .expect("a tier above exists");
         assert_eq!(
             escalated.model, expected,
             "next() from {from:?} must return the route configured for {parent:?}"
         );
     }
-}
-
-/// Escalation must not be a no-op: a parent tier that routes to the *same*
-/// model spends a second upstream call for an identical answer.
-///
-/// Currently **true is not the case**: `[tiers.hard]` and `[tiers.reasoning]` both
-/// route to `z-ai/glm-5.3`, so every quality escalation out of the Hard tier is a
-/// full-price call that buys nothing (issue #84).
-///
-/// This asserts the *known* duplicate set rather than asserting there are no
-/// duplicates, so it is a characterization test:
-///
-/// - it passes today, with the defect written into the expectation, so the suite
-///   is green and the cost is visible in the diff;
-/// - it fails the moment someone gives Reasoning a genuinely stronger model,
-///   telling them to update the expectation rather than silently deleting the
-///   check.
-///
-/// Deliberately NOT `#[ignore]`d. In this repository `#[ignore]` means "needs a
-/// live provider key" -- `.github/workflows/verify.yml` runs
-/// `cargo test --workspace -- --ignored` in the live-contract job, so an ignored
-/// red-by-design test breaks that gate. A test that is meant to fail has to
-/// encode the current behaviour instead, or it will be run by the one job whose
-/// whole purpose is to run exactly those tests.
-#[test]
-fn escalation_into_a_duplicate_route_is_known_and_tracked() {
-    let config = config();
-    let pairs = [
-        (ComplexityTier::Trivial, ComplexityTier::Simple),
-        (ComplexityTier::Simple, ComplexityTier::Standard),
-        (ComplexityTier::Standard, ComplexityTier::Hard),
-        (ComplexityTier::Hard, ComplexityTier::Reasoning),
-    ];
-
-    let mut duplicates = Vec::new();
-    for (child, parent) in pairs {
-        // A tier absent from the config has no route to duplicate, so a missing
-        // one is not a finding.
-        let (Some(child_route), Some(parent_route)) =
-            (config.tiers.get(&child), config.tiers.get(&parent))
-        else {
-            continue;
-        };
-        if child_route.model == parent_route.model {
-            duplicates.push((child, parent, child_route.model.clone()));
-        }
-    }
-
-    let actual: Vec<(ComplexityTier, ComplexityTier, String)> = duplicates;
-
-    let known: Vec<(ComplexityTier, ComplexityTier, &str)> = vec![(
-        ComplexityTier::Hard,
-        ComplexityTier::Reasoning,
-        "z-ai/glm-5.3",
-    )];
-
-    let actual_display: Vec<(ComplexityTier, ComplexityTier, &str)> = actual
-        .iter()
-        .map(|(c, p, m)| (*c, *p, m.as_str()))
-        .collect();
-
-    assert_eq!(
-        actual_display, known,
-        "the set of duplicate tier routes changed.\n\
-         If Reasoning now has a genuinely stronger model, this is the fix for \
-         #84 -- delete the entry from `known` and remove the test if there are no \
-         duplicates left. If a new pair has started sharing a model, that is a new \
-         paid no-op and #84 should be reopened."
-    );
 }
 
 // ------------------------------------------------------------ quality gate
