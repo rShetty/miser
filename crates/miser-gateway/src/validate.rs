@@ -18,6 +18,12 @@ pub const KNOWN_CLASSIFIER_STAGES: &[&str] = &[
 pub fn validate_config(config: &GatewayConfig) -> Result<(), String> {
     let mut errors: Vec<String> = Vec::new();
 
+    // Compile the DLP engine at startup so a bad pattern, an unknown detector,
+    // or a missing default policy is reported here rather than per request.
+    if let Err(message) = miser_dlp::DlpEngine::compile(&config.dlp) {
+        errors.push(message);
+    }
+
     if config.tiers.is_empty() {
         errors.push("no tiers configured".to_string());
     }

@@ -15,6 +15,7 @@ clap.workspace = true
 futures-util.workspace = true
 http.workspace = true
 miser-classifier = { path = "../miser-classifier" }
+miser-dlp = { path = "../miser-dlp" }
 miser-policy = { path = "../miser-policy" }
 miser-provider = { path = "../miser-provider" }
 miser-types = { path = "../miser-types" }

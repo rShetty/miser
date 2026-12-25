@@ -27,6 +27,10 @@ pub struct ApiKey {
     /// means the key never expires.
     #[serde(default)]
     pub expires_at: Option<u64>,
+    /// DLP policy name assigned to this key. `None` uses the gateway's
+    /// `[dlp].default_policy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dlp_policy: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -156,6 +160,29 @@ impl AuthManager {
         monthly_budget_usd: Option<f64>,
         expires_at: Option<u64>,
     ) -> Result<(String, String), AuthError> {
+        self.create_key_with_policy(
+            owner,
+            client,
+            allowed_tiers,
+            rate_limit_rpm,
+            monthly_budget_usd,
+            expires_at,
+            None,
+        )
+    }
+
+    /// Like [`Self::create_key_full`], with an optional DLP policy binding.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_key_with_policy(
+        &self,
+        owner: &str,
+        client: &str,
+        allowed_tiers: Vec<String>,
+        rate_limit_rpm: Option<u32>,
+        monthly_budget_usd: Option<f64>,
+        expires_at: Option<u64>,
+        dlp_policy: Option<String>,
+    ) -> Result<(String, String), AuthError> {
         let raw_key = format!("miser_{}", random_key());
         let id = format!("key_{}", &random_key()[..12]);
         let hash = sha256_hex(&raw_key["miser_".len()..]);
@@ -171,6 +198,7 @@ impl AuthManager {
             rate_limit_rpm,
             monthly_budget_usd,
             expires_at,
+            dlp_policy: dlp_policy.filter(|p| !p.trim().is_empty()),
         };
         let mut store = self.store.lock().map_err(|_| AuthError::StoreError)?;
         let key_id = api_key.id.clone();
@@ -254,6 +282,24 @@ impl AuthManager {
         }
         if let Some(budget) = monthly_budget_usd {
             key.monthly_budget_usd = budget;
+        }
+        self.persist(&store)
+    }
+
+    /// Set or clear the DLP policy binding on an existing key.
+    pub fn update_key_dlp_policy(
+        &self,
+        id: &str,
+        dlp_policy: Option<Option<String>>,
+    ) -> Result<(), AuthError> {
+        let mut store = self.store.lock().map_err(|_| AuthError::StoreError)?;
+        let key = store
+            .keys
+            .iter_mut()
+            .find(|k| k.id == id)
+            .ok_or(AuthError::NotFound)?;
+        if let Some(policy) = dlp_policy {
+            key.dlp_policy = policy.filter(|p| !p.trim().is_empty());
         }
         self.persist(&store)
     }

@@ -852,6 +852,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "miser-dlp"
+version = "0.1.0"
+dependencies = [
+ "miser-types",
+ "regex",
+ "serde_json",
+]
+
+[[package]]
 name = "miser-evals"
 version = "0.1.0"
 dependencies = [
@@ -877,6 +886,7 @@ dependencies = [
  "http",
  "http-body-util",
  "miser-classifier",
+ "miser-dlp",
  "miser-policy",
  "miser-provider",
  "miser-types",
