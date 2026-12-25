@@ -2058,15 +2058,9 @@ async fn get_dlp(
 async fn replace_dlp(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
-    Json(body): Json<Value>,
+    Json(config): Json<DlpConfig>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_admin(&state, &headers)?;
-    let config: DlpConfig = serde_json::from_value(body).map_err(|error| {
-        auth::json_error(
-            &format!("dlp config is invalid: {error}"),
-            StatusCode::BAD_REQUEST,
-        )
-    })?;
     if let Some(conflict) = key_policy_conflict(&state, &config) {
         return Err(auth::json_error(&conflict, StatusCode::CONFLICT));
     }
@@ -2148,7 +2142,7 @@ async fn put_dlp_policy(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
     Path(name): Path<String>,
-    Json(body): Json<Value>,
+    Json(policy): Json<DlpPolicyConfig>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_admin(&state, &headers)?;
     if name.trim().is_empty() {
@@ -2157,13 +2151,7 @@ async fn put_dlp_policy(
             StatusCode::BAD_REQUEST,
         ));
     }
-    let policy: DlpPolicyConfig = serde_json::from_value(body).map_err(|error| {
-        auth::json_error(
-            &format!("DLP policy is invalid: {error}"),
-            StatusCode::BAD_REQUEST,
-        )
-    })?;
-    let policy_for_update = policy.clone();
+    let policy_for_update = policy;
     let status = state
         .dlp
         .update_engine(|current| {
