@@ -306,8 +306,12 @@ cannot insert placeholders everywhere.
 A policy may define `allowlist` (array of regex strings). A rule match is
 suppressed **only when an allowlist regex fully matches the matched text**
 (`find` starts at 0 and ends at the match length). Substring matches do not
-allowlist a span. Allowlisted matches are removed before finding counts,
-verdict calculation, redaction, metrics, and Sentiel events.
+allowlist a span. For findings from the zero-width normalization pass, the
+same full-match check applies to the normalized value. This lets an explicitly
+approved value stay unchanged when harmless formatting marks are present.
+Base64 findings still use the whole encoded token for allowlist matching.
+Allowlisted matches are removed before finding counts, verdict calculation,
+redaction, metrics, and Sentiel events.
 
 Example: `allowlist = ["^support@example\\.com$"]` suppresses that mailbox but
 still redacts other addresses and does not suppress

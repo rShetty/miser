@@ -805,9 +805,9 @@ pub struct DlpPolicyConfig {
     pub direction: DlpDirection,
     pub on_match: DlpAction,
     pub rules: BTreeMap<String, DlpRuleConfig>,
-    /// Regex patterns matched against a complete rule match. A match whose
-    /// text matches any allowlist pattern is ignored (suppresses known
-    /// false positives such as a shared support mailbox).
+    /// Full-match regexes for approved values, including the text of a match
+    /// found by the zero-width normalization pass. No matches are implicitly
+    /// allowlisted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowlist: Vec<String>,
 }
