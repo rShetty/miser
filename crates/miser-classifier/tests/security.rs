@@ -285,26 +285,45 @@ async fn the_serving_model_version_is_recorded() {
     assert_eq!(result.jev_model.as_deref(), Some("jev-1.13.0"));
 }
 
-/// Cost is computed from tokens when configured, and absent otherwise.
+/// Either token count can be reported independently; missing usage is not free usage.
 #[tokio::test]
-async fn cost_is_computed_locally_from_tokens() {
-    let base = serve_once(answer(Some(json!(0.1)))).await;
-    let mut c = config(&base);
-    c.cost.enabled = true;
-    c.cost.price_in = 0.042;
-    c.cost.price_out = 0.0;
-    let result = Classifier::new(c)
-        .unwrap()
-        .classify(&req("hello"))
-        .await
-        .unwrap();
-    // 480 input tokens at $0.042 / 1M.
-    let expected = 480.0 / 1_000_000.0 * 0.042;
-    assert!(
-        (result.classifier_cost_usd.expect("cost") - expected).abs() < 1e-12,
-        "cost {:?} != {expected}",
-        result.classifier_cost_usd
-    );
+async fn cost_is_computed_locally_from_reported_tokens() {
+    for (usage, expected) in [
+        (
+            json!({"input_tokens": 500, "output_tokens": 100}),
+            Some(0.0015),
+        ),
+        (json!({"input_tokens": 500}), Some(0.001)),
+        (json!({"output_tokens": 100}), Some(0.0005)),
+        (json!({}), None),
+    ] {
+        let mut body: serde_json::Value = serde_json::from_str(&answer(Some(json!(0.1)))).unwrap();
+        body["usage"] = usage;
+        let base = serve_once(body.to_string()).await;
+        let usage = &body["usage"];
+        let mut config = config(&base);
+        config.cost.enabled = true;
+        config.cost.price_in = 2.0;
+        config.cost.price_out = 5.0;
+        let result = Classifier::new(config)
+            .unwrap()
+            .classify(&req("hello"))
+            .await
+            .unwrap();
+        match expected {
+            Some(expected) => assert!(
+                (result
+                    .classifier_cost_usd
+                    .expect("cost for reported tokens")
+                    - expected)
+                    .abs()
+                    < 1e-12,
+                "{usage}: cost {:?} != {expected}",
+                result.classifier_cost_usd
+            ),
+            None => assert_eq!(result.classifier_cost_usd, None, "{usage}"),
+        }
+    }
 }
 
 /// Opt-in: does Jev actually agree with how the screen is phrased?
