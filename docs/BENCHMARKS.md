@@ -81,6 +81,60 @@ For classification alone, one Jev benchmark estimated about $0.05 per 1,000
 classifications at $0.04/M input and $0.16/M output tokens. This excludes
 completion calls, quality and equivalence judging, and retries.
 
+## Production routing smoke test after the first-turn Jev change
+
+Eight uncached `auto` streaming requests through the deployed gateway after
+[PR #146](https://github.com/rShetty/miser/pull/146). Each request had fresh
+session context and a 32-token output cap. Two clients ran at a time. Every
+request reported `x-miser-classifier: jev`. Time to headers includes the
+network, gateway, and upstream response; this test did not score generated
+answers or measure complete response latency.
+
+| Probe | Jev task | Confidence | Advisory effort | Proposed → final tier | Selected model | HTTP | Headers (ms) |
+|---|---|---:|---|---|---|---:|---:|
+| Bare arithmetic | Chat | 0.98 | Low | Trivial | `mistralai/mistral-nemo` | 200 | 1,056 |
+| Simple explanation | Chat | 0.99 | Low | Simple | `qwen/qwen3-30b-a3b-instruct-2507` | 429 | 1,248 |
+| Blood mutex Q&A with an API excerpt | Chat | 0.44 | Medium | Reasoning | `z-ai/glm-5.3` | 200 | 1,736 |
+| Return code without running it | Coding | 0.65 | Low | Simple | `qwen/qwen3-30b-a3b-instruct-2507` | 429 | 888 |
+| Q&A with tools declared | Chat | 0.96 | Low | Simple → Standard | `openai/gpt-4.1-mini` | 200 | 809 |
+| Implement the Blood store and run checks | Agentic | 0.98 | Medium | Hard | `z-ai/glm-5.3` | 200 | 1,283 |
+| Formal proof | Reasoning | 0.99 | High | Reasoning | `z-ai/glm-5.3` | 200 | 1,977 |
+| Original Blood feasibility question, no reference | Coding | 0.41 | Medium | Standard | `openai/gpt-4.1-mini` | 200 | 1,991 |
+
+A single tier means Jev's recommendation was unchanged. The Q&A with tools
+was raised by `tools_declared`; the implementation was already Hard before
+any tool results. The effort label did not change provider settings. Both
+requests on the Simple route returned `429`, and the grounded Blood question
+still reached the top tier at low confidence. That makes Simple-route
+availability and unnecessary upgrades on grounded questions useful regression
+cases. Eight probes do not establish a production failure rate.
+
+### Matched Blood key-value store build
+
+Fresh OMP sessions used the same Blood 0.0.23 compiler, local references,
+implementation prompt, model pins, and 16-request cap. Both gateways used live
+Jev and the same upstream completion configuration. The candidate added the
+first-turn rubric and the effort question together, so this pair does not
+isolate their effects. The independent verifier passed all three tests on the
+known-good store before scoring the generated implementations.
+
+| Measurement | Previous rubric | Candidate rubric |
+|---|---:|---:|
+| First route | Standard → `openai/gpt-4.1-mini` | Hard → `z-ai/glm-5.3` |
+| Routed requests | 16 | 16 |
+| Implementation result | No source file | Draft rejected by the Blood compiler |
+| Independent tests passed | 0/3 | 0/3 |
+| Wall time (s) | 145.17 | 145.19 |
+| Ledger input tokens | 174,384 | 333,216 |
+| Ledger output tokens | 924 | 23,143 |
+| Total ledger tokens | 175,308 | 356,359 |
+
+Earlier Hard routing produced a draft, not a working implementation, and
+used about twice as many recorded tokens in this pair. The ledger can estimate
+tokens when an upstream stream omits usage; these totals are not provider
+billing. Repeat this comparison under the same budget and score passing work
+before drawing a cost or quality conclusion.
+
 ## VPS classification benchmark (2026-08-09)
 
 Historical results on a 2-vCPU, 7.8 GiB RAM VPS with no GPU. The run used 25
