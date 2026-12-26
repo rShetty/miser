@@ -1747,7 +1747,7 @@ async fn completions_inner(
         let state = Arc::clone(&state);
         let model = selected_route.model.clone();
         let request_id = request_id.clone();
-        let finalizer = move |body: &[u8], end, truncated| {
+        let finalizer = move |body: &[u8], end: StreamEnd, truncated: bool| {
             if matches!(end, StreamEnd::Complete) && !truncated {
                 if let Some((engine, ctx)) = &observer {
                     if let Ok(scan) = miser_dlp::stream::scan_output_body_for(
