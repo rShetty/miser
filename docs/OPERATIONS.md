@@ -96,6 +96,24 @@ Optional production environment variable in GitHub Actions: `MISER_DLP_MODE`
 installed config. Set it when changing the live mode so later deployments
 preserve the production choice without changing the shipped defaults.
 
+### Persistent DLP configuration
+
+The deploy workflow replaces `/etc/miser/miser.toml` with the shipped config
+plus the optional global mode override. It does not install Presidio or carry
+forward edits to policy tables. Keep production policy settings in an
+operator-managed startup config or in a validated overlay outside the deploy
+checkout; point the service at the resulting config with a systemd drop-in.
+Keep the sidecar unit and its private `MISER_DLP_NLP_SOCKET` setting in managed
+service configuration. Make the prior policy version recoverable without
+removing policy names that keys still reference.
+
+After every deploy or restart, check `GET /admin/dlp` for the effective modes
+and shadows and compare key bindings in `GET /admin/keys`. The deploy
+liveness check does not prove analyzer availability or policy coverage.
+Verify both allowed and blocked traffic, and verify at least one analyzer
+finding with a synthetic request. Use the [DLP rollout and probes](DLP.md#14-operational-runbook)
+for the policy example and expected outcomes. Restrict `/metrics` to operators.
+
 ## Failure diagnosis
 
 ### Production deployment fails before SSH

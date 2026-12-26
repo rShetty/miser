@@ -199,6 +199,9 @@ Then launch `omp --model miser/auto` (check with `omp models find miser`).
 Only **new** sessions pick this up — running sessions keep their startup
 catalog.
 
+For an enforcement or shadow-monitoring smoke test, use the [synthetic DLP
+prompts](DLP.md#verify-from-omp) with the alias for the intended gateway.
+
 Any OpenAI-compatible client works the same way: `baseURL` =
 `http://127.0.0.1:8787/v1`, model `auto`, with your gateway key. Fresh requests
 without an override are classified by Jev in the shipped configuration.

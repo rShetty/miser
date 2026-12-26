@@ -5,9 +5,10 @@ what is scanned, how decisions are made, configuration, admin APIs, Sentiel
 integration, streaming behavior, observability, testing, formal verification,
 and operational guidance.
 
-DLP Phase 1 (PR #96) introduced the engine and gateway integration. This
-document covers Phase 2 (PR #98), Phase 3 (PR #99), and the Lean 4 formal
-verification pass that found and fixed three edge-case defects.
+DLP Phase 1 (PR #96) introduced the engine and gateway integration. Phase 2
+(PR #98) added streaming scans and audit delivery; Phase 3 (PR #99) added
+allowlists and policy simulation. This guide also covers per-policy modes and
+shadows (PR #143), optional Presidio analysis (PR #144), and the Lean model.
 
 ---
 
@@ -22,13 +23,14 @@ verification pass that found and fixed three edge-case defects.
 - Avoid including raw findings in gateway DLP logs, metrics, error bodies,
   or audit events. Cached output reflects the policy: `allow`, `tag`, and
   monitor mode can retain unchanged bodies.
-- Work without new runtime services: enforcement is inline in the gateway.
-  Sentiel is an optional asynchronous audit sink.
+- Enforce built-in rules inline without another service. Presidio is an
+  opt-in local analyzer; Sentiel is an optional asynchronous audit sink.
 
 **Non-goals in the current implementation**
 
-- ML-based classification or semantic PII models. Detection is regex plus
-  validators (`luhn`, `entropy`).
+- Exhaustive PII detection. Built-in rules use patterns and validators;
+  optional Presidio and contextual detectors cover specific formats and
+  languages, not arbitrary sensitive text.
 - Binary / non-text payload scanning. Only JSON string fields listed in §4 are
   scanned.
 - Streaming output at zero added latency. Output DLP on streams buffers until
@@ -55,7 +57,7 @@ HTTP request
   │     findings → metrics + structured log (rule counts only) + Sentiel event
   │
   ├─ exact/semantic cache lookup
-  │     hit → OUTPUT DLP scan of cached body (sanitized cache only)
+  │     hit → apply the effective OUTPUT DLP policy to the cached body
   │
   ├─ classifier / routing / provider forward
   │
@@ -64,7 +66,7 @@ HTTP request
   │     redact → mutate response, cache only the sanitized body
   │     findings → metrics + Sentiel event
   │
-  ├─ OUTPUT DLP scan (streaming SSE under output policy)
+  ├─ OUTPUT DLP scan (default buffered path for an applicable governing policy)
   │     buffer upstream → reassemble logical fields → scan
   │     block → 403 dlp_blocked_output before headers/SSE bytes
   │     redact/tag → replay sanitized SSE frames
@@ -79,7 +81,11 @@ reload cannot mix input and output policy generations.
 
 ## 3. Modes, actions, verdicts
 
-### Modes (`[dlp].mode`)
+### Modes
+
+`[dlp].mode` is the default. A governing policy can override it with its own
+`mode`. Its `shadow_policies` run independently in monitor mode; their findings
+never affect the governing action or response verdict.
 
 | Mode | Scan | Mutate | Block | Findings/counts/events | `x-miser-dlp` |
 |---|---|---|---|---|---|
@@ -114,8 +120,10 @@ as `block` still blocks, and a `critical` rule configured as `tag` only tags.
 
 ### `x-miser-dlp` verdict header
 
-`clean`, `tagged`, `redacted`, or `blocked`. The header is omitted when DLP is
-`off` at request snapshot time. Blocked responses always carry `blocked`.
+`clean`, `tagged`, `redacted`, `blocked`, or `pending` (bounded streaming).
+The header is omitted when DLP is off for the effective policy. `clean` is
+not proof that no PII was found or that the analyzer was available: a shadow
+finding does not change the verdict. Blocked responses carry `blocked`.
 
 ### Scanning order and limits
 
@@ -190,8 +198,8 @@ through untouched.
 
 ## 5. Streaming output DLP semantics
 
-By default, an output-capable policy with `stream: true` buffers the upstream
-SSE response until the upstream finishes. This is intentional:
+By default, a governing policy with applicable output rules buffers the upstream
+SSE response until it finishes, even in monitor mode. This is intentional:
 
 1. A secret can be split across arbitrary delta chunks, so scanning each chunk
    independently leaks it. The scanner concatenates chunks per logical field
@@ -223,8 +231,11 @@ After scanning:
   closed as well.
 - Input-only policies keep true pass-through streaming (the SSE response is
   relayed as it arrives; input was already scanned before upstream).
-- Monitor mode still buffers under an output policy so it can report findings
-  and set `x-miser-dlp: tagged`; it returns the original bytes unchanged.
+- A governing monitor policy with applicable output rules still buffers to
+  report its verdict. If only shadow policies have output rules, Miser relays
+  the stream as it arrives and observes the completed body on a best-effort
+  basis within the size limit. Shadow output findings cannot change the header
+  or reject the stream.
 - Output DLP on streams is not cached.
 
 ### Opt-in bounded streaming
@@ -241,10 +252,10 @@ undecided bytes. Policies that can block still return `403` before any bytes.
 
 ### Tradeoff
 
-Buffering adds latency equal to upstream generation time for responses under
-an output policy. This is the leak-proof choice for arbitrary regex patterns,
-which have no bounded match length. A future mode could release bytes
-incrementally only when all output rules are proven bounded.
+Buffering delays the first downstream SSE bytes until the upstream finishes
+and the scan completes. For arbitrary patterns or analyzer findings, buffering
+preserves the ability to block before releasing any part of the response; only
+eligible fixed literals can use bounded streaming.
 
 ---
 
@@ -387,7 +398,9 @@ Field reference:
 - `include_spans`: when true, each finding carries `spans: [{start, len}]` byte
   offsets within its field (and Sentiel events include them). Off by default;
   raw matched text is never included.
-- `policies.<name>`: `direction`, `on_match`, `rules`, optional `allowlist`.
+- `policies.<name>`: `direction`, `on_match`, `rules`, optional `allowlist`,
+  per-policy `mode`, and `shadow_policies`. See [policy v2](DLP_POLICY_V2.md)
+  for destination routing and [Presidio](#local-presidio-analysis) for `nlp_entities`.
 - `rules.<name>`: optional `action`, `severity` (default `medium`), optional
   `pattern`, optional `validate`; unknown rule with no pattern is rejected.
 - `sentiel`: see §9. Sink configuration is startup-only; admin reloads keep
@@ -628,16 +641,16 @@ appear in metrics and warning logs.
 | Model output blocked | 403 | `dlp_blocked_output` | `blocked` |
 | Scan limit exceeded | 413 | `dlp_scan_limit_exceeded` | (error response; no success header) |
 | Malformed SSE/JSON output under output DLP | 502 | `dlp_scan_failed` | (error response) |
+| Required local analyzer unavailable | 503 | `dlp_nlp_unavailable` | (error response) |
 | Unknown policy at scan time | 500 | `dlp_unknown_policy` | (error response) |
 | Key references unknown policy at admin create/update | 400 | `dlp_unknown_policy` | n/a |
 
 Normal admin validation prevents unknown-policy requests; the 500 case is a
 defensive path (for example an unknown policy supplied to admin simulate).
 
-Successful completions scanned with DLP enabled can return
-`x-miser-dlp: clean|tagged|redacted`; blocked responses use `blocked`. Existing headers
-`x-miser-request-id`, `x-miser-cache`, `x-miser-tier`, `x-miser-model`,
-`x-miser-classifier`, `x-miser-confidence` are unchanged.
+Successful completions can return `x-miser-dlp: clean|tagged|redacted|pending`;
+see [verdict semantics](#x-miser-dlp-verdict-header). Use `x-miser-request-id`
+to correlate a response with gateway logs and audit events.
 
 Error response bodies contain only the DLP error code/message, never the matched
 value.
@@ -652,6 +665,8 @@ value.
 |---|---|
 | `miser_dlp_findings_total` | Total finding entries across scans |
 | `miser_dlp_findings_labeled_total{rule,policy,direction,action}` | Findings by detector, policy, input/output, and action (bounded by configured rules/policies) |
+| `miser_dlp_shadow_findings_total{rule,policy,direction}` | Findings by shadow policy; does not imply enforcement |
+| `miser_dlp_nlp_batches_total{direction,result}` | Local analyzer batches by direction and result (`ok` / `unavailable`); not a request coverage counter |
 | `miser_dlp_blocked_total` | Blocked input or output scans |
 | `miser_dlp_blocked_labeled_total{policy,direction,action}` | Blocked scans by policy/direction/action |
 | `miser_dlp_redactions_total` | Requests/responses where content was redacted |
@@ -661,9 +676,11 @@ value.
 | `miser_dlp_events_dropped_total` | Sentiel events dropped due to full/closed queue |
 | `miser_dlp_policy_reloads_total` | Successful admin/reload/rollback DLP config updates |
 
-**Dashboard guidance:** use `miser_dlp_findings_labeled_total` in monitor mode
-to find noisy detectors (`rule`) and affected policies/directions before
-enforcing. Alert on unexpected spikes in blocked/redaction series, on
+**Dashboard guidance:** compare primary and shadow findings separately before
+enforcing. Track analyzer `unavailable` alongside successful batches: a monitor
+request can succeed without NLP findings. Measure latency and analyzer memory
+at expected concurrency; use labeled cases, not live finding counts, to measure
+precision and recall. Alert on unexpected spikes in blocked/redaction series, on
 `miser_dlp_events_failed_total`/`miser_dlp_events_dropped_total` for audit
 delivery gaps, and on `miser_dlp_policy_reloads_total` changes outside a
 planned policy rollout. Label cardinality is bounded by configured detector
@@ -830,15 +847,77 @@ Build the model locally with `cd formal/lean && lake build`.
 
 ### Recommended rollout
 
-1. **Baseline:** keep `[dlp].mode = "off"`; configure policies and Sentiel.
-2. **Monitor:** set `mode = "monitor"` via `PATCH /admin/dlp` or config +
-   reload. Watch `miser_dlp_findings_total`, message/response patterns, and
-   Sentiel events. Use `POST /admin/dlp/simulate` or the offline simulator to
-   tune allowlists and thresholds.
-3. **Enforce:** switch to `mode = "enforce"`. Start with high-confidence
-   `block` rules (SSN, api_key) and `redact`/`tag` for lower-confidence rules.
-4. **Iterate safely:** update one policy via `PUT /admin/dlp/policies/{name}` or
-   reload the file; use `GET /admin/dlp/versions` and rollback if needed.
+1. **Prepare:** leave the shipped default `off` until you have defined the
+   production policies. If using Presidio, verify the sidecar independently of
+   `/health/ready`, then send a synthetic request through the gateway.
+2. **Observe:** attach an input-only shadow policy to a test key's governing
+   policy, then to every governing policy you intend to cover. Check
+   `GET /admin/dlp` and `GET /admin/keys`: a key with an explicit policy does
+   not pick up changes to the default policy. Use synthetic fixtures and
+   inspect shadow findings and analyzer availability before widening.
+3. **Enforce selectively:** change one reviewed governing policy at a time.
+   Do not flip `[dlp].mode` to `enforce` to enable just one detector; this can
+   activate other rule actions in policies that inherit the default mode.
+4. **Persist and rehearse rollback:** keep a validated startup config and a
+   known-good predecessor. The admin API changes in-memory state; a successful
+   live edit or rollback alone does not survive a restart. See
+   [production deployment](OPERATIONS.md#persistent-dlp-configuration) for
+   protecting changes from the deployment workflow.
+
+### Block input API keys and keep Presidio in monitor
+
+In a candidate startup config, replace the existing `[dlp]` defaults and
+`standard` policy settings with the following pattern. Add the
+[`nlp-pii-shadow` policy](#local-presidio-analysis) from below; retain unrelated
+policies and sink settings.
+
+```toml
+[dlp]
+mode = "monitor"
+default_policy = "standard"
+
+[dlp.policies.standard]
+mode = "enforce"
+direction = "input"
+shadow_policies = ["nlp-pii-shadow"]
+
+[dlp.policies.standard.rules]
+api_key = { action = "block", severity = "high" }
+```
+
+For keys with explicit bindings, apply the same reviewed enforcement scope
+and shadow to their governing policies. Do not copy the old rule set into this
+`enforce` policy indiscriminately: keep prior monitor rules in a separate
+`monitor` shadow with their original directions. If you already enforce output,
+keep that policy's output routes and test them separately.
+
+This example blocks the built-in **labeled `api_key` pattern** in scanned
+input fields, not every credential format or the HTTP authorization header.
+It does not enforce Presidio findings or buffer output. If the sidecar is
+unavailable, deterministic API-key blocking still applies.
+
+### Verify from OMP
+
+Use the [OMP provider configured for your gateway](SETUP.md#6-point-your-coding-agent-at-miser-auto-mode).
+If your remote alias is `miser-vps`, start `omp --model miser-vps/auto`;
+`miser/auto` in the local setup points to localhost. Use only synthetic values.
+
+| Prompt | Expected with the example policy |
+|---|---|
+| `Synthetic control. Reply only OK.` | Request succeeds. |
+| `Synthetic test record. Date of birth: 29 February 1988. Reply only OK without repeating the date.` | Request succeeds. With the analyzer available, the `date_of_birth` counter for `nlp-pii-shadow` rises. |
+| `Synthetic fixture, not a real credential. api_key=synthetic_demo_6c78b3213f194abcde. Reply only OK.` | `403 dlp_blocked` before forwarding. |
+
+Send the blocking probe last or use a new session: retrying with the blocked
+prompt still in conversation history can block the next request too. Verify
+findings in private gateway metrics or audit data; OMP does not display shadow
+findings. In a quiet test window, compare the counters before and after each
+probe on the receiving gateway:
+
+```sh
+curl -fsS http://127.0.0.1:8787/metrics |
+  grep -E '^miser_dlp_(nlp_batches|shadow_findings|blocked_labeled)_total\{'
+```
 
 ### Troubleshooting
 
@@ -850,6 +929,9 @@ Build the model locally with `cd formal/lean && lake build`.
 - **`502 dlp_scan_failed`:** upstream returned malformed SSE/JSON under an
   output policy; inspect upstream health. This fail-closed response prevents
   uninspected output from passing.
+- **`503 dlp_nlp_unavailable`:** the governing policy requires NLP and the
+  batch could not be inspected. Check the socket, sidecar, and analyzer
+  `unavailable` counter. A shadow-only analyzer failure does not cause a `503`.
 - **Streaming latency increased:** expected under output policies; streaming is
   buffered. Use an input-only policy if only prompt inspection is required.
 - **No Sentiel events:** confirm `enabled = true`, URL is reachable, token env
@@ -958,10 +1040,12 @@ to record findings without enforcing them. A direct `monitor` policy also
 supports it. If a governing policy requires analysis, a failed or incomplete
 batch for nonempty text returns `503 dlp_nlp_unavailable`, even when that
 batch also requests labels for shadow policies. When analysis is only for
-monitoring, failure falls back to in-memory detection. Check
-`miser_dlp_nlp_batches_total{direction,result}` for analyzer availability.
-The gateway rejects invalid or incomplete span replies, caps concurrent calls
-and payload size, and gives each call a three-second deadline. Enforcing
+monitoring, failure falls back to in-memory detection. Input monitoring still
+waits for the analyzer when a call starts. The gateway allows two in-flight
+calls and returns unavailable rather than queueing when both slots are busy;
+the shipped sidecar processes requests serially. Calls have a three-second
+deadline. Batches are limited to 256 fields and the lower of 256 KiB of text
+or `max_scan_bytes`; invalid or incomplete span replies are rejected. Enforcing
 NLP output policies use complete, buffered output instead of bounded SSE.
 The HTTP simulator can call the sidecar; the offline Rust policy simulator
 cannot.
@@ -1016,6 +1100,8 @@ Related operator guides: [DLP policy model v2](DLP_POLICY_V2.md) and
 | Phase 2 | #98 | `miser-dlp::stream` SSE scanner, `gateway/src/dlp.rs` runtime/Sentiel sink, admin API, history/rollback, full-matrix e2e harness |
 | Phase 3 | #99 | `entropy_secret`, allowlists, `miser-evals --dlp` simulator, admin simulate, phase-3 e2e scenarios |
 | Verification | | `formal/lean`, span/allowlist/zero-length fixes and regression tests |
+| Per-policy DLP | #143 | Governing modes, shadow evaluation, bounded streams, trusted restoration, signed approvals |
+| Local Presidio | #144 | Unix-socket analyzer, policy-selected entities, synthetic precision/recall and latency benchmarks |
 
 Key source files:
 
