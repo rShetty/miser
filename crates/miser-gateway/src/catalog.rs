@@ -1431,25 +1431,27 @@ mod tests {
     fn refresh_blocks_while_the_refresh_lock_is_held() {
         use std::io::{Read as _, Write as _};
         use std::net::TcpListener as StdListener;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        use std::time::Duration;
 
         // A blocking loopback `/models` server, so no runtime is needed for the
         // mock side and only the refresher has to be async.
         let body = r#"{"data":[{"id":"s/only","pricing":{"prompt":"0.001","completion":"0.002"},"context_length":200000}]}"#;
         let listener = StdListener::bind("127.0.0.1:0").expect("bind mock /models");
         let addr = listener.local_addr().expect("mock addr");
+        let (response_sent, response) = channel();
         let server = std::thread::spawn(move || {
-            for stream in listener.incoming().take(4) {
-                let Ok(mut stream) = stream else { break };
-                let mut buf = [0u8; 2048];
-                let _ = stream.read(&mut buf);
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(response.as_bytes());
-            }
+            let (mut stream, _) = listener.accept().expect("accept refresh request");
+            let mut buf = [0u8; 2048];
+            assert_ne!(stream.read(&mut buf).expect("read refresh request"), 0);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            ).expect("write mock catalog");
+            response_sent
+                .send(())
+                .expect("notify that catalog was sent");
         });
         let provider = miser_provider::Provider::new(miser_provider::ProviderConfig {
             base_url: format!("http://{addr}"),
@@ -1463,41 +1465,42 @@ mod tests {
         base.path = path.clone();
         let router = std::sync::Arc::new(base);
 
-        // Hold the lock on another thread long enough to observe the refresher
-        // parking on it.
-        let held = std::sync::Arc::clone(&router);
-        let holder = std::thread::spawn(move || {
-            let _guard = held.refresh_lock.lock().expect("refresh lock");
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        });
-
-        let finished = std::sync::Arc::new(AtomicBool::new(false));
+        // Acquire the guard before spawning the competing caller. Keep it
+        // held until after the mock has sent the response and we checked that
+        // the refresh didn't finish; neither check races a timed release.
+        let guard = router.refresh_lock.lock().expect("refresh lock");
+        let (finished, result) = channel();
         let refresher = {
             let router = std::sync::Arc::clone(&router);
-            let finished = std::sync::Arc::clone(&finished);
             std::thread::spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .expect("runtime");
-                let _ = rt.block_on(router.refresh(&provider, &routing()));
-                finished.store(true, Ordering::SeqCst);
+                finished
+                    .send(rt.block_on(router.refresh(&provider, &routing())))
+                    .expect("notify that refresh finished");
             })
         };
-
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        response
+            .recv_timeout(Duration::from_secs(5))
+            .expect("mock catalog sent");
         assert!(
-            !finished.load(Ordering::SeqCst),
+            matches!(
+                result.recv_timeout(Duration::from_millis(150)),
+                Err(RecvTimeoutError::Timeout)
+            ),
             "refresh must not complete while another caller holds the refresh lock"
         );
+        drop(guard);
 
-        holder.join().expect("lock holder");
+        let summary = result
+            .recv_timeout(Duration::from_secs(5))
+            .expect("refresh finishes after the lock is released")
+            .expect("refresh publishes the fetched catalog");
+        assert_eq!(summary["total_models"], 1);
         refresher.join().expect("refresher");
-        assert!(
-            finished.load(Ordering::SeqCst),
-            "refresh must complete once the lock is released"
-        );
-        drop(server);
+        server.join().expect("mock catalog server");
         let _ = std::fs::remove_file(&path);
     }
 
