@@ -67,7 +67,7 @@ jobs:
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --features miser-gateway/pdf-worker -- -D warnings
       - name: Lint workflow files
         # An invalid workflow file is a run that reports `failure` with *zero
         # jobs*. There is no failing step to read, so it is easy to misread as
@@ -89,7 +89,7 @@ jobs:
         # because the nightly jobs below had `needs: [lint, test]`, that typo
         # silently skipped all four verification layers. The bug and the fix
         # that hid it are recorded in SPEC.md section 9.
-        run: cargo build --locked --workspace --all-targets
+        run: cargo build --locked --workspace --all-targets --features miser-gateway/pdf-worker
         env:
           RUSTFLAGS: -D warnings
 
@@ -110,7 +110,7 @@ jobs:
             fi
           done
       - name: Run the suite
-        run: cargo test --locked --workspace --all-targets
+        run: cargo test --locked --workspace --all-targets --features miser-gateway/pdf-worker
 
   blood-parity:
     name: Blood classifier parity

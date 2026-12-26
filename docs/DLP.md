@@ -147,7 +147,74 @@ finding does not change the verdict. Blocked responses carry `blocked`.
 - `tools[*].function.description`
 - all string values under `tools[*].function.parameters`
 - assistant/tool messages are included because they are in `messages`
-- **Non-text content parts** (`image_url`, `input_audio`, `file`, and other non-`text` part types) are deliberately **not scanned**. They are binary or base64 payloads where regex matching produces false positives and unbounded work; they are passed through unchanged.
+- **Non-text content parts** are normally forwarded unchanged and not scanned.
+  [Opt-in PDF inspection](#inline-pdf-attachments) adds text extraction for
+  inline PDF attachments; it does not scan image or audio content.
+
+### Inline PDF attachments
+
+Set `pdf_attachments = true` on a policy with input rules and set
+`MISER_DLP_PDF_WORKER` to the absolute path of the bundled
+`miser-pdf-worker` executable. For a source install, build the worker with
+`cargo +1.97.0 build --release --locked -p miser-gateway --features pdf-worker --bin miser-pdf-worker`.
+The gateway itself still builds on Rust 1.86. A monitor-only shadow may opt in
+independently of its governing policy. For example:
+
+```toml
+[dlp.policies.pdf-inspection]
+mode = "monitor"
+direction = "input"
+pdf_attachments = true
+rules = ["email", "api_key", "aadhaar_india"]
+```
+
+The worker scans inline Chat Completions `type: "file"` parts with standard
+base64 `file.file_data` (bare or a base64 data URL). A PDF is recognized by its
+`.pdf` filename, MIME, or PDF magic at the start. Findings identify numeric
+paths such as `messages[0].content[1].file.pdf.page[0]`; annotation text,
+Info/XMP metadata, and embedded-file names have their own indexed paths. The
+worker does not inspect embedded-file bodies, annotation appearance images,
+or arbitrary vector/image content. Hidden selectable text is included when it
+can be extracted. Configured Presidio rules see only the extracted fields and
+are still subject to their separate batch limits. PDF bytes and extracted text
+are not copied into logs or audit events.
+
+The gateway scans before cache lookup and provider forwarding. It leaves
+allowed parts unchanged. In enforce mode a block match returns `403
+dlp_blocked`; a redact match returns `403 dlp_pdf_redaction_unsupported` instead
+of rewriting a PDF. An inspection failure in monitor mode emits a metadata-only
+`pdf_inspection_failed` finding and continues; a shadow finding cannot change
+the governing verdict. Enforced inspection fails closed:
+
+| Condition | HTTP / code |
+|---|---|
+| Invalid PDF or base64 | `422 dlp_pdf_malformed` |
+| Encryption marker present (no password attempted) | `422 dlp_pdf_encrypted` |
+| Any page has no extractable text | `422 dlp_pdf_no_text` |
+| Recognized URL/file reference or unsupported PDF part | `422 dlp_pdf_unsupported` |
+| Size, page, or extraction limit exceeded | `413 dlp_pdf_limit_exceeded` |
+| Worker absent, busy, exited, or timed out | `503 dlp_pdf_unavailable` |
+| Required Presidio analysis failed | `503 dlp_nlp_unavailable` |
+
+The PDF batch has a separate extracted-text budget of the lower of 256 KiB
+and `max_scan_bytes`, outside the ordinary request text budget. The caps are
+four attachments per request, 512 KiB decoded per attachment, 1 MiB decoded
+per request, 32 pages per PDF, and 4,096 extracted fields per request. Page
+and metadata streams share a 4 MiB decoded budget per PDF. Cross-reference,
+object, and font-map streams have a 4 MiB per-stream limit. No more
+than two extraction batches run concurrently; each batch has a three-second
+wall-clock deadline, with CPU limits on Unix and an address-space limit on
+Linux. The original HTTP request-body limit still applies.
+
+Miser never fetches URLs or resolves uploaded file IDs for PDF inspection.
+Identifiable PDF URLs in supported file/image parts are reported as unsupported;
+URLs and opaque file IDs without a PDF hint are not recognized. The worker does
+not OCR scanned or mixed-content PDFs: a page with some selectable text can
+still contain unscanned visual text. Treat PDFs that require visual coverage
+as unsupported input at the application boundary. A future OCR integration
+should run in a separate local worker, bound rendered pixels, pages, output and
+time per request, and fail closed under enforcement when OCR coverage is
+incomplete. Monitoring can report incomplete coverage without blocking.
 
 ### Non-streaming output (`direction = output | both`)
 
@@ -188,8 +255,8 @@ through untouched.
   content are scanned.
 - Reasoning (`reasoning`, `reasoning_content`), refusal, content, and tool
   arguments are scanned identically on streaming and non-streaming paths.
-- No binary/base64 decoding is performed on image/audio parts; non-text content
-  parts are explicitly excluded; see §4 Input.
+- No binary/base64 decoding is performed on image or audio parts. Only
+  [opted-in inline PDFs](#inline-pdf-attachments) have an attachment scanner.
 - Normalization covers zero-width character stripping and base64 token decoding;
   homoglyphs, visible-space/punctuation splitting, and secrets split across
   separate message/field values are not normalized (see §6 Evasion normalization).

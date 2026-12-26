@@ -26,9 +26,9 @@ jobs:
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --features miser-gateway/pdf-worker -- -D warnings
       - name: Tests
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --features miser-gateway/pdf-worker
 
   security:
     runs-on: ubuntu-latest
@@ -139,6 +139,8 @@ jobs:
             # Build the tested revision before touching the installed service.
             source "$HOME/.cargo/env"
             cargo build --release --locked -p miser-gateway -p miser-evals
+            rustup toolchain install 1.97.0 --profile minimal --no-self-update
+            cargo +1.97.0 build --release --locked -p miser-gateway --features pdf-worker --bin miser-pdf-worker
 
             install -d /etc/miser
             # Preserve existing env, update OPENROUTER_API_KEY
@@ -158,6 +160,7 @@ jobs:
 
             # Install binaries
             install -m 755 target/release/miser-gateway /usr/local/bin/miser-gateway
+            install -m 755 target/release/miser-pdf-worker /usr/local/bin/miser-pdf-worker
             install -m 755 target/release/miser-evals /usr/local/bin/miser-evals
 
             # Ensure user and key store

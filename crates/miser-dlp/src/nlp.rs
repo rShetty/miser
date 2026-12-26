@@ -112,16 +112,17 @@ impl DlpEngine {
         policy: &str,
         direction: DlpDirection,
         destination: DlpDestination,
+        pdf: bool,
     ) -> (NlpPlan, NlpEntities) {
         let Some(selected) = self.policies.get(policy) else {
             return (NlpPlan::Disabled, NlpEntities::default());
         };
         let mut entities = selected
-            .pick(direction, destination)
+            .pick_scoped(direction, destination, pdf)
             .map_or_else(NlpEntities::default, |route| route.nlp_entities);
         let required = !entities.is_empty() && selected.mode == DlpMode::Enforce;
         for shadow in &selected.shadows {
-            if let Some(route) = self.policies[shadow].pick(direction, destination) {
+            if let Some(route) = self.policies[shadow].pick_scoped(direction, destination, pdf) {
                 entities.0 |= route.nlp_entities.0;
             }
         }
@@ -141,7 +142,7 @@ impl DlpEngine {
         direction: DlpDirection,
         destination: DlpDestination,
     ) -> NlpPlan {
-        self.nlp_selection(policy, direction, destination).0
+        self.nlp_selection(policy, direction, destination, false).0
     }
 
     pub(super) fn collect_nlp_fields(
@@ -151,7 +152,15 @@ impl DlpEngine {
         destination: DlpDestination,
         visit: impl FnOnce(&mut dyn FnMut(&str)),
     ) -> Vec<NlpField> {
-        let entities = self.nlp_selection(policy, direction, destination).1;
+        let entities = self.nlp_selection(policy, direction, destination, false).1;
+        self.collect_fields_for_entities(entities, visit)
+    }
+
+    fn collect_fields_for_entities(
+        &self,
+        entities: NlpEntities,
+        visit: impl FnOnce(&mut dyn FnMut(&str)),
+    ) -> Vec<NlpField> {
         if entities.is_empty() {
             return Vec::new();
         }
@@ -181,6 +190,126 @@ impl DlpEngine {
         } else {
             fields
         }
+    }
+
+    /// Whether extracting inline PDF fields is required, observational, or disabled.
+    pub fn pdf_plan(&self, policy: &str, destination: DlpDestination) -> NlpPlan {
+        let Some(selected) = self.policies.get(policy) else {
+            return NlpPlan::Disabled;
+        };
+        if selected
+            .pick_scoped(DlpDirection::Input, destination, true)
+            .is_some()
+        {
+            return if selected.mode == DlpMode::Enforce {
+                NlpPlan::Required
+            } else {
+                NlpPlan::Shadow
+            };
+        }
+        if selected.shadows.iter().any(|shadow| {
+            self.policies[shadow]
+                .pick_scoped(DlpDirection::Input, destination, true)
+                .is_some()
+        }) {
+            NlpPlan::Shadow
+        } else {
+            NlpPlan::Disabled
+        }
+    }
+
+    pub fn pdf_nlp_plan(&self, policy: &str, destination: DlpDestination) -> NlpPlan {
+        self.nlp_selection(policy, DlpDirection::Input, destination, true)
+            .0
+    }
+
+    pub fn pdf_nlp_fields(
+        &self,
+        policy: &str,
+        destination: DlpDestination,
+        fields: &mut [(String, String)],
+    ) -> Vec<NlpField> {
+        let entities = self
+            .nlp_selection(policy, DlpDirection::Input, destination, true)
+            .1;
+        self.collect_fields_for_entities(entities, |visit| {
+            for (_, text) in fields {
+                visit(text);
+            }
+        })
+    }
+
+    /// Scan extracted PDF fields without modifying them. The second result is
+    /// true when a governing redact verdict had to become a block.
+    pub fn inspect_pdf_fields(
+        &self,
+        policy: &str,
+        destination: DlpDestination,
+        fields: &mut [(String, String)],
+        annotations: Option<&NlpFindings>,
+    ) -> Result<(Outcome, bool), DlpError> {
+        let annotations = self.validate_nlp_selection(
+            self.nlp_selection(policy, DlpDirection::Input, destination, true),
+            annotations,
+            |visit| {
+                for (_, text) in fields.iter() {
+                    visit(text);
+                }
+            },
+        )?;
+        let mut outcome = self.inspect_scoped_fields(
+            policy,
+            DlpDirection::Input,
+            destination,
+            true,
+            None,
+            annotations,
+            |visit| {
+                for (field, text) in fields {
+                    visit(field, text);
+                }
+            },
+        )?;
+        let redact_blocked = outcome.action == DlpAction::Redact;
+        if redact_blocked {
+            outcome.action = DlpAction::Block;
+        }
+        Ok((outcome, redact_blocked))
+    }
+
+    pub fn pdf_inspection_failure(
+        &self,
+        policy: &str,
+        destination: DlpDestination,
+        field: &str,
+    ) -> Outcome {
+        let mut outcome = Outcome::default();
+        let Some(selected) = self.policies.get(policy) else {
+            return outcome;
+        };
+        if selected
+            .pick_scoped(DlpDirection::Input, destination, true)
+            .is_some()
+        {
+            outcome.action = if selected.mode == DlpMode::Enforce {
+                DlpAction::Block
+            } else {
+                DlpAction::Tag
+            };
+            outcome.findings.push(pdf_failure_finding(field));
+        }
+        for name in &selected.shadows {
+            if self.policies[name]
+                .pick_scoped(DlpDirection::Input, destination, true)
+                .is_some()
+            {
+                outcome.shadow.push(ShadowFinding {
+                    policy: name.clone(),
+                    findings: vec![pdf_failure_finding(field)],
+                });
+            }
+        }
+        outcome
     }
 
     pub fn text_nlp_fields(
@@ -301,7 +430,19 @@ impl DlpEngine {
         annotations: Option<&'a NlpFindings>,
         visit: impl FnOnce(&mut dyn FnMut(&str)),
     ) -> Result<Option<&'a [Vec<NlpSpan>]>, DlpError> {
-        let (plan, entities) = self.nlp_selection(policy, direction, destination);
+        self.validate_nlp_selection(
+            self.nlp_selection(policy, direction, destination, false),
+            annotations,
+            visit,
+        )
+    }
+
+    fn validate_nlp_selection<'a>(
+        &self,
+        (plan, entities): (NlpPlan, NlpEntities),
+        annotations: Option<&'a NlpFindings>,
+        visit: impl FnOnce(&mut dyn FnMut(&str)),
+    ) -> Result<Option<&'a [Vec<NlpSpan>]>, DlpError> {
         if plan == NlpPlan::Disabled || (plan == NlpPlan::Shadow && annotations.is_none()) {
             return Ok(None);
         }
@@ -362,6 +503,125 @@ mod tests {
             }}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn pdf_redact_blocks_without_mutation_and_explicit_block_takes_precedence() {
+        let cfg = serde_json::from_value(json!({
+            "mode": "enforce", "default_policy": "test", "policies": {"test": {
+                "pdf_attachments": true, "on_match": "redact",
+                "rules": {
+                    "redact": {"pattern": "REDACTME"},
+                    "block": {"pattern": "BLOCKME", "action": "block"}
+                },
+                "route": [{"direction": "input", "destinations": ["external"]}]
+            }}
+        }))
+        .unwrap();
+        let engine = DlpEngine::compile(&cfg).unwrap();
+        assert_eq!(engine.pdf_plan("test", DEST), NlpPlan::Required);
+        assert_eq!(
+            engine.pdf_plan("test", DlpDestination::Internal),
+            NlpPlan::Disabled
+        );
+        let mut fields = [("page".into(), "REDACTME".into())];
+        let (outcome, redact_blocked) = engine
+            .inspect_pdf_fields("test", DEST, &mut fields, None)
+            .unwrap();
+        assert!(outcome.is_blocked() && redact_blocked && !outcome.is_redacted());
+        assert_eq!(fields[0].1, "REDACTME");
+        let mut fields = [("page".into(), "REDACTME BLOCKME".into())];
+        let (outcome, redact_blocked) = engine
+            .inspect_pdf_fields("test", DEST, &mut fields, None)
+            .unwrap();
+        assert!(outcome.is_blocked() && !redact_blocked);
+        assert_eq!(fields[0].1, "REDACTME BLOCKME");
+    }
+
+    #[test]
+    fn pdf_monitor_and_shadows_use_their_own_opt_in_and_allowlist() {
+        let cfg = serde_json::from_value(json!({
+            "mode": "enforce", "default_policy": "test", "policies": {
+                "test": {"rules": {"custom": {"pattern": "unsafe"}}, "on_match": "block",
+                    "shadow_policies": ["included", "excluded"]},
+                "included": {"mode": "monitor", "pdf_attachments": true, "on_match": "redact",
+                    "rules": {"custom": {"pattern": "unsafe|safe"}}, "allowlist": ["safe"]},
+                "excluded": {"mode": "monitor", "rules": {"custom": {"pattern": "unsafe|safe"}}}
+            }
+        }))
+        .unwrap();
+        let engine = DlpEngine::compile(&cfg).unwrap();
+        assert_eq!(engine.pdf_plan("test", DEST), NlpPlan::Shadow);
+        let mut fields = [("annotation".into(), "unsafe safe".into())];
+        let (outcome, _) = engine
+            .inspect_pdf_fields("test", DEST, &mut fields, None)
+            .unwrap();
+        assert_eq!(outcome.action, DlpAction::Allow);
+        assert!(outcome.findings.is_empty());
+        assert_eq!(outcome.shadow.len(), 1);
+        assert_eq!(outcome.shadow[0].policy, "included");
+        assert_eq!(outcome.shadow[0].findings[0].count, 1);
+        let (monitor, _) = engine
+            .inspect_pdf_fields("included", DEST, &mut fields, None)
+            .unwrap();
+        assert_eq!(monitor.action, DlpAction::Tag);
+        assert_eq!(fields[0].1, "unsafe safe");
+        let failed = engine.pdf_inspection_failure("test", DEST, "attachment");
+        assert_eq!(failed.action, DlpAction::Allow);
+        assert_eq!(failed.shadow[0].findings[0].rule, "pdf_inspection_failed");
+        assert_eq!(
+            engine
+                .pdf_inspection_failure("included", DEST, "attachment")
+                .action,
+            DlpAction::Tag
+        );
+    }
+
+    #[test]
+    fn pdf_annotations_are_validated_and_scan_limit_is_enforced() {
+        let mut cfg = config();
+        let policy = cfg.policies.get_mut("test").unwrap();
+        policy.pdf_attachments = true;
+        policy.experimental_pii = None;
+        policy.nlp_fallback = false;
+        policy.nlp_entities = vec!["person_name".into()];
+        policy.rules.remove("postal_address");
+        let engine = DlpEngine::compile(&cfg).unwrap();
+        assert_eq!(engine.pdf_nlp_plan("test", DEST), NlpPlan::Required);
+        let mut fields = [("annotation".into(), "Éva Choi".into())];
+        assert_eq!(engine.pdf_nlp_fields("test", DEST, &mut fields).len(), 1);
+        let malformed = vec![vec![NlpSpan {
+            entity: NlpEntity::PersonName,
+            start: 1,
+            end: 4,
+        }]];
+        assert_eq!(
+            engine.inspect_pdf_fields("test", DEST, &mut fields, Some(&malformed)),
+            Err(DlpError::NlpUnavailable)
+        );
+        let valid = vec![vec![span(&fields[0].1, "Éva Choi")]];
+        let (outcome, redact_blocked) = engine
+            .inspect_pdf_fields("test", DEST, &mut fields, Some(&valid))
+            .unwrap();
+        assert!(outcome.is_blocked() && redact_blocked);
+        assert_eq!(outcome.findings[0].field, "annotation");
+        assert_eq!(fields[0].1, "Éva Choi");
+        cfg.max_scan_bytes = 4;
+        let policy = cfg.policies.get_mut("test").unwrap();
+        policy.nlp_entities.clear();
+        policy.experimental_pii = Some(true);
+        let engine = DlpEngine::compile(&cfg).unwrap();
+        assert_eq!(
+            engine.inspect_pdf_fields("test", DEST, &mut fields, None),
+            Err(DlpError::TooLarge)
+        );
+        assert!(
+            engine
+                .pdf_inspection_failure("test", DEST, "attachment")
+                .is_blocked()
+        );
+        cfg.policies.get_mut("test").unwrap().direction = DlpDirection::Output;
+        assert!(DlpEngine::compile(&cfg).is_err());
     }
 
     fn span(text: &str, needle: &str) -> NlpSpan {

@@ -4,6 +4,7 @@ mod catalog;
 mod dlp;
 mod dlp_approval;
 mod dlp_nlp;
+mod dlp_pdf;
 mod judge;
 mod metrics;
 #[cfg(test)]
@@ -74,6 +75,7 @@ struct AppState {
     classifier: Arc<dyn ClassifierBackend>,
     dlp: Arc<DlpRuntime>,
     dlp_nlp: Option<dlp_nlp::LocalAnalyzer>,
+    dlp_pdf: dlp_pdf::LocalPdf,
     // Serializes key-policy assignments with policy mutations. Request auth
     // and the engine snapshot take a short read guard for a coherent pair.
     dlp_bindings: Arc<std::sync::RwLock<()>>,
@@ -228,6 +230,7 @@ async fn main() -> anyhow::Result<()> {
         classifier: create_classifier(classifier_config)?,
         dlp,
         dlp_nlp: dlp_nlp::LocalAnalyzer::from_env()?,
+        dlp_pdf: dlp_pdf::LocalPdf::from_env()?,
         dlp_bindings: Default::default(),
         policy: PolicyEngine::new(config.clone()),
         provider: Provider::new(provider_config)?,
@@ -351,6 +354,78 @@ impl AppState {
         };
         self.record_nlp_batch(direction, if result.is_ok() { "ok" } else { "unavailable" });
         result.ok()
+    }
+
+    async fn inspect_input_pdfs(
+        &self,
+        engine: &DlpEngine,
+        destination: DlpDestination,
+        context: &DlpEventContext,
+        body: &Value,
+    ) -> Result<DlpVerdict, PdfRequestError> {
+        let policy = &context.policy;
+        let plan = engine.pdf_plan(policy, destination);
+        if plan == NlpPlan::Disabled {
+            return Ok(DlpVerdict::Clean);
+        }
+        let required = plan == NlpPlan::Required;
+        let mut batch = self
+            .dlp_pdf
+            .extract(body, required, engine.max_scan_bytes())
+            .await;
+        let record = |outcome: &Outcome| {
+            let verdict = DlpVerdict::from_outcome(outcome);
+            record_dlp_outcome_metrics(self, policy, "input", outcome);
+            self.dlp.emit_findings(
+                context,
+                outcome,
+                verdict.as_str(),
+                engine.policy_mode(policy),
+            );
+            verdict
+        };
+        let mut verdict = DlpVerdict::Clean;
+        for (field, failure) in batch.failures {
+            verdict = verdict.merge(record(&engine.pdf_inspection_failure(
+                policy,
+                destination,
+                &field,
+            )));
+            if required {
+                return Err(PdfRequestError::Extract(failure));
+            }
+        }
+        if batch.fields.is_empty() {
+            return Ok(verdict);
+        }
+        let annotations = self
+            .nlp_annotations(
+                engine.pdf_nlp_fields(policy, destination, &mut batch.fields),
+                "input",
+                None,
+            )
+            .await;
+        let (outcome, redaction_required) = match engine.inspect_pdf_fields(
+            policy,
+            destination,
+            &mut batch.fields,
+            annotations.as_ref(),
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                record(&engine.pdf_inspection_failure(
+                    policy,
+                    destination,
+                    "messages.*.content.*.file.pdf",
+                ));
+                return Err(PdfRequestError::Scan(error));
+            }
+        };
+        verdict = verdict.merge(record(&outcome));
+        if outcome.is_blocked() {
+            return Err(PdfRequestError::Finding { redaction_required });
+        }
+        Ok(verdict)
     }
 
     /// Feeds the upstream outcome back into the catalog router. Transport
@@ -676,6 +751,41 @@ fn record_dlp_outcome_metrics(state: &AppState, policy: &str, direction: &str, o
             .dlp_blocked_labeled_total
             .with_label_values(&[policy, direction, action])
             .inc();
+    }
+}
+
+enum PdfRequestError {
+    Extract(dlp_pdf::PdfError),
+    Scan(DlpError),
+    Finding { redaction_required: bool },
+}
+
+impl IntoResponse for PdfRequestError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Extract(error) => {
+                let (status, code, message) = error.status_code();
+                (
+                    status,
+                    [("x-miser-dlp", "blocked")],
+                    Json(json!({"error": {"message": message, "code": code}})),
+                )
+                    .into_response()
+            }
+            Self::Scan(error) => {
+                let (status, body) = dlp_error_response(error);
+                (status, [("x-miser-dlp", "blocked")], body).into_response()
+            }
+            Self::Finding {
+                redaction_required: true,
+            } => dlp_blocked_with(
+                "dlp_pdf_redaction_unsupported",
+                "PDF blocked: the policy requires redaction and PDF rewriting is unsupported",
+            ),
+            Self::Finding {
+                redaction_required: false,
+            } => dlp_blocked_response(),
+        }
     }
 }
 
@@ -1119,6 +1229,15 @@ async fn completions_inner(
                 action = dlp_verdict.as_str(),
                 "DLP findings on request"
             );
+        }
+        match before_vault_expiry(
+            vault_deadline,
+            state.inspect_input_pdfs(&dlp_engine, destination, &input_dlp_ctx, &value),
+        )
+        .await?
+        {
+            Ok(verdict) => dlp_verdict = dlp_verdict.merge(verdict),
+            Err(blocked) => return Ok(blocked.into_response()),
         }
         if outcome.changed {
             request = serde_json::from_value(value).map_err(internal)?;
@@ -3637,6 +3756,7 @@ mod integration_tests {
             classifier: create_classifier(config.classifier.clone()).unwrap(),
             dlp,
             dlp_nlp: None,
+            dlp_pdf: dlp_pdf::LocalPdf::new(None),
             dlp_bindings: Default::default(),
             policy: PolicyEngine::new(config.clone()),
             provider: Provider::new(ProviderConfig {

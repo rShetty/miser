@@ -871,6 +871,9 @@ pub struct DlpPolicyConfig {
     /// Analyzer labels to request, each backed by a built-in policy rule.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub nlp_entities: Vec<String>,
+    /// Inspect supported text in inline PDF attachments on applicable input routes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pdf_attachments: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restore: Option<DlpRestoreConfig>,
     /// Full-match regexes for approved values, including the text of a match
@@ -878,6 +881,25 @@ pub struct DlpPolicyConfig {
     /// allowlisted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowlist: Vec<String>,
+}
+
+#[cfg(test)]
+#[test]
+fn dlp_pdf_attachments_is_opt_in_on_wire() {
+    let default: DlpPolicyConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+    assert!(!default.pdf_attachments);
+    assert!(
+        serde_json::to_value(default)
+            .unwrap()
+            .get("pdf_attachments")
+            .is_none()
+    );
+    let enabled: DlpPolicyConfig =
+        serde_json::from_value(serde_json::json!({"pdf_attachments": true})).unwrap();
+    assert_eq!(
+        serde_json::to_value(enabled).unwrap()["pdf_attachments"],
+        true
+    );
 }
 
 fn deserialize_dlp_rules<'de, D>(
