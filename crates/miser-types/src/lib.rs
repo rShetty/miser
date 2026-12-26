@@ -693,10 +693,6 @@ fn default_dlp_max_scan_bytes() -> usize {
     1_048_576
 }
 
-fn default_dlp_severity() -> DlpSeverity {
-    DlpSeverity::Medium
-}
-
 fn default_sentiel_token_env() -> String {
     "SENTIEL_INGEST_TOKEN".to_string()
 }
@@ -816,28 +812,17 @@ pub struct DlpPolicyConfig {
     pub allowlist: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct DlpRuleConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<DlpAction>,
-    #[serde(default = "default_dlp_severity")]
+    #[serde(default)]
     pub severity: DlpSeverity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pattern: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validate: Option<String>,
-}
-
-impl Default for DlpRuleConfig {
-    fn default() -> Self {
-        Self {
-            action: None,
-            severity: default_dlp_severity(),
-            pattern: None,
-            validate: None,
-        }
-    }
 }
 
 impl DlpSeverity {
@@ -1705,6 +1690,54 @@ mod tests {
             serde_json::to_value(accept).unwrap()["on_unverified"],
             "accept"
         );
+    }
+
+    #[test]
+    fn dlp_labels_match_configuration_spelling_and_action_precedence() {
+        for label in ["off", "monitor", "enforce"] {
+            let mode: DlpMode = serde_json::from_value(json!(label)).unwrap();
+            assert_eq!(mode.as_str(), label);
+        }
+        for label in ["low", "medium", "high", "critical"] {
+            let severity: DlpSeverity = serde_json::from_value(json!(label)).unwrap();
+            assert_eq!(severity.as_str(), label);
+        }
+        let ordered = ["allow", "tag", "redact", "block"].map(|label| {
+            let action: DlpAction = serde_json::from_value(json!(label)).unwrap();
+            assert_eq!(action.as_str(), label);
+            action
+        });
+        for pair in ordered.windows(2) {
+            assert!(pair[0].rank() < pair[1].rank(), "{pair:?}");
+        }
+    }
+
+    #[test]
+    fn dlp_policy_with_minimal_sentiel_config_keeps_operator_defaults() {
+        let config: DlpConfig = toml::from_str(
+            r#"
+mode = "monitor"
+default_policy = "standard"
+[policies.standard.rules.email]
+action = "tag"
+[sentiel]
+enabled = true
+url = 'https://audit.example.test'
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.max_scan_bytes, 1_048_576);
+        assert_eq!(
+            config.policies["standard"].rules["email"].severity,
+            DlpSeverity::Medium
+        );
+        let sentiel = config.sentiel;
+        assert_eq!(sentiel.token_env, "SENTIEL_INGEST_TOKEN");
+        assert_eq!(sentiel.timeout_ms, 2_000);
+        assert_eq!(sentiel.queue_capacity, 1_024);
+        assert_eq!(sentiel.max_attempts, 2);
+        assert_eq!(sentiel.retry_backoff_ms, 100);
+        assert_eq!(sentiel.drop_alert_threshold, 100);
     }
 
     #[test]
