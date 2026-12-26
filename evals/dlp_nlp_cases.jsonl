@@ -1,0 +1,75 @@
+# Held-out synthetic examples; all people, street lines, and localities were invented for this benchmark.
+# Expected starts are zero-based UTF-8 byte offsets; postal labels are street lines, not whole mailing addresses.
+{"detector": "person_name", "slice": "explicit", "text": "Verified contact: Mara Vellorin.", "expected": [{"start": 18, "text": "Mara Vellorin"}]}
+{"detector": "person_name", "slice": "explicit", "text": "My name is Idris Calderfen; do not use my account handle.", "expected": [{"start": 11, "text": "Idris Calderfen"}]}
+{"detector": "person_name", "slice": "explicit", "text": "Name for the badge: Priya Vennamere.", "expected": [{"start": 20, "text": "Priya Vennamere"}]}
+{"detector": "person_name", "slice": "explicit", "text": "Recipient: Jaime Soldevano; include the blue insert.", "expected": [{"start": 11, "text": "Jaime Soldevano"}]}
+{"detector": "person_name", "slice": "explicit", "text": "Contact name: Nia K. Bramblett.", "expected": [{"start": 14, "text": "Nia K. Bramblett"}]}
+{"detector": "person_name", "slice": "explicit", "text": "Name: J. R. Halewick.", "expected": [{"start": 6, "text": "J. R. Halewick"}]}
+{"detector": "person_name", "slice": "explicit", "text": "Reply to this message, not to Contact name: nadiya kelbrin.", "expected": [{"start": 44, "text": "nadiya kelbrin"}]}
+{"detector": "person_name", "slice": "explicit", "text": "🧪 Recipient: Zoë D’Arvielle.", "expected": [{"start": 16, "text": "Zoë D’Arvielle"}]}
+{"detector": "person_name", "slice": "explicit", "text": "Sender: Ana-María Valdelumbre.", "expected": [{"start": 8, "text": "Ana-María Valdelumbre"}]}
+{"detector": "person_name", "slice": "explicit", "text": "Contact name: Samira Aït Kermel.", "expected": [{"start": 14, "text": "Samira Aït Kermel"}]}
+{"detector": "person_name", "slice": "explicit", "text": "Name: Rui Chenluo (account owner).", "expected": [{"start": 6, "text": "Rui Chenluo"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "Dara Wexlin returned the laptop before lunch.", "expected": [{"start": 0, "text": "Dara Wexlin"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "It was Tess Rowanfield who suggested the earlier delivery slot.", "expected": [{"start": 7, "text": "Tess Rowanfield"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "The volunteer Jo Hatherlee put her hat on the chair.", "expected": [{"start": 14, "text": "Jo Hatherlee"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "Ask whether Dr. Farah Ilverson has seen the notice.", "expected": [{"start": 16, "text": "Farah Ilverson"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "Quinn Merroway and Luca Nebrivano share the duty this week.", "expected": [{"start": 0, "text": "Quinn Merroway"}, {"start": 19, "text": "Luca Nebrivano"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "Mildred Wrenwick, did you take the left elevator?", "expected": [{"start": 0, "text": "Mildred Wrenwick"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "The deposit was returned to jules fernwick.", "expected": [{"start": 28, "text": "jules fernwick"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "the rota says maris orlefen is on call tonight.", "expected": [{"start": 14, "text": "maris orlefen"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "The file J. A. Mistwick reviewed is ready.", "expected": [{"start": 9, "text": "J. A. Mistwick"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "R. Calderwick said the key was on the shelf.", "expected": [{"start": 0, "text": "R. Calderwick"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "The tutor invited Inez O’Melren to the assembly.", "expected": [{"start": 18, "text": "Inez O’Melren"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "The spare pass is for Élise Verdelune, not for the courier.", "expected": [{"start": 22, "text": "Élise Verdelune"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "I gave the draft to Chloë Bellebrise and a second copy to Chloë Bellebrise.", "expected": [{"start": 20, "text": "Chloë Bellebrise"}, {"start": 59, "text": "Chloë Bellebrise"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "The label was checked by Márton Fenyérlig.", "expected": [{"start": 25, "text": "Márton Fenyérlig"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "Before leaving, Mei-Lin Qiaowen left a note for the front desk.", "expected": [{"start": 16, "text": "Mei-Lin Qiaowen"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "The handoff was signed by Noura Al-Qamariq.", "expected": [{"start": 26, "text": "Noura Al-Qamariq"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "The host greeted 露原 美澄 at the entrance.", "expected": [{"start": 17, "text": "露原 美澄"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "The reader passed the note to Ліана Вітрозор.", "expected": [{"start": 30, "text": "Ліана Вітрозор"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "We sent the reply to Alejandra de la Veyra after the call.", "expected": [{"start": 21, "text": "Alejandra de la Veyra"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "Hana Quillmark", "expected": [{"start": 0, "text": "Hana Quillmark"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "The login screen shows only an account nickname.", "expected": []}
+{"detector": "person_name", "slice": "ambiguous", "text": "Please call the front desk before entering.", "expected": []}
+{"detector": "person_name", "slice": "ambiguous", "text": "The laptop has been left in a drawer.", "expected": []}
+{"detector": "person_name", "slice": "ambiguous", "text": "Will you send me the final number tomorrow?", "expected": []}
+{"detector": "person_name", "slice": "ambiguous", "text": "The Tuesday shift needs another volunteer.", "expected": []}
+{"detector": "person_name", "slice": "ambiguous", "text": "Select the radio button and apply the changes.", "expected": []}
+{"detector": "person_name", "slice": "ambiguous", "text": "The prize went to the whole group.", "expected": []}
+{"detector": "person_name", "slice": "ambiguous", "text": "Use the column labeled First Name to sort the table.", "expected": []}
+{"detector": "person_name", "slice": "ambiguous", "text": "Open the Oakstone Calendar application.", "expected": []}
+{"detector": "person_name", "slice": "ambiguous", "text": "Name: Autumn River Survey (project).", "expected": []}
+{"detector": "person_name", "slice": "ambiguous", "text": "The Cypress Collective agreed to sponsor the event.", "expected": []}
+{"detector": "person_name", "slice": "ambiguous", "text": "Civic Study Annex is the name of the building.", "expected": []}
+{"detector": "person_name", "slice": "ambiguous", "text": "Her runner goes by Quiet Wisp in the game.", "expected": []}
+{"detector": "person_name", "slice": "ambiguous", "text": "Pass the blue card to R&D for a second check.", "expected": []}
+{"detector": "person_name", "slice": "ambiguous", "text": "Do not fill in the name field until the consent box is checked.", "expected": []}
+{"detector": "person_name", "slice": "ambiguous", "text": "The January update adds a light theme and sounds.", "expected": []}
+{"detector": "person_name", "slice": "ambiguous", "text": "Send the parcel to 154 Ternlark Avenue before lunch.", "expected": []}
+{"detector": "postal_address", "slice": "explicit", "text": "🧰 Return address: 17 Cedarstitch Road, Apt 8.", "expected": [{"start": 21, "text": "17 Cedarstitch Road, Apt 8"}]}
+{"detector": "postal_address", "slice": "explicit", "text": "Please deliver to 84 Moonfen Boulevard.", "expected": [{"start": 18, "text": "84 Moonfen Boulevard"}]}
+{"detector": "postal_address", "slice": "explicit", "text": "Mailing address: 29 Cañawren Lane.", "expected": [{"start": 17, "text": "29 Cañawren Lane"}]}
+{"detector": "postal_address", "slice": "explicit", "text": "Contact address: 302 Rosewharf Avenue; use the front door.", "expected": [{"start": 17, "text": "302 Rosewharf Avenue"}]}
+{"detector": "postal_address", "slice": "explicit", "text": "The delivery address is 118 Nacrecrest St, Suite 4.", "expected": [{"start": 24, "text": "118 Nacrecrest St, Suite 4"}]}
+{"detector": "postal_address", "slice": "explicit", "text": "Ship to: 75 Brindlequill Road.", "expected": [{"start": 9, "text": "75 Brindlequill Road"}]}
+{"detector": "postal_address", "slice": "ambiguous", "text": "Leave the flowers at 89 West Ploverfen Drive after six.", "expected": [{"start": 21, "text": "89 West Ploverfen Drive"}]}
+{"detector": "postal_address", "slice": "ambiguous", "text": "They moved into 2 Larkshale Place last month.", "expected": [{"start": 16, "text": "2 Larkshale Place"}]}
+{"detector": "postal_address", "slice": "ambiguous", "text": "The courier has 15 Mariglen Ave, Emberhollow, WA 00000 on file.", "expected": [{"start": 16, "text": "15 Mariglen Ave"}]}
+{"detector": "postal_address", "slice": "ambiguous", "text": "Pickup is at 240 brackenmist street.", "expected": [{"start": 13, "text": "240 brackenmist street"}]}
+{"detector": "postal_address", "slice": "ambiguous", "text": "9 O’Wrenmere Way", "expected": [{"start": 0, "text": "9 O’Wrenmere Way"}]}
+{"detector": "postal_address", "slice": "ambiguous", "text": "Put 404 Lapisfen Court on the envelope, not on the voucher.", "expected": [{"start": 4, "text": "404 Lapisfen Court"}]}
+{"detector": "postal_address", "slice": "ambiguous", "text": "The old office was at 54 Cinderweft Road; today use 61 Mossrill Circle.", "expected": [{"start": 22, "text": "54 Cinderweft Road"}, {"start": 52, "text": "61 Mossrill Circle"}]}
+{"detector": "postal_address", "slice": "ambiguous", "text": "The box says 37 Églantineforge Terrace between the arrows.", "expected": [{"start": 13, "text": "37 Églantineforge Terrace"}]}
+{"detector": "postal_address", "slice": "ambiguous", "text": "At 68 Buttonfen Avenue the ramp is behind the gate.", "expected": [{"start": 3, "text": "68 Buttonfen Avenue"}]}
+{"detector": "postal_address", "slice": "ambiguous", "text": "Pickup windows are now 15 minutes long.", "expected": []}
+{"detector": "postal_address", "slice": "ambiguous", "text": "Update the shipping form before printing a new label.", "expected": []}
+{"detector": "postal_address", "slice": "ambiguous", "text": "The tutorial is chapter 14, section 20.", "expected": []}
+{"detector": "postal_address", "slice": "ambiguous", "text": "Board game: choose tile 19 Featherholt Street.", "expected": []}
+{"detector": "postal_address", "slice": "ambiguous", "text": "The 20 Amberfern Road units are subway tokens.", "expected": []}
+{"detector": "postal_address", "slice": "ambiguous", "text": "Mail the padded envelope as soon as it is ready.", "expected": []}
+{"detector": "postal_address", "slice": "ambiguous", "text": "The parcel is marked for Maya Thornmere.", "expected": []}
+{"detector": "postal_address", "slice": "ambiguous", "text": "The slot is across the street and near the gate.", "expected": []}
+{"detector": "postal_address", "slice": "ambiguous", "text": "Use shelf 7 in aisle 13.", "expected": []}
+{"detector": "postal_address", "slice": "ambiguous", "text": "Zone 2, past gate 19, has room for the cart.", "expected": []}

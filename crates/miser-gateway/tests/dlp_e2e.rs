@@ -153,6 +153,8 @@ async fn upstream_chat(
                 "audit".into(),
                 "marker done! ".into(),
             ])
+        } else if user.contains("STREAM_PERSON") {
+            chunks_to_sse_frames(&["🌿 ask vela ".into(), "fernvale later".into()])
         } else if user.contains("STREAM_TOOL") {
             tool_frames()
         } else if user.contains("STREAM_SSN") {
@@ -217,6 +219,8 @@ async fn upstream_chat(
     }
     let content = if user.contains("OUTPUT_EMAIL") || user.contains("CACHE_EMAIL") {
         format!("reply {}", sample_email())
+    } else if user.contains("OUTPUT_PERSON") {
+        "🌿 ask vela fernvale later".into()
     } else if user.contains("OUTPUT_SSN") {
         format!("the ssn is {}", sample_ssn())
     } else if user.contains("OUTPUT_PHONE") {
@@ -288,6 +292,10 @@ impl Harness {
     }
 
     async fn start_with_approval(approval: bool) -> Self {
+        Self::start_configured(approval, None).await
+    }
+
+    async fn start_configured(approval: bool, nlp_socket: Option<&std::path::Path>) -> Self {
         let upstream_state = Arc::new(UpstreamState::default());
         let upstream_app = Router::new()
             .route("/chat/completions", post(upstream_chat))
@@ -405,7 +413,11 @@ queue_capacity = 256
         command
             .env_remove("MISER_DLP_PROPOSER_TOKEN")
             .env_remove("MISER_DLP_APPROVER_TOKEN")
-            .env_remove("MISER_DLP_SIGNING_SEED");
+            .env_remove("MISER_DLP_SIGNING_SEED")
+            .env_remove("MISER_DLP_NLP_SOCKET");
+        if let Some(socket) = nlp_socket {
+            command.env("MISER_DLP_NLP_SOCKET", socket);
+        }
         if approval {
             use base64::Engine as _;
             command
@@ -1174,6 +1186,183 @@ async fn dlp_v2_routes_shadow_and_local_entities() {
                 .as_str()
                 .is_some()
     }));
+    harness.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dlp_nlp_batches_labels_and_keeps_enforcement_fail_closed() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const MODEL_ONLY: &str = "vela fernvale";
+    const LOCAL_NAME: &str = "Avery North";
+    const DOB: &str = "12 May 1987";
+    const POLICY: &str = "with-nlp";
+    let socket = std::env::temp_dir().join(format!("nlp-{}.sock", uuid::Uuid::new_v4()));
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    struct SocketGuard(PathBuf, tokio::task::JoinHandle<()>);
+    impl Drop for SocketGuard {
+        fn drop(&mut self) {
+            self.1.abort();
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let invalid = Arc::new(AtomicBool::new(false));
+    let analyzer = Router::new().route(
+        "/analyze",
+        post({
+            let invalid = Arc::clone(&invalid);
+            move |Json(body): Json<Value>| {
+                let invalid = Arc::clone(&invalid);
+                async move {
+                    let fields = body["fields"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|field| {
+                            let text = field["text"].as_str().unwrap();
+                            let entities = field["entities"].as_array().unwrap();
+                            let mut spans = Vec::new();
+                            for (entity, sample) in [
+                                ("person_name", MODEL_ONLY),
+                                ("person_name", LOCAL_NAME),
+                                ("date_of_birth", DOB),
+                            ] {
+                                if let Some(start) = text.find(sample) {
+                                    assert!(entities.iter().any(|label| label == entity));
+                                    let (start, end) = if invalid.load(Ordering::Relaxed) {
+                                        (1, text.len() + 1)
+                                    } else {
+                                        (start, start + sample.len())
+                                    };
+                                    spans.push(json!({"entity":entity, "start":start, "end":end}));
+                                }
+                            }
+                            spans
+                        })
+                        .collect::<Vec<_>>();
+                    Json(json!({"fields":fields}))
+                }
+            }
+        }),
+    );
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, analyzer).await.unwrap();
+    });
+    let _socket_guard = SocketGuard(socket.clone(), handle);
+    let harness = Harness::start_configured(false, Some(&socket)).await;
+    let policy_path = format!("/admin/dlp/policies/{POLICY}");
+    let mut policy = json!({"direction":"both", "experimental_pii":true,
+        "nlp_entities":["person_name", "date_of_birth"],
+        "rules":{"person_name":{"action":"redact"}, "date_of_birth":{"action":"redact"}, "ssn":{"action":"block"}}});
+    let (status, body) = harness
+        .admin_json("PUT", &policy_path, policy.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let key = harness.create_key(Some(POLICY)).await;
+    let prompt = "🌿 Patient: Avery North. DOB: 12 May 1987. Also ask vela fernvale. OUTPUT_PERSON";
+    let reply = harness.chat(&key, prompt, false).await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(header(&reply, "x-miser-dlp"), Some("redacted"));
+    let sent = harness.last_upstream_content().await;
+    assert!(!sent.contains(LOCAL_NAME) && !sent.contains(MODEL_ONLY));
+    assert_eq!(sent.matches("[REDACTED:person_name]").count(), 2);
+    assert!(sent.contains("DOB: [REDACTED:date_of_birth]"));
+    assert!(!sent.contains(DOB));
+    let body: Value = reply.json().await.unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        "🌿 ask [REDACTED:person_name] later"
+    );
+    let blocked = harness
+        .chat(&key, &format!("{MODEL_ONLY}, {}", sample_ssn()), false)
+        .await;
+    assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+    let stream = harness.chat(&key, "STREAM_PERSON", true).await;
+    assert_eq!(header(&stream, "x-miser-dlp"), Some("redacted"));
+    assert_eq!(
+        sse_content(&stream.text().await.unwrap()),
+        "🌿 ask [REDACTED:person_name] later"
+    );
+
+    invalid.store(true, Ordering::Relaxed);
+    let upstream_count = harness.upstream_count().await;
+    let failed = harness.chat(&key, prompt, false).await;
+    assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        failed.json::<Value>().await.unwrap()["error"]["code"],
+        "dlp_nlp_unavailable"
+    );
+    assert_eq!(harness.upstream_count().await, upstream_count);
+    let failed_output = harness.chat(&key, "STREAM_PERSON", true).await;
+    assert_eq!(failed_output.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!failed_output.text().await.unwrap().contains(MODEL_ONLY));
+
+    policy["mode"] = json!("monitor");
+    let (status, _) = harness.admin_json("PUT", &policy_path, policy).await;
+    assert_eq!(status, StatusCode::OK);
+    let continued = harness.chat(&key, prompt, false).await;
+    assert_eq!(continued.status(), StatusCode::OK);
+    assert_eq!(header(&continued, "x-miser-dlp"), Some("tagged"));
+    assert_eq!(harness.last_upstream_content().await, prompt);
+
+    invalid.store(false, Ordering::Relaxed);
+    let (status, _) = harness.admin_json("PUT", "/admin/dlp/policies/nlp-shadow", json!({
+        "mode":"monitor", "direction":"output", "experimental_pii":true, "nlp_fallback":true,
+        "rules":{"person_name":{"action":"block"}}
+    })).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = harness.admin_json("PUT", "/admin/dlp/policies/with-shadow", json!({
+        "direction":"input", "shadow_policies":["nlp-shadow"], "rules":{"ssn":{"action":"block"}}
+    })).await;
+    assert_eq!(status, StatusCode::OK);
+    let shadow_key = harness.create_key(Some("with-shadow")).await;
+    let streamed = harness
+        .chat(&shadow_key, "STREAM_PERSON shadow", true)
+        .await;
+    assert_eq!(streamed.status(), StatusCode::OK);
+    assert_eq!(header(&streamed, "x-miser-dlp"), Some("clean"));
+    assert_eq!(
+        sse_content(&streamed.text().await.unwrap()),
+        "🌿 ask vela fernvale later"
+    );
+    harness
+        .wait_for_sentiel(|events| {
+            events.iter().any(|(_, event)| {
+                event["data"]["policy"] == "nlp-shadow" && event["data"]["enforced"] == false
+            })
+        })
+        .await;
+    assert!(
+        !harness
+            .sentiel_events()
+            .await
+            .iter()
+            .any(|(_, event)| event.to_string().contains(MODEL_ONLY))
+    );
+    assert!(!harness.shutdown().await.contains(MODEL_ONLY));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dlp_enforcing_nlp_without_a_socket_never_forwards_the_input() {
+    let harness = Harness::start().await;
+    let (status, _) = harness
+        .admin_json(
+            "PUT",
+            "/admin/dlp/policies/require-nlp",
+            json!({
+                "experimental_pii":true, "nlp_fallback":true, "direction":"input",
+                "rules":{"person_name":{"action":"redact"}}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let key = harness.create_key(Some("require-nlp")).await;
+    let reply = harness
+        .chat(&key, "text requiring a local inspection", false)
+        .await;
+    assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(harness.upstream_count().await, 0);
     harness.shutdown().await;
 }
 

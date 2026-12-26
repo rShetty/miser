@@ -183,6 +183,24 @@ jobs:
       - name: Check p50 and p99 on 4 KiB and 64 KiB prompts
         run: cargo run --locked --release -p miser-dlp --example bench_dlp -- --check
 
+  dlp-analyzer:
+    name: Local DLP analyzer
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+      - name: Install the pinned small CPU profile
+        working-directory: addons/presidio
+        run: uv sync --locked --python 3.12 --extra sm
+      - name: Test analyzer, socket protocol, and benchmark scoring
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONPATH: addons/presidio
+        run: |
+          addons/presidio/.venv/bin/python -m unittest discover -s addons/presidio -p 'test_*.py'
+          addons/presidio/.venv/bin/python -m unittest discover -s scripts -p 'test_bench_dlp_nlp.py'
+
   # -------------------------------------------------------------- nightly ----
 
   tlc:

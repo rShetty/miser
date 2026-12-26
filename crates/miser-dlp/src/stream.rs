@@ -14,7 +14,7 @@ use std::{borrow::Cow, collections::BTreeMap};
 use miser_types::{DlpDestination, DlpDirection};
 use serde_json::Value;
 
-use super::{DlpEngine, DlpError, Outcome};
+use super::{DlpEngine, DlpError, NlpField, NlpFindings, NlpPlan, Outcome};
 
 #[path = "bounded.rs"]
 mod bounded;
@@ -55,11 +55,145 @@ pub fn scan_output_body_for(
     content_type: &str,
     body: &[u8],
 ) -> Result<StreamScan, DlpError> {
-    if is_sse_content_type(content_type) {
-        scan_sse_body_for(engine, policy, destination, body)
+    scan_output_body_with_nlp(engine, policy, destination, content_type, body, None)
+}
+
+/// Prepared output retains the original wire body and parses/reassembles only once.
+pub struct PreparedOutput<'a> {
+    engine: &'a DlpEngine,
+    policy: &'a str,
+    destination: DlpDestination,
+    body: &'a [u8],
+    parsed: ParsedOutput,
+}
+
+enum ParsedOutput {
+    Disabled,
+    Json(Value),
+    Sse(Vec<Frame>, BTreeMap<GroupKey, Group>),
+}
+
+pub fn prepare_output_body<'a>(
+    engine: &'a DlpEngine,
+    policy: &'a str,
+    destination: DlpDestination,
+    content_type: &str,
+    body: &'a [u8],
+) -> Result<PreparedOutput<'a>, DlpError> {
+    let parsed = if !engine.is_enabled() {
+        ParsedOutput::Disabled
+    } else if is_sse_content_type(content_type) {
+        let (frames, groups) = prepare_sse(engine, policy, destination, body)?;
+        ParsedOutput::Sse(frames, groups)
     } else {
-        scan_json_body_for(engine, policy, destination, body)
+        let value: Value = serde_json::from_slice(body).map_err(|_| DlpError::MalformedStream)?;
+        if enforce_output(engine, policy, destination) && !value.is_object() {
+            return Err(DlpError::MalformedStream);
+        }
+        ParsedOutput::Json(value)
+    };
+    Ok(PreparedOutput {
+        engine,
+        policy,
+        destination,
+        body,
+        parsed,
+    })
+}
+
+impl PreparedOutput<'_> {
+    pub fn nlp_fields(&mut self) -> Vec<NlpField> {
+        match &mut self.parsed {
+            ParsedOutput::Disabled => Vec::new(),
+            ParsedOutput::Json(value) => {
+                self.engine
+                    .response_nlp_fields(self.policy, self.destination, value)
+            }
+            ParsedOutput::Sse(_, groups) => self.engine.collect_nlp_fields(
+                self.policy,
+                DlpDirection::Output,
+                self.destination,
+                |visit| {
+                    for group in groups.values() {
+                        visit(&group.text);
+                    }
+                },
+            ),
+        }
     }
+
+    pub fn scan(self, annotations: Option<&NlpFindings>) -> Result<StreamScan, DlpError> {
+        let Self {
+            engine,
+            policy,
+            destination,
+            body,
+            parsed,
+        } = self;
+        match parsed {
+            ParsedOutput::Disabled => Ok(StreamScan {
+                body: body.to_vec(),
+                outcome: Outcome::default(),
+                blocked: false,
+            }),
+            ParsedOutput::Json(mut value) => {
+                let outcome = engine.inspect_response_with_nlp(
+                    policy,
+                    destination,
+                    &mut value,
+                    None,
+                    annotations,
+                )?;
+                finish_json(body, value, outcome)
+            }
+            ParsedOutput::Sse(frames, groups) => {
+                let annotations = engine.validate_nlp(
+                    policy,
+                    DlpDirection::Output,
+                    destination,
+                    annotations,
+                    |visit| {
+                        for group in groups.values() {
+                            visit(&group.text);
+                        }
+                    },
+                )?;
+                scan_prepared_sse(
+                    engine,
+                    policy,
+                    destination,
+                    body,
+                    frames,
+                    groups,
+                    annotations,
+                )
+            }
+        }
+    }
+}
+
+pub fn output_nlp_fields(
+    engine: &DlpEngine,
+    policy: &str,
+    destination: DlpDestination,
+    content_type: &str,
+    body: &[u8],
+) -> Result<Vec<NlpField>, DlpError> {
+    if engine.nlp_plan(policy, DlpDirection::Output, destination) == NlpPlan::Disabled {
+        return Ok(Vec::new());
+    }
+    Ok(prepare_output_body(engine, policy, destination, content_type, body)?.nlp_fields())
+}
+
+pub fn scan_output_body_with_nlp(
+    engine: &DlpEngine,
+    policy: &str,
+    destination: DlpDestination,
+    content_type: &str,
+    body: &[u8],
+    annotations: Option<&NlpFindings>,
+) -> Result<StreamScan, DlpError> {
+    prepare_output_body(engine, policy, destination, content_type, body)?.scan(annotations)
 }
 
 /// Scan a non-streaming JSON response body passed through the streaming
@@ -79,18 +213,10 @@ pub fn scan_json_body_for(
     destination: DlpDestination,
     body: &[u8],
 ) -> Result<StreamScan, DlpError> {
-    if !engine.is_enabled() {
-        return Ok(StreamScan {
-            body: body.to_vec(),
-            outcome: Outcome::default(),
-            blocked: false,
-        });
-    }
-    let mut value: Value = serde_json::from_slice(body).map_err(|_| DlpError::MalformedStream)?;
-    if enforce_output(engine, policy, destination) && !value.is_object() {
-        return Err(DlpError::MalformedStream);
-    }
-    let outcome = engine.inspect_response_for(policy, destination, &mut value)?;
+    scan_output_body_for(engine, policy, destination, "application/json", body)
+}
+
+fn finish_json(body: &[u8], value: Value, outcome: Outcome) -> Result<StreamScan, DlpError> {
     if outcome.is_blocked() {
         return Ok(StreamScan {
             body: Vec::new(),
@@ -320,16 +446,18 @@ pub fn scan_sse_body_for(
     destination: DlpDestination,
     body: &[u8],
 ) -> Result<StreamScan, DlpError> {
-    if !engine.is_enabled() {
-        return Ok(StreamScan {
-            body: body.to_vec(),
-            outcome: Outcome::default(),
-            blocked: false,
-        });
-    }
+    scan_output_body_for(engine, policy, destination, "text/event-stream", body)
+}
+
+fn prepare_sse(
+    engine: &DlpEngine,
+    policy: &str,
+    destination: DlpDestination,
+    body: &[u8],
+) -> Result<(Vec<Frame>, BTreeMap<GroupKey, Group>), DlpError> {
     let text = std::str::from_utf8(body).map_err(|_| DlpError::MalformedStream)?;
     let enforce = enforce_output(engine, policy, destination);
-    let mut frames = parse_frames(text, enforce)?;
+    let frames = parse_frames(text, enforce)?;
     let max_bytes = engine.max_scan_bytes();
     let mut scanned = 0usize;
     let mut groups: BTreeMap<GroupKey, Group> = BTreeMap::new();
@@ -354,14 +482,27 @@ pub fn scan_sse_body_for(
         })?;
     }
 
+    Ok((frames, groups))
+}
+
+fn scan_prepared_sse(
+    engine: &DlpEngine,
+    policy: &str,
+    destination: DlpDestination,
+    body: &[u8],
+    mut frames: Vec<Frame>,
+    groups: BTreeMap<GroupKey, Group>,
+    annotations: Option<&[Vec<super::NlpSpan>]>,
+) -> Result<StreamScan, DlpError> {
     let mut outcome = Outcome::default();
-    for (key, mut group) in groups {
-        let part = engine.inspect_text_for(
+    for (index, (key, mut group)) in groups.into_iter().enumerate() {
+        let part = engine.inspect_fields(
             policy,
             DlpDirection::Output,
             destination,
-            &key.field(),
-            &mut group.text,
+            None,
+            annotations.map(|batch| std::slice::from_ref(&batch[index])),
+            |visit| visit(&key.field(), &mut group.text),
         )?;
         let changed = part.changed;
         merge_outcome(&mut outcome, part);
