@@ -1363,6 +1363,7 @@ async fn completions_inner(
         ),
         error => internal(error),
     })?;
+    let classified_tier = classification.tier;
     if let Some(session_tier) = session_floor {
         if session_tier > classification.tier {
             classification.tier = session_tier;
@@ -1373,7 +1374,11 @@ async fn completions_inner(
         .policy
         .select(&request, &classification)
         .map_err(internal)?;
-    let effective_tier = state.policy.effective_tier(&request, &classification);
+    let decision = state.policy.tier_decision(&request, &classification);
+    let effective_tier = decision.tier;
+    let tier_floor = decision
+        .floor
+        .or_else(|| (classification.tier > classified_tier).then_some("session_continuity"));
     // Catalog routing: swap the tier route's model for the tier's pinned
     // (or failover-promoted) model. Params (max_tokens, temperature) stay
     // from the config route; only the model id is catalog-driven.
@@ -1668,7 +1673,7 @@ async fn completions_inner(
         if dlp_enabled {
             response = response.header("x-miser-dlp", dlp_verdict.as_str());
         }
-        return response
+        return classification_headers(response, &classification, classified_tier, tier_floor)
             .header(
                 "x-miser-request-id",
                 HeaderValue::from_str(&request_id).unwrap(),
@@ -1685,14 +1690,6 @@ async fn completions_inner(
             .header(
                 "x-miser-model",
                 HeaderValue::from_str(&selected_route.model).unwrap(),
-            )
-            .header(
-                "x-miser-classifier",
-                HeaderValue::from_str(&classification.classifier).unwrap(),
-            )
-            .header(
-                "x-miser-confidence",
-                HeaderValue::from_str(&classification.confidence.to_string()).unwrap(),
             )
             .body(axum::body::Body::from(payload))
             .map_err(internal);
@@ -1802,15 +1799,8 @@ async fn completions_inner(
             .header(
                 "x-miser-model",
                 HeaderValue::from_str(&route.model).unwrap(),
-            )
-            .header(
-                "x-miser-classifier",
-                HeaderValue::from_str(&classification.classifier).unwrap(),
-            )
-            .header(
-                "x-miser-confidence",
-                HeaderValue::from_str(&classification.confidence.to_string()).unwrap(),
             );
+        response = classification_headers(response, &classification, classified_tier, tier_floor);
         if dlp_enabled {
             response = response.header("x-miser-dlp", dlp_verdict.as_str());
         }
@@ -1994,21 +1984,35 @@ async fn completions_inner(
         .header(
             "x-miser-model",
             HeaderValue::from_str(&selected_route.model).unwrap(),
-        )
-        .header(
-            "x-miser-classifier",
-            HeaderValue::from_str(&classification.classifier).unwrap(),
-        )
-        .header(
-            "x-miser-confidence",
-            HeaderValue::from_str(&classification.confidence.to_string()).unwrap(),
         );
+    response = classification_headers(response, &classification, classified_tier, tier_floor);
     if streamed_dlp {
         response = response.header("x-miser-dlp", "pending");
     } else if dlp_enabled {
         response = response.header("x-miser-dlp", dlp_verdict.as_str());
     }
     response.body(body).map_err(internal)
+}
+
+fn classification_headers(
+    mut response: axum::http::response::Builder,
+    classification: &miser_types::ClassificationResult,
+    classified_tier: ComplexityTier,
+    tier_floor: Option<&'static str>,
+) -> axum::http::response::Builder {
+    response = response
+        .header("x-miser-classifier", classification.classifier.as_str())
+        .header("x-miser-confidence", classification.confidence.to_string())
+        .header("x-miser-classified-tier", format_tier(classified_tier));
+    // TaskType is a closed enum; only its wire names can be emitted.
+    if let Some(task) = classification.task {
+        let task = serde_json::to_string(&task).unwrap();
+        response = response.header("x-miser-task", task.trim_matches('"'));
+    }
+    if let Some(floor) = tier_floor {
+        response = response.header("x-miser-tier-floor", floor);
+    }
+    response
 }
 
 /// The cache partition a semantic entry belongs to.
@@ -4165,6 +4169,89 @@ mod integration_tests {
         );
     }
 
+    #[tokio::test]
+    async fn jev_routing_metadata_describes_the_first_decision() {
+        let evaluator = Router::new().route(
+            "/evaluate",
+            post(|| async {
+                Json(json!({"answers": {
+                    "tier": {"type":"choice","choice":"trivial","confidence":0.99},
+                    "task": {"type":"choice","choice":"coding"}
+                }}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let jev_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, evaluator).await.unwrap() });
+
+        for (stream, tools, quality, served_tier, floor) in [
+            (true, true, false, "standard", "tools_declared"),
+            (false, false, false, "simple", "session_continuity"),
+            (false, true, true, "hard", "tools_declared"),
+        ] {
+            let upstream = if stream {
+                spawn_mock_upstream(
+                    Duration::ZERO,
+                    StatusCode::OK,
+                    "text/event-stream",
+                    Some(
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"mock reply\"}}]}\n\n",
+                            "data: [DONE]\n\n",
+                        )
+                        .into(),
+                    ),
+                )
+                .await
+            } else {
+                spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await
+            };
+            let state = test_state_with("", upstream.base_url.clone(), |config| {
+                config.classifier.mode = miser_types::ClassifierMode::Jev;
+                config.classifier.jev.enabled = true;
+                config.classifier.jev.base_url = jev_url.clone();
+                config.classifier.jev.model = "jev-test".into();
+                config.classifier.jev.api_key = Some("test-key".into());
+                config.session.enabled = true;
+                config.quality.enabled = quality;
+                config.quality.minimum_score = 0.99;
+                config.quality.escalate_on_failure = quality;
+            });
+            state
+                .session
+                .update("-:user:fixture", ComplexityTier::Simple);
+            let mut request = json!({
+                "model":"auto", "user":"fixture", "stream":stream,
+                "messages":[{"role":"user","content":"hi"}]
+            });
+            if tools {
+                request["tools"] = json!([{"type":"function","function":{"name":"noop"}}]);
+            }
+            let (status, headers, body) = send_raw(
+                build_router(state),
+                "POST",
+                "/v1/chat/completions",
+                None,
+                Some(request),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            assert_eq!(
+                response_header(&headers, "x-miser-classified-tier"),
+                Some("trivial")
+            );
+            assert_eq!(response_header(&headers, "x-miser-classifier"), Some("jev"));
+            assert_eq!(response_header(&headers, "x-miser-task"), Some("coding"));
+            assert_eq!(response_header(&headers, "x-miser-tier-floor"), Some(floor));
+            assert_eq!(response_header(&headers, "x-miser-tier"), Some(served_tier));
+            if quality {
+                assert_eq!(response_header(&headers, "x-miser-escalated"), Some("true"));
+            }
+            assert_eq!(upstream.requests().await.len(), if quality { 2 } else { 1 });
+        }
+        server.abort();
+    }
+
     /// A request that carries `tools` must never be answered from the
     /// semantic cache.
     ///
@@ -4500,6 +4587,13 @@ mod integration_tests {
             Some("hit-semantic"),
             "an equivalent tool-less rewrite must still be served from the cache"
         );
+        for header in [
+            "x-miser-classified-tier",
+            "x-miser-task",
+            "x-miser-tier-floor",
+        ] {
+            assert!(!headers.contains_key(header), "cache hit exposed {header}");
+        }
         assert_eq!(
             upstream.requests().await.len(),
             1,

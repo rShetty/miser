@@ -68,6 +68,15 @@ endpoint, hardware, concurrency, timeout, and date.
 - Report failures separately from default-tier predictions.
 - Treat under-routing as more dangerous than over-routing for production code, security, financial, and incident prompts.
 
+## Reading routing decisions
+
+On uncached completions, `x-miser-classified-tier` is the tier proposed by the
+classifier and `x-miser-task` is its task category, when available.
+`x-miser-tier-floor` appears only when a policy rule or session continuity
+raised the initial tier. `x-miser-tier` is the tier that served the response;
+it can be higher after a quality retry even without a tier floor. Cached
+completions do not make a fresh classification and omit the new headers.
+
 ## Interpretation
 
 Accuracy alone does not establish cost savings. Compare quality and cost of routed completions against a fixed strong-model baseline. A classifier is useful only when its reduced model spend outweighs classification cost and quality-recovery retries. Keep a conservative default and provide explicit route overrides for users.

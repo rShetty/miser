@@ -12,6 +12,13 @@ pub enum PolicyError {
     MissingRoute(ComplexityTier),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TierDecision {
+    pub tier: ComplexityTier,
+    /// Binding policy floor, absent when the classification already meets it.
+    pub floor: Option<&'static str>,
+}
+
 #[derive(Clone)]
 pub struct PolicyEngine {
     config: GatewayConfig,
@@ -69,39 +76,46 @@ impl PolicyEngine {
         request: &ChatCompletionRequest,
         classification: &ClassificationResult,
     ) -> ComplexityTier {
-        let mut tier = classification.tier;
-        if classification.confidence < self.config.classifier.confidence_threshold {
-            tier = max_tier(tier, ComplexityTier::Standard);
-        }
-        if request
-            .tools
-            .as_ref()
-            .is_some_and(|tools| !tools.is_empty())
+        self.tier_decision(request, classification).tier
+    }
+
+    pub fn tier_decision(
+        &self,
+        request: &ChatCompletionRequest,
+        classification: &ClassificationResult,
+    ) -> TierDecision {
+        use ComplexityTier::{Hard, Reasoning, Standard};
+        let tier = classification.tier;
+        // Evaluate strongest floors first and only when they can raise the tier.
+        let (tier, floor) = if tier < Reasoning && classification.task == Some(TaskType::Reasoning)
         {
-            tier = max_tier(tier, ComplexityTier::Standard);
-        }
-        if request.response_format.is_some() {
-            tier = max_tier(tier, ComplexityTier::Standard);
-        }
-        if classification.task == Some(miser_types::TaskType::Reasoning) {
-            tier = max_tier(tier, ComplexityTier::Reasoning);
-        }
-        if classification.task == Some(TaskType::Agentic) {
-            tier = max_tier(tier, ComplexityTier::Hard);
-        }
-        if has_tool_history(request) {
-            tier = max_tier(tier, ComplexityTier::Hard);
-        }
-        tier
+            (Reasoning, Some("reasoning_task"))
+        } else if tier < Hard && classification.task == Some(TaskType::Agentic) {
+            (Hard, Some("agentic_task"))
+        } else if tier < Hard && has_tool_history(request) {
+            (Hard, Some("tool_history"))
+        } else if tier < Standard
+            && classification.confidence < self.config.classifier.confidence_threshold
+        {
+            (Standard, Some("low_confidence"))
+        } else if tier < Standard
+            && request
+                .tools
+                .as_ref()
+                .is_some_and(|tools| !tools.is_empty())
+        {
+            (Standard, Some("tools_declared"))
+        } else if tier < Standard && request.response_format.is_some() {
+            (Standard, Some("structured_output"))
+        } else {
+            (tier, None)
+        };
+        TierDecision { tier, floor }
     }
 
     pub fn config(&self) -> &GatewayConfig {
         &self.config
     }
-}
-
-fn max_tier(left: ComplexityTier, right: ComplexityTier) -> ComplexityTier {
-    left.max(right)
 }
 
 /// True when the transcript shows tool use, even if the request declares no
@@ -152,8 +166,11 @@ mod tests {
             toml::from_str(include_str!("../../../config/miser.toml")).unwrap();
         let policy = PolicyEngine::new(config);
         assert_eq!(
-            policy.effective_tier(&request, &classification),
-            ComplexityTier::Standard
+            policy.tier_decision(&request, &classification),
+            TierDecision {
+                tier: ComplexityTier::Standard,
+                floor: Some("tools_declared")
+            }
         );
     }
 
@@ -185,8 +202,41 @@ mod tests {
             toml::from_str(include_str!("../../../config/miser.toml")).unwrap();
         let policy = PolicyEngine::new(config);
         assert_eq!(
-            policy.effective_tier(&request, &classification),
-            ComplexityTier::Hard
+            policy.tier_decision(&request, &classification),
+            TierDecision {
+                tier: ComplexityTier::Hard,
+                floor: Some("agentic_task")
+            }
+        );
+    }
+
+    #[test]
+    fn low_confidence_is_not_a_hard_floor_and_does_not_lower_a_strong_route() {
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model":"auto", "messages":[{"role":"user","content":"Is that possible?"}]
+        }))
+        .unwrap();
+        let policy =
+            PolicyEngine::new(toml::from_str(include_str!("../../../config/miser.toml")).unwrap());
+        let mut classification = ClassificationResult {
+            tier: ComplexityTier::Simple,
+            confidence: 0.30,
+            ..Default::default()
+        };
+        assert_eq!(
+            policy.tier_decision(&request, &classification),
+            TierDecision {
+                tier: ComplexityTier::Standard,
+                floor: Some("low_confidence")
+            }
+        );
+        classification.tier = ComplexityTier::Hard;
+        assert_eq!(
+            policy.tier_decision(&request, &classification),
+            TierDecision {
+                tier: ComplexityTier::Hard,
+                floor: None
+            }
         );
     }
 
