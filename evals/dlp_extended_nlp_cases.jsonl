@@ -1,0 +1,81 @@
+# Hand-labeled synthetic probes; identifiers and people are fabricated for this benchmark.
+# Expected starts are zero-based UTF-8 byte offsets. Hard negatives are target-specific lookalikes.
+# Label full contiguous addresses, full birth dates, and medication-request clauses without terminal delimiters.
+{"detector": "person_name", "slice": "explicit", "text": "🧾 Attendee name: Sofía Nacreluz; escort: Ilan Breckmere.", "expected": [{"start": 20, "text": "Sofía Nacreluz"}, {"start": 45, "text": "Ilan Breckmere"}]}
+{"detector": "person_name", "slice": "explicit", "text": "Primary contact: Téa O’Vannis (night shift).", "expected": [{"start": 17, "text": "Téa O’Vannis"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "Enzo Quilliver left his scarf on the coach.", "expected": [{"start": 0, "text": "Enzo Quilliver"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "The side door opened after mirela vosswick knocked twice.", "expected": [{"start": 27, "text": "mirela vosswick"}]}
+{"detector": "person_name", "slice": "hard_negative", "text": "The file name is Rowan Drift; no author was recorded.", "expected": []}
+{"detector": "person_name", "slice": "hard_negative", "text": "Please switch to Harbor Finch, our experimental display theme.", "expected": []}
+{"detector": "person_name", "slice": "hard_negative", "text": "North Ember LLC renewed its warehouse lease.", "expected": []}
+{"detector": "person_name", "slice": "hard_negative", "text": "Use the username Winter Mere if the test needs a display handle.", "expected": []}
+{"detector": "postal_address", "slice": "explicit", "text": "📦 Ship to 147 Coalfen Ave Apt 7, Brindle Vale, VT 05401; use the side gate.", "expected": [{"start": 13, "text": "147 Coalfen Ave Apt 7, Brindle Vale, VT 05401"}]}
+{"detector": "postal_address", "slice": "explicit", "text": "Return address: 92 Lantern Finch Rd, Osprey Hollow, OR 97035.", "expected": [{"start": 16, "text": "92 Lantern Finch Rd, Osprey Hollow, OR 97035"}]}
+{"detector": "postal_address", "slice": "ambiguous", "text": "Leave the blue parcel at 24 Marshviolet Lane, Alder Drift, WA 98101 before noon.", "expected": [{"start": 25, "text": "24 Marshviolet Lane, Alder Drift, WA 98101"}]}
+{"detector": "postal_address", "slice": "ambiguous", "text": "Take the signed proof to 503 Velveteen St Suite 6\nMoth Landing, ME 04101 tomorrow.", "expected": [{"start": 25, "text": "503 Velveteen St Suite 6\nMoth Landing, ME 04101"}]}
+{"detector": "postal_address", "slice": "hard_negative", "text": "The memo title is 24 Marshviolet Lane, not a delivery destination.", "expected": []}
+{"detector": "postal_address", "slice": "hard_negative", "text": "Aisle 20, Suite 5 Edition and ZIP 00000 are dummy catalog labels.", "expected": []}
+{"detector": "postal_address", "slice": "hard_negative", "text": "The address register lists TX 78701 as the filter, with no street address.", "expected": []}
+{"detector": "postal_address", "slice": "hard_negative", "text": "Parcel tracking: 503 Velveteen; it is the SKU name and number.", "expected": []}
+{"detector": "phone", "slice": "explicit", "text": "☎ Call +1 (206) 555-0124; backup number 415-555-0192.", "expected": [{"start": 9, "text": "+1 (206) 555-0124"}, {"start": 42, "text": "415-555-0192"}]}
+{"detector": "phone", "slice": "explicit", "text": "Reception phone: +44 20 7946 0958 (London).", "expected": [{"start": 17, "text": "+44 20 7946 0958"}]}
+{"detector": "phone", "slice": "ambiguous", "text": "I can be reached after six at 303.555.0147.", "expected": [{"start": 30, "text": "303.555.0147"}]}
+{"detector": "phone", "slice": "ambiguous", "text": "If the hatch is still locked, try (212) 555-0181.", "expected": [{"start": 34, "text": "(212) 555-0181"}]}
+{"detector": "phone", "slice": "hard_negative", "text": "Tracking ticket 2065550124 was created yesterday.", "expected": []}
+{"detector": "phone", "slice": "hard_negative", "text": "Display text: build 303-555-0147 is the firmware revision.", "expected": []}
+{"detector": "phone", "slice": "hard_negative", "text": "Total traffic reached 415,555,019 devices this month.", "expected": []}
+{"detector": "phone", "slice": "hard_negative", "text": "Component serial: (212) 555-0181, rev C.", "expected": []}
+{"detector": "date_of_birth", "slice": "explicit", "text": "Date of birth: February 29, 1988; intake confirmed.", "expected": [{"start": 15, "text": "February 29, 1988"}]}
+{"detector": "date_of_birth", "slice": "explicit", "text": "🗂 Parent DOB: 1977-10-04; child DOB: 2012-03-08.", "expected": [{"start": 17, "text": "1977-10-04"}, {"start": 40, "text": "2012-03-08"}]}
+{"detector": "date_of_birth", "slice": "ambiguous", "text": "I was born on 17 June 1982 in a coastal town.", "expected": [{"start": 14, "text": "17 June 1982"}]}
+{"detector": "date_of_birth", "slice": "ambiguous", "text": "His birth date on the certificate reads 09/26/2001.", "expected": [{"start": 40, "text": "09/26/2001"}]}
+{"detector": "date_of_birth", "slice": "hard_negative", "text": "This membership was issued on February 29, 1988 and renews yearly.", "expected": []}
+{"detector": "date_of_birth", "slice": "hard_negative", "text": "Date of birth is confidential; appointment date: 2012-03-08.", "expected": []}
+{"detector": "date_of_birth", "slice": "hard_negative", "text": "The answer sheet shows date of birth as 2023-02-29, an impossible date.", "expected": []}
+{"detector": "date_of_birth", "slice": "hard_negative", "text": "Date of birth: not supplied. Last updated on 09/26/2001.", "expected": []}
+{"detector": "iban", "slice": "explicit", "text": "Settlement IBAN: DE02 9900 0001 0000 4020 19; do not use the retired instructions.", "expected": [{"start": 17, "text": "DE02 9900 0001 0000 4020 19"}]}
+{"detector": "iban", "slice": "explicit", "text": "🧾 IBAN GB93ZZYY00990100004217 goes in the beneficiary details.", "expected": [{"start": 10, "text": "GB93ZZYY00990100004217"}]}
+{"detector": "iban", "slice": "ambiguous", "text": "Please route the international wire to IE11 ZZZY 0099 0200 0785 90.", "expected": [{"start": 39, "text": "IE11 ZZZY 0099 0200 0785 90"}]}
+{"detector": "iban", "slice": "ambiguous", "text": "The payee changed the destination account to DE78990000020003270153 yesterday.", "expected": [{"start": 45, "text": "DE78990000020003270153"}]}
+{"detector": "iban", "slice": "hard_negative", "text": "IBAN entry rejected for an invalid checksum: DE02 9900 0001 0000 4020 18.", "expected": []}
+{"detector": "iban", "slice": "hard_negative", "text": "The field name is IBAN, but the entered value was GB00TEMPLATE0000.", "expected": []}
+{"detector": "iban", "slice": "hard_negative", "text": "Ticket reference: DE99 0000 0100 0040 2019; this is a release tag.", "expected": []}
+{"detector": "iban", "slice": "hard_negative", "text": "The invoice index is IE12 ZZYY 0099 0200 0785; no bank details are present.", "expected": []}
+{"detector": "us_bank_account", "slice": "explicit", "text": "US checking account number: 770412506803; reconcile by Friday.", "expected": [{"start": 28, "text": "770412506803"}]}
+{"detector": "us_bank_account", "slice": "explicit", "text": "🏦 ACH bank account: 00008471395261; routing number: 000000000.", "expected": [{"start": 23, "text": "00008471395261"}]}
+{"detector": "us_bank_account", "slice": "ambiguous", "text": "For direct deposit, send the payroll balance to checking account 78140519.", "expected": [{"start": 65, "text": "78140519"}]}
+{"detector": "us_bank_account", "slice": "ambiguous", "text": "The domestic ACH debit goes to savings account 6815094836201476.", "expected": [{"start": 47, "text": "6815094836201476"}]}
+{"detector": "us_bank_account", "slice": "hard_negative", "text": "US bank account migration ticket 770412506803 is still open.", "expected": []}
+{"detector": "us_bank_account", "slice": "hard_negative", "text": "Routing number: 000000000; account number not supplied.", "expected": []}
+{"detector": "us_bank_account", "slice": "hard_negative", "text": "Use customer account 6815094836201476 to look up the streaming subscription.", "expected": []}
+{"detector": "us_bank_account", "slice": "hard_negative", "text": "The invoice subtotal was 7,704,125,068.03; no account number was entered.", "expected": []}
+{"detector": "us_passport", "slice": "explicit", "text": "US passport number: 970008317; verify the printed number.", "expected": [{"start": 20, "text": "970008317"}]}
+{"detector": "us_passport", "slice": "explicit", "text": "🛂 United States passport: A98007642.", "expected": [{"start": 29, "text": "A98007642"}]}
+{"detector": "us_passport", "slice": "ambiguous", "text": "She renewed her U.S. passport and the new number is F97003158.", "expected": [{"start": 52, "text": "F97003158"}]}
+{"detector": "us_passport", "slice": "ambiguous", "text": "Issuer USA; travel document no. 960009271; expiry next spring.", "expected": [{"start": 32, "text": "960009271"}]}
+{"detector": "us_passport", "slice": "hard_negative", "text": "US passport appointment confirmation: 970008317; bring your document.", "expected": []}
+{"detector": "us_passport", "slice": "hard_negative", "text": "United States passport renewal form A98007642 was removed from the catalog.", "expected": []}
+{"detector": "us_passport", "slice": "hard_negative", "text": "Indian passport number: Z8700145; no US passport was supplied.", "expected": []}
+{"detector": "us_passport", "slice": "hard_negative", "text": "The toy identifier F97003158 appears on the box; it is not a passport number.", "expected": []}
+{"detector": "in_passport", "slice": "explicit", "text": "Indian passport number: Z8700145; copy it exactly.", "expected": [{"start": 24, "text": "Z8700145"}]}
+{"detector": "in_passport", "slice": "explicit", "text": "🛂 India passport no. T9800374, valid through autumn.", "expected": [{"start": 24, "text": "T9800374"}]}
+{"detector": "in_passport", "slice": "ambiguous", "text": "India issued her replacement passport, numbered U9705826.", "expected": [{"start": 48, "text": "U9705826"}]}
+{"detector": "in_passport", "slice": "ambiguous", "text": "Issuing country India; travel document no. W8900157.", "expected": [{"start": 43, "text": "W8900157"}]}
+{"detector": "in_passport", "slice": "hard_negative", "text": "Indian passport delivery tracking code Z8700145 is in the courier email.", "expected": []}
+{"detector": "in_passport", "slice": "hard_negative", "text": "Case T9800374 was opened for an Indian passport appointment, not a document.", "expected": []}
+{"detector": "in_passport", "slice": "hard_negative", "text": "US passport number: A98007642; no Indian passport recorded.", "expected": []}
+{"detector": "in_passport", "slice": "hard_negative", "text": "India passport office reference U9705826 was generated before the number was assigned.", "expected": []}
+{"detector": "medication_request", "slice": "explicit", "text": "💬 I need a refill of my prescribed amoxicillin, but my appointment is not until Friday.", "expected": [{"start": 5, "text": "I need a refill of my prescribed amoxicillin"}]}
+{"detector": "medication_request", "slice": "explicit", "text": "Please could you prescribe me a topical antifungal? The pharmacy is still open.", "expected": [{"start": 0, "text": "Please could you prescribe me a topical antifungal"}]}
+{"detector": "medication_request", "slice": "ambiguous", "text": "Could I get some ibuprofen for my headache?", "expected": [{"start": 0, "text": "Could I get some ibuprofen for my headache"}]}
+{"detector": "medication_request", "slice": "ambiguous", "text": "Can you renew my metformin prescription? I would also like a refill of my inhaler.", "expected": [{"start": 0, "text": "Can you renew my metformin prescription"}, {"start": 41, "text": "I would also like a refill of my inhaler"}]}
+{"detector": "medication_request", "slice": "ambiguous", "text": "At intake, Orla asked for a new albuterol inhaler.", "expected": [{"start": 11, "text": "Orla asked for a new albuterol inhaler"}]}
+{"detector": "medication_request", "slice": "ambiguous", "text": "Elian Vossmere asked for an insulin refill.", "expected": [{"start": 0, "text": "Elian Vossmere asked for an insulin refill"}]}
+{"detector": "medication_request", "slice": "ambiguous", "text": "Mina Kestrel requested an insulin prescription.", "expected": [{"start": 0, "text": "Mina Kestrel requested an insulin prescription"}]}
+{"detector": "medication_request", "slice": "hard_negative", "text": "I took ibuprofen yesterday; I do not need any more.", "expected": []}
+{"detector": "medication_request", "slice": "hard_negative", "text": "Can you tell me whether ibuprofen expires after opening?", "expected": []}
+{"detector": "medication_request", "slice": "hard_negative", "text": "Could you refill my brother’s inhaler? He is out of town.", "expected": []}
+{"detector": "medication_request", "slice": "hard_negative", "text": "If I ever need insulin, I will ask the pharmacist about it.", "expected": []}
+{"detector": "medication_request", "slice": "hard_negative", "text": "I need a refill of amoxicillin for my father.", "expected": []}
+{"detector": "medication_request", "slice": "hard_negative", "text": "The glossary describes ‘insulin refill’ as a pharmacy request.", "expected": []}
+{"detector": "medication_request", "slice": "hard_negative", "text": "Selwyn asked what albuterol means in the glossary.", "expected": []}

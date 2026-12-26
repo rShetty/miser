@@ -3,6 +3,7 @@ mod cache;
 mod catalog;
 mod dlp;
 mod dlp_approval;
+mod dlp_nlp;
 mod judge;
 mod metrics;
 #[cfg(test)]
@@ -25,7 +26,7 @@ use axum::{
 use clap::Parser;
 use dlp::{DlpChangeError, DlpEventContext, DlpRuntime};
 use miser_classifier::{ClassifierBackend, create_classifier};
-use miser_dlp::{DlpEngine, DlpError, Outcome};
+use miser_dlp::{DlpEngine, DlpError, NlpField, NlpFindings, NlpPlan, Outcome};
 use miser_policy::PolicyEngine;
 use miser_policy::quality::{QualityScore, deterministic_quality};
 use miser_provider::{Provider, ProviderConfig, safe_response_headers};
@@ -72,6 +73,7 @@ struct AppState {
     config_path: Option<std::path::PathBuf>,
     classifier: Arc<dyn ClassifierBackend>,
     dlp: Arc<DlpRuntime>,
+    dlp_nlp: Option<dlp_nlp::LocalAnalyzer>,
     // Serializes key-policy assignments with policy mutations. Request auth
     // and the engine snapshot take a short read guard for a coherent pair.
     dlp_bindings: Arc<std::sync::RwLock<()>>,
@@ -225,6 +227,7 @@ async fn main() -> anyhow::Result<()> {
         config_path: Some(config_path),
         classifier: create_classifier(classifier_config)?,
         dlp,
+        dlp_nlp: dlp_nlp::LocalAnalyzer::from_env()?,
         dlp_bindings: Default::default(),
         policy: PolicyEngine::new(config.clone()),
         provider: Provider::new(provider_config)?,
@@ -325,6 +328,31 @@ async fn shutdown_signal() {
 }
 
 impl AppState {
+    fn record_nlp_batch(&self, direction: &str, result: &str) {
+        self.metrics
+            .dlp_nlp_batches_total
+            .with_label_values(&[direction, result])
+            .inc();
+    }
+
+    async fn nlp_annotations(
+        &self,
+        fields: Vec<NlpField>,
+        direction: &str,
+        reserved: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Option<NlpFindings> {
+        if fields.is_empty() {
+            return None;
+        }
+        let result = match (&self.dlp_nlp, reserved) {
+            (Some(analyzer), Some(_permit)) => analyzer.analyze_reserved(&fields).await,
+            (Some(analyzer), None) => analyzer.analyze(&fields).await,
+            (None, _) => Err(DlpError::NlpUnavailable),
+        };
+        self.record_nlp_batch(direction, if result.is_ok() { "ok" } else { "unavailable" });
+        result.ok()
+    }
+
     /// Feeds the upstream outcome back into the catalog router. Transport
     /// errors (`None`) and 5xx/429 responses count as provider failures;
     /// client errors (4xx) are the caller's fault and never trigger
@@ -570,6 +598,12 @@ fn dlp_error_response(error: DlpError) -> (StatusCode, Json<Value>) {
             }})),
         ),
         DlpError::MalformedStream => dlp_uninspectable_output(),
+        DlpError::NlpUnavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(
+                json!({"error":{"code":"dlp_nlp_unavailable", "message":"Required local DLP analysis is unavailable"}}),
+            ),
+        ),
         DlpError::RestoreFailed => (
             StatusCode::FORBIDDEN,
             Json(
@@ -669,7 +703,8 @@ async fn before_vault_expiry<T>(
     }
 }
 
-fn cacheable_dlp_payload(
+async fn cacheable_dlp_payload(
+    state: &AppState,
     engine: &DlpEngine,
     policy: &str,
     origin: DlpDestination,
@@ -682,8 +717,21 @@ fn cacheable_dlp_payload(
     if !value.is_object() {
         return None;
     }
+    let annotations = state
+        .nlp_annotations(
+            engine.response_nlp_fields(policy, DlpDestination::Cache, &mut value),
+            "output",
+            None,
+        )
+        .await;
     let outcome = engine
-        .inspect_response_for(policy, DlpDestination::Cache, &mut value)
+        .inspect_response_with_nlp(
+            policy,
+            DlpDestination::Cache,
+            &mut value,
+            None,
+            annotations.as_ref(),
+        )
         .ok()?;
     if outcome.is_blocked() {
         None
@@ -699,7 +747,7 @@ struct DlpScan {
     blocked: bool,
 }
 
-fn scan_response_payload(
+async fn scan_response_payload(
     state: &AppState,
     engine: &DlpEngine,
     destination: DlpDestination,
@@ -726,8 +774,15 @@ fn scan_response_payload(
             });
         }
     };
+    let annotations = state
+        .nlp_annotations(
+            engine.response_nlp_fields(policy, destination, &mut value),
+            "output",
+            None,
+        )
+        .await;
     let outcome = engine
-        .inspect_response_for(policy, destination, &mut value)
+        .inspect_response_with_nlp(policy, destination, &mut value, None, annotations.as_ref())
         .map_err(dlp_error_response)?;
     let output_verdict = DlpVerdict::from_outcome(&outcome);
     *verdict = verdict.merge(output_verdict);
@@ -1012,15 +1067,31 @@ async fn completions_inner(
         if vault.is_some() && miser_dlp::vault::contains_placeholder(&value) {
             return Err(dlp_error_response(DlpError::RestoreFailed));
         }
+        let annotations = before_vault_expiry(
+            vault_deadline,
+            state.nlp_annotations(
+                dlp_engine.request_nlp_fields(&dlp_policy, destination, &mut value),
+                "input",
+                None,
+            ),
+        )
+        .await?;
         let outcome = if let Some(vault) = vault.as_mut().filter(|_| trusted_restore) {
-            dlp_engine.inspect_request_with(
+            dlp_engine.inspect_request_with_nlp(
                 &dlp_policy,
                 destination,
                 &mut value,
                 Some(&mut |field, rule, value| vault.tokenize(field, rule, value)),
+                annotations.as_ref(),
             )
         } else {
-            dlp_engine.inspect_request_for(&dlp_policy, destination, &mut value)
+            dlp_engine.inspect_request_with_nlp(
+                &dlp_policy,
+                destination,
+                &mut value,
+                None,
+                annotations.as_ref(),
+            )
         }
         .map_err(dlp_error_response)?;
         dlp_verdict = dlp_verdict.merge(DlpVerdict::from_outcome(&outcome));
@@ -1093,7 +1164,8 @@ async fn completions_inner(
                 &cached_body,
                 &mut dlp_verdict,
                 &cache_ctx,
-            )?;
+            )
+            .await?;
             if cache_scan.blocked {
                 return Ok(dlp_blocked_output_response());
             }
@@ -1187,7 +1259,8 @@ async fn completions_inner(
                     &hit.body,
                     &mut dlp_verdict,
                     &semantic_ctx,
-                )?;
+                )
+                .await?;
                 if semantic_scan.blocked {
                     return Ok(dlp_blocked_output_response());
                 }
@@ -1239,8 +1312,23 @@ async fn completions_inner(
         && dlp_engine.has_rules_for(&dlp_policy, DlpDirection::Input, DlpDestination::External)
     {
         let mut value = serde_json::to_value(&request).map_err(internal)?;
+        let annotations = before_vault_expiry(
+            vault_deadline,
+            state.nlp_annotations(
+                dlp_engine.request_nlp_fields(&dlp_policy, DlpDestination::External, &mut value),
+                "input",
+                None,
+            ),
+        )
+        .await?;
         let outcome = dlp_engine
-            .inspect_request_for(&dlp_policy, DlpDestination::External, &mut value)
+            .inspect_request_with_nlp(
+                &dlp_policy,
+                DlpDestination::External,
+                &mut value,
+                None,
+                annotations.as_ref(),
+            )
             .map_err(dlp_error_response)?;
         let verdict = DlpVerdict::from_outcome(&outcome);
         record_dlp_outcome_metrics(&state, &dlp_policy, "input", &outcome);
@@ -1351,14 +1439,18 @@ async fn completions_inner(
             Some(&initial_tier),
         );
         let input_dlp_verdict = dlp_verdict;
-        let first_scan = scan_response_payload(
-            &state,
-            &dlp_engine,
-            destination,
-            &payload,
-            &mut dlp_verdict,
-            &output_dlp_ctx,
-        )?;
+        let first_scan = before_vault_expiry(
+            vault_deadline,
+            scan_response_payload(
+                &state,
+                &dlp_engine,
+                destination,
+                &payload,
+                &mut dlp_verdict,
+                &output_dlp_ctx,
+            ),
+        )
+        .await??;
         if first_scan.blocked {
             record_usage(
                 &state,
@@ -1440,7 +1532,9 @@ async fn completions_inner(
                                             &retried,
                                             &mut retry_verdict,
                                             &output_dlp_ctx,
-                                        ) {
+                                        )
+                                        .await
+                                        {
                                             if !scan.blocked
                                                 && state
                                                     .score_completion(
@@ -1504,7 +1598,7 @@ async fn completions_inner(
         // later hit is gated against the tier it is really being credited to.
         let served_tier = format_tier(effective_tier);
         let cache_payload = if cache_key.is_some() || semantic_store.is_some() {
-            cacheable_dlp_payload(&dlp_engine, &dlp_policy, destination, &payload)
+            cacheable_dlp_payload(&state, &dlp_engine, &dlp_policy, destination, &payload).await
         } else {
             None
         };
@@ -1653,7 +1747,7 @@ async fn completions_inner(
             Some(&route.model),
             Some(&tier_name),
         );
-        let scan = miser_dlp::stream::scan_output_body_for(
+        let mut prepared = miser_dlp::stream::prepare_output_body(
             &dlp_engine,
             &dlp_policy,
             destination,
@@ -1661,6 +1755,12 @@ async fn completions_inner(
             &payload,
         )
         .map_err(dlp_error_response)?;
+        let annotations = state
+            .nlp_annotations(prepared.nlp_fields(), "output", None)
+            .await;
+        let scan = prepared
+            .scan(annotations.as_ref())
+            .map_err(dlp_error_response)?;
         let output_verdict = DlpVerdict::from_outcome(&scan.outcome);
         dlp_verdict = dlp_verdict.merge(output_verdict);
         record_dlp_outcome_metrics(&state, &dlp_policy, "output", &scan.outcome);
@@ -1749,20 +1849,57 @@ async fn completions_inner(
         let request_id = request_id.clone();
         let finalizer = move |body: &[u8], end: StreamEnd, truncated: bool| {
             if matches!(end, StreamEnd::Complete) && !truncated {
-                if let Some((engine, ctx)) = &observer {
-                    if let Ok(scan) = miser_dlp::stream::scan_output_body_for(
-                        engine,
-                        &ctx.policy,
-                        destination,
-                        &content_type,
-                        body,
-                    ) {
-                        record_dlp_outcome_metrics(&state, &ctx.policy, ctx.phase, &scan.outcome);
-                        state.dlp.emit_findings(
-                            ctx,
-                            &scan.outcome,
-                            DlpVerdict::from_outcome(&scan.outcome).as_str(),
-                            mode,
+                if let Some((engine, ctx)) = observer {
+                    let observe = move |state: &AppState, ctx: &DlpEventContext, scan: Result<miser_dlp::stream::StreamScan, DlpError>| {
+                        if let Ok(scan) = scan {
+                            record_dlp_outcome_metrics(state, &ctx.policy, ctx.phase, &scan.outcome);
+                            state.dlp.emit_findings(ctx, &scan.outcome, DlpVerdict::from_outcome(&scan.outcome).as_str(), mode);
+                        }
+                    };
+                    let wants_nlp = engine.nlp_plan(&ctx.policy, DlpDirection::Output, destination)
+                        != NlpPlan::Disabled;
+                    let slot = if wants_nlp {
+                        state
+                            .dlp_nlp
+                            .as_ref()
+                            .and_then(|nlp| nlp.try_reserve().ok())
+                    } else {
+                        None
+                    };
+                    if let Some(slot) = slot {
+                        // Reserve before copying the body, so completed client
+                        // streams cannot pile up unbounded inference work.
+                        let owned = body.to_vec();
+                        let mime = content_type.clone();
+                        let state = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            if let Ok(mut prepared) = miser_dlp::stream::prepare_output_body(
+                                &engine,
+                                &ctx.policy,
+                                destination,
+                                &mime,
+                                &owned,
+                            ) {
+                                let annotations = state
+                                    .nlp_annotations(prepared.nlp_fields(), "output", Some(slot))
+                                    .await;
+                                observe(&state, &ctx, prepared.scan(annotations.as_ref()));
+                            }
+                        });
+                    } else {
+                        if wants_nlp {
+                            state.record_nlp_batch("output", "unavailable");
+                        }
+                        observe(
+                            &state,
+                            &ctx,
+                            miser_dlp::stream::scan_output_body_for(
+                                &engine,
+                                &ctx.policy,
+                                destination,
+                                &content_type,
+                                body,
+                            ),
                         );
                     }
                 }
@@ -2824,13 +2961,21 @@ async fn simulate_dlp(
     };
     let engine = state.dlp.snapshot();
     let mut sanitized = text.to_string();
+    let annotations = state
+        .nlp_annotations(
+            engine.text_nlp_fields(policy, direction, DlpDestination::AdminSimulate, text),
+            direction_name,
+            None,
+        )
+        .await;
     let outcome = engine
-        .inspect_text_for(
+        .inspect_text_with_nlp(
             policy,
             direction,
             DlpDestination::AdminSimulate,
             "content",
             &mut sanitized,
+            annotations.as_ref(),
         )
         .map_err(dlp_error_response)?;
     let findings: Vec<Value> = outcome
@@ -3480,6 +3625,7 @@ mod integration_tests {
             config_path: None,
             classifier: create_classifier(config.classifier.clone()).unwrap(),
             dlp,
+            dlp_nlp: None,
             dlp_bindings: Default::default(),
             policy: PolicyEngine::new(config.clone()),
             provider: Provider::new(ProviderConfig {

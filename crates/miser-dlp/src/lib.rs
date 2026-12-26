@@ -17,6 +17,9 @@ use regex::{Regex, RegexSet};
 use serde_json::Value;
 
 pub mod entities;
+mod nlp;
+use nlp::NlpEntities;
+pub use nlp::{NlpEntity, NlpField, NlpFindings, NlpPlan, NlpSpan};
 pub mod stream;
 pub mod vault;
 
@@ -62,6 +65,7 @@ pub enum DlpError {
     UnknownPolicy(String),
     TooLarge,
     MalformedStream,
+    NlpUnavailable,
     RestoreFailed,
 }
 
@@ -73,6 +77,7 @@ impl fmt::Display for DlpError {
             DlpError::MalformedStream => {
                 write!(f, "streaming response could not be scanned by DLP")
             }
+            DlpError::NlpUnavailable => write!(f, "local DLP NLP analysis unavailable"),
             DlpError::RestoreFailed => write!(f, "DLP restoration failed"),
         }
     }
@@ -134,6 +139,8 @@ struct CompiledRule {
     action: DlpAction,
     severity: DlpSeverity,
     regex: Option<Regex>,
+    contextual: bool,
+    nlp_entity: Option<NlpEntity>,
     validate_luhn: bool,
     validate_entropy: bool,
     validate_verhoeff: bool,
@@ -144,6 +151,7 @@ struct CompiledPolicy {
     destinations: Vec<DlpDestination>,
     rules: Vec<CompiledRule>,
     has_entities: bool,
+    nlp_entities: NlpEntities,
     allowlist: Vec<Regex>,
     /// Single-pass prefilter over every rule regex. Clean fields avoid running
     /// each rule's find_iter; any match falls through to the exact per-rule
@@ -209,27 +217,26 @@ fn compile_rule(
     name: &str,
     rule: &DlpRuleConfig,
     on_match: DlpAction,
+    nlp_entity: Option<NlpEntity>,
 ) -> Result<CompiledRule, String> {
     let entity = rule.pattern.is_none() && entities::NAMES.contains(&name);
-    if entity && (policy.experimental_pii != Some(true) || rule.validate.is_some()) {
+    let contextual = entity && policy.experimental_pii == Some(true);
+    if entity && ((!contextual && nlp_entity.is_none()) || rule.validate.is_some()) {
         return Err(format!(
-            "DLP entity rule '{name}' needs experimental_pii and no custom validator"
+            "DLP entity rule '{name}' needs experimental_pii or nlp_entities and no custom validator"
         ));
     }
-    let regex = if entity {
-        None
-    } else {
-        let pattern = rule
-            .pattern
-            .as_deref()
-            .or_else(|| builtin_pattern(name))
-            .ok_or_else(|| {
-                format!("DLP rule '{name}' has no pattern and is not a built-in detector")
-            })?;
-        Some(
+    let regex = match rule.pattern.as_deref().or_else(|| builtin_pattern(name)) {
+        Some(pattern) => Some(
             Regex::new(pattern)
                 .map_err(|error| format!("DLP rule '{name}' has an invalid pattern: {error}"))?,
-        )
+        ),
+        None if entity || nlp_entity.is_some() => None,
+        None => {
+            return Err(format!(
+                "DLP rule '{name}' has no pattern and is not an enabled detector"
+            ));
+        }
     };
     let validate = rule.validate.as_deref().map(|v| v.to_ascii_lowercase());
     if let Some(validate) = &validate {
@@ -252,6 +259,8 @@ fn compile_rule(
         action: rule.action.unwrap_or(on_match),
         severity: rule.severity,
         regex,
+        contextual,
+        nlp_entity,
         validate_luhn,
         validate_entropy,
         validate_verhoeff,
@@ -263,6 +272,45 @@ fn compile_policy(
     policy: &DlpPolicyConfig,
     route: &DlpRouteConfig,
 ) -> Result<CompiledPolicy, String> {
+    let mut nlp_entities = NlpEntities::default();
+    if policy.nlp_fallback
+        && (!policy.nlp_entities.is_empty() || policy.experimental_pii != Some(true))
+    {
+        return Err(format!(
+            "DLP policy '{name}' legacy nlp_fallback requires experimental_pii and no nlp_entities list"
+        ));
+    }
+    if (policy.nlp_fallback || !policy.nlp_entities.is_empty())
+        && policy.bounded_stream == Some(true)
+    {
+        return Err(format!(
+            "DLP policy '{name}' NLP analysis cannot use bounded streaming"
+        ));
+    }
+    for label in policy
+        .nlp_entities
+        .iter()
+        .map(String::as_str)
+        .chain(policy.nlp_fallback.then_some("person_name"))
+    {
+        let Some(entity) = NlpEntity::from_rule(label) else {
+            return Err(format!(
+                "DLP policy '{name}' has unsupported NLP entity '{label}'"
+            ));
+        };
+        if !nlp_entities.insert(entity) {
+            return Err(format!("DLP policy '{name}' repeats NLP entity '{label}'"));
+        }
+        if !policy
+            .rules
+            .get(label)
+            .is_some_and(|rule| rule.pattern.is_none() && rule.validate.is_none())
+        {
+            return Err(format!(
+                "DLP policy '{name}' NLP entity '{label}' needs a matching built-in rule without a custom pattern or validator"
+            ));
+        }
+    }
     let mut rules = Vec::with_capacity(policy.rules.len());
     for (rule_name, rule) in &policy.rules {
         rules.push(compile_rule(
@@ -271,6 +319,7 @@ fn compile_policy(
             rule_name,
             rule,
             route.action.unwrap_or(policy.on_match),
+            NlpEntity::from_rule(rule_name).filter(|&entity| nlp_entities.contains(entity)),
         )?);
     }
     let mut allowlist = Vec::with_capacity(policy.allowlist.len());
@@ -289,7 +338,8 @@ fn compile_policy(
     Ok(CompiledPolicy {
         direction: route.direction,
         destinations: route.destinations.clone(),
-        has_entities: rules.iter().any(|rule| rule.regex.is_none()),
+        has_entities: rules.iter().any(|rule| rule.contextual),
+        nlp_entities,
         rules,
         allowlist,
         prefilter,
@@ -567,13 +617,7 @@ impl DlpEngine {
         body: &mut Value,
         redactor: Option<&mut Redactor<'_>>,
     ) -> Result<Outcome, DlpError> {
-        self.inspect_fields(
-            policy,
-            DlpDirection::Input,
-            destination,
-            redactor,
-            |visit| visit_request_fields(body, visit),
-        )
+        self.inspect_request_with_nlp(policy, destination, body, redactor, None)
     }
 
     pub fn inspect_response(&self, policy: &str, body: &mut Value) -> Result<Outcome, DlpError> {
@@ -586,9 +630,7 @@ impl DlpEngine {
         destination: DlpDestination,
         body: &mut Value,
     ) -> Result<Outcome, DlpError> {
-        self.inspect_fields(policy, DlpDirection::Output, destination, None, |visit| {
-            visit_response_fields(body, visit)
-        })
+        self.inspect_response_with_nlp(policy, destination, body, None, None)
     }
 
     /// Scan one logical field, including reassembled SSE output.
@@ -610,9 +652,7 @@ impl DlpEngine {
         field: &str,
         text: &mut String,
     ) -> Result<Outcome, DlpError> {
-        self.inspect_fields(policy, direction, destination, None, |visit| {
-            visit(field, text)
-        })
+        self.inspect_text_with_nlp(policy, direction, destination, field, text, None)
     }
 
     fn inspect_fields(
@@ -621,6 +661,7 @@ impl DlpEngine {
         direction: DlpDirection,
         destination: DlpDestination,
         mut redactor: Option<&mut Redactor<'_>>,
+        annotations: Option<&[Vec<NlpSpan>]>,
         visit_fields: impl FnOnce(&mut dyn FnMut(&str, &mut String)),
     ) -> Result<Outcome, DlpError> {
         if !self.enabled {
@@ -642,11 +683,13 @@ impl DlpEngine {
         let mut outcome = Outcome::default();
         let mut scanned = 0;
         let mut error = None;
+        let mut annotations = annotations.into_iter().flatten();
         if primary.is_some() || !shadows.is_empty() {
             visit_fields(&mut |field, text| {
                 if error.is_some() {
                     return;
                 }
+                let spans = annotations.next().map_or(&[][..], Vec::as_slice);
                 // Shadows inspect the input to this stage, never its redacted
                 // replacement, and cannot change the primary verdict or limit.
                 for (_, route, observed, bytes) in &mut shadows {
@@ -659,6 +702,7 @@ impl DlpEngine {
                             observed,
                             bytes,
                             &mut None,
+                            spans,
                         );
                     }
                 }
@@ -672,6 +716,7 @@ impl DlpEngine {
                             &mut outcome,
                             &mut scanned,
                             &mut redactor,
+                            spans,
                         )
                         .err();
                 }
@@ -701,6 +746,7 @@ impl DlpEngine {
         outcome: &mut Outcome,
         scanned: &mut usize,
         redactor: &mut Option<&mut Redactor<'_>>,
+        annotations: &[NlpSpan],
     ) -> Result<(), DlpError> {
         if text.is_empty() {
             return Ok(());
@@ -712,6 +758,7 @@ impl DlpEngine {
         let has_zero_width = text.chars().any(is_zero_width);
         let has_base64 = BASE64.is_match(text);
         if !policy.has_entities
+            && (policy.nlp_entities.is_empty() || annotations.is_empty())
             && !policy.prefilter.is_match(text)
             && !has_zero_width
             && !has_base64
@@ -789,6 +836,34 @@ impl DlpEngine {
             hits.retain(|hit| !is_allowlisted(&policy.allowlist, &text[hit.start..hit.end]));
         }
 
+        if !annotations.is_empty() && !policy.nlp_entities.is_empty() {
+            let deterministic = hits.len();
+            for span in annotations {
+                let Some(rule) = policy
+                    .rules
+                    .iter()
+                    .position(|rule| rule.nlp_entity == Some(span.entity))
+                else {
+                    continue;
+                };
+                if is_allowlisted(&policy.allowlist, &text[span.start..span.end])
+                    || hits[..deterministic].iter().any(|hit| {
+                        hit.rule == rule && hit.start <= span.start && span.end <= hit.end
+                    })
+                {
+                    continue;
+                }
+                hits.push(Hit {
+                    start: span.start,
+                    end: span.end,
+                    rule,
+                });
+            }
+            if hits.len() != deterministic {
+                hits.sort_unstable_by_key(|hit| (hit.rule, hit.start, hit.end));
+                hits.dedup_by_key(|hit| (hit.rule, hit.start, hit.end));
+            }
+        }
         let mut counts = vec![0usize; policy.rules.len()];
         for hit in &hits {
             counts[hit.rule] += 1;
@@ -894,8 +969,7 @@ fn match_spans<'a>(
             .map(|matched| matched.range())
     });
     let entities = rule
-        .regex
-        .is_none()
+        .contextual
         .then(|| entities::find(text, &rule.name))
         .into_iter()
         .flatten();

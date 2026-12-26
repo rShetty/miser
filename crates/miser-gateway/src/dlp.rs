@@ -653,6 +653,8 @@ fn decorate_generation(
                     "qualify_redactions": policy.qualify_redactions.unwrap_or(false),
                     "bounded_stream": policy.bounded_stream.unwrap_or(false),
                     "experimental_pii": policy.experimental_pii.unwrap_or(false),
+                    "nlp_fallback": policy.nlp_fallback,
+                    "nlp_entities": policy.nlp_entities,
                     "restore": restore,
                 }),
             )

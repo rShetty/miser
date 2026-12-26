@@ -1,20 +1,32 @@
 //! Compare lexical candidates with contextual scoring on exact labelled spans.
-//! Each JSONL case has a detector, a slice (`explicit` or `ambiguous`), text,
-//! and `expected` entries with a UTF-8 byte `start` and the expected span text.
-//! Output is aggregate-only: no inputs, candidates, or labels are printed.
+//! Each JSONL case has a detector, a slice, text, and `expected` entries with a
+//! UTF-8 byte `start` and the expected span text. The aggregate report evaluates
+//! experimental lexical and contextual detection. The offline sample report
+//! instead uses the in-memory DLP engine and emits offsets and timings only.
 
-use miser_dlp::entities;
+use miser_dlp::{DlpEngine, entities};
+use miser_types::{DlpConfig, DlpDirection};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, hint::black_box, ops::Range, time::Instant};
+use std::{collections::BTreeMap, hint::black_box, num::NonZeroUsize, ops::Range, time::Instant};
 
 const LATENCY_REPETITIONS: usize = 64;
+const PHONE: &str = "phone";
+const ANALYZER_ONLY: [&str; 6] = [
+    "date_of_birth",
+    "iban",
+    "us_bank_account",
+    "us_passport",
+    "in_passport",
+    "medication_request",
+];
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Slice {
     Explicit,
     Ambiguous,
+    HardNegative,
 }
 
 #[derive(Deserialize)]
@@ -139,26 +151,40 @@ struct Detector {
     contextual: Stage,
 }
 
+fn labeled_fields(corpus: &str) -> impl Iterator<Item = anyhow::Result<(Case, usize)>> + '_ {
+    corpus
+        .lines()
+        .map(str::trim)
+        .enumerate()
+        .filter(|(_, line)| !line.is_empty() && !line.starts_with('#'))
+        .map(|(index, line)| {
+            let line_number = index + 1;
+            let case: Case = serde_json::from_str(line).map_err(|error| {
+                anyhow::anyhow!(
+                    "corpus line {line_number}: invalid entity case at column {}",
+                    error.column()
+                )
+            })?;
+            anyhow::ensure!(
+                !matches!(case.slice, Slice::HardNegative) || case.expected.is_empty(),
+                "corpus line {line_number}: hard negative has expected spans"
+            );
+            Ok((case, line_number))
+        })
+}
+
 fn evaluate(corpus: &str, repetitions: usize) -> anyhow::Result<Value> {
     let mut detectors = BTreeMap::<_, Detector>::new();
     let mut cases = 0;
-    for (index, raw_line) in corpus.lines().enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let line_number = index + 1;
-        let case: Case = serde_json::from_str(line).map_err(|error| {
-            anyhow::anyhow!(
-                "corpus line {line_number}: invalid entity case at column {}",
-                error.column()
-            )
-        })?;
+    for field in labeled_fields(corpus) {
+        let (case, line) = field?;
         let detector = entities::NAMES
             .into_iter()
             .find(|name| *name == case.detector.as_str())
-            .ok_or_else(|| anyhow::anyhow!("corpus line {line_number}: unknown entity detector"))?;
-        let expected = case.spans(line_number)?;
+            .ok_or_else(|| {
+                anyhow::anyhow!("corpus line {line}: unknown lexical entity detector")
+            })?;
+        let expected = case.spans(line)?;
         let stats = detectors.entry(detector).or_default();
         stats
             .candidates
@@ -186,9 +212,69 @@ fn evaluate(corpus: &str, repetitions: usize) -> anyhow::Result<Value> {
     Ok(json!({"cases": cases, "detectors": reports}))
 }
 
-pub fn run(path: &str) -> anyhow::Result<()> {
+fn evaluate_samples(corpus: &str, repetitions: usize) -> anyhow::Result<Value> {
+    let policies: serde_json::Map<_, _> = entities::NAMES
+        .into_iter()
+        .chain([PHONE])
+        .map(|name| {
+            (
+                name.to_owned(),
+                json!({"direction": "input", "experimental_pii": name != PHONE, "rules": [name]}),
+            )
+        })
+        .collect();
+    let config: DlpConfig = serde_json::from_value(json!({
+        "mode": "monitor",
+        "default_policy": PHONE,
+        "include_spans": true,
+        "max_scan_bytes": 1_048_576,
+        "policies": policies,
+    }))?;
+    let engine = DlpEngine::compile(&config).map_err(anyhow::Error::msg)?;
+    let mut fields = Vec::new();
+    for field in labeled_fields(corpus) {
+        let (mut case, line) = field?;
+        case.spans(line)?;
+        let detector = case.detector.as_str();
+        let available = entities::NAMES.contains(&detector) || detector == PHONE;
+        anyhow::ensure!(
+            available || ANALYZER_ONLY.contains(&detector),
+            "corpus line {line}: unknown entity detector"
+        );
+        let mut spans = Vec::new();
+        let mut elapsed_ns = Vec::new();
+        if available {
+            let mut scan =
+                || engine.inspect_text(detector, DlpDirection::Input, "content", &mut case.text);
+            // Quality scan warms the same monitor policy before timing. It does not modify the field.
+            spans.extend(
+                scan()?
+                    .findings
+                    .into_iter()
+                    .flat_map(|finding| finding.spans)
+                    .map(|span| json!({"start": span.start, "end": span.start + span.len})),
+            );
+            elapsed_ns.reserve(repetitions);
+            for _ in 0..repetitions {
+                let start = Instant::now();
+                black_box(scan()?);
+                elapsed_ns.push(start.elapsed().as_nanos());
+            }
+        }
+        fields.push(json!({
+            "entity": detector, "available": available, "spans": spans, "elapsed_ns": elapsed_ns,
+        }));
+    }
+    anyhow::ensure!(!fields.is_empty(), "DLP entity corpus contains no cases");
+    Ok(json!({"fields": fields, "debug_assertions": cfg!(debug_assertions)}))
+}
+
+pub fn run(path: &str, samples: Option<NonZeroUsize>) -> anyhow::Result<()> {
     let corpus = std::fs::read_to_string(path)?;
-    let result = evaluate(&corpus, LATENCY_REPETITIONS)?;
+    let result = match samples {
+        Some(samples) => evaluate_samples(&corpus, samples.get())?,
+        None => evaluate(&corpus, LATENCY_REPETITIONS)?,
+    };
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
 }
@@ -212,6 +298,33 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn samples_preserve_field_order_and_return_utf8_byte_ranges() {
+        let corpus = r#"
+            {"detector":"person_name","slice":"explicit","text":"🌿 Contact name: Ételine O’Nacre.","expected":[{"start":19,"text":"Ételine O’Nacre"}]}
+            {"detector":"postal_address","slice":"ambiguous","text":"Use shelf 7 in aisle 13.","expected":[]}
+            {"detector":"phone","slice":"explicit","text":"☎ Call (202) 555-0141.","expected":[{"start":9,"text":"(202) 555-0141"}]}
+            {"detector":"phone","slice":"hard_negative","text":"Tracking ID 2025550141.","expected":[]}
+            {"detector":"phone","slice":"hard_negative","text":"Build ID 202-555-0141.","expected":[]}
+            {"detector":"date_of_birth","slice":"explicit","text":"Born on 1982-06-17.","expected":[{"start":8,"text":"1982-06-17"}]}
+        "#;
+        let result = evaluate_samples(corpus, 2).unwrap();
+        let fields = result["fields"].as_array().unwrap();
+        assert_eq!(fields[0]["entity"], "person_name");
+        assert_eq!(fields[0]["spans"], json!([{"start": 19, "end": 37}]));
+        assert_eq!(fields[0]["elapsed_ns"].as_array().unwrap().len(), 2);
+        assert_eq!(fields[1]["entity"], "postal_address");
+        assert_eq!(fields[1]["spans"], json!([]));
+        assert_eq!(fields[2]["available"], true);
+        assert_eq!(fields[2]["spans"], json!([{"start": 9, "end": 23}]));
+        assert_eq!(fields[3]["spans"], json!([]));
+        assert_eq!(fields[3]["elapsed_ns"].as_array().unwrap().len(), 2);
+        assert_eq!(fields[4]["spans"], json!([{"start": 9, "end": 21}]));
+        assert_eq!(fields[5]["available"], false);
+        assert_eq!(fields[5]["spans"], json!([]));
+        assert_eq!(fields[5]["elapsed_ns"], json!([]));
     }
 
     #[test]

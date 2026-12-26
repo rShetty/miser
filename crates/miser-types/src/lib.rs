@@ -865,6 +865,12 @@ pub struct DlpPolicyConfig {
     pub bounded_stream: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub experimental_pii: Option<bool>,
+    /// Legacy shorthand for the built-in person-name fallback.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub nlp_fallback: bool,
+    /// Analyzer labels to request, each backed by a built-in policy rule.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub nlp_entities: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restore: Option<DlpRestoreConfig>,
     /// Full-match regexes for approved values, including the text of a match

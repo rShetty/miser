@@ -1,0 +1,31 @@
+[project]
+name = "miser-presidio-sidecar"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "presidio-analyzer==2.2.366",
+    "spacy==3.8.21",
+]
+
+# Install one model for a sidecar; the extra models are opt-in.
+[project.optional-dependencies]
+sm = ["en-core-web-sm"]
+lg = ["en-core-web-lg"]
+# The bundled transformer needs torch.jit.script, removed in Torch 2.16.
+# Torch provides CPU wheels for Linux x86_64/aarch64 and macOS arm64 (14+).
+trf = ["en-core-web-trf", "torch==2.15.0"]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' or sys_platform == 'darwin'"]
+
+[tool.uv.sources]
+en-core-web-sm = { url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl" }
+en-core-web-lg = { url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_lg-3.8.0/en_core_web_lg-3.8.0-py3-none-any.whl" }
+en-core-web-trf = { url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_trf-3.8.0/en_core_web_trf-3.8.0-py3-none-any.whl" }
+torch = { index = "pytorch-cpu", marker = "sys_platform == 'linux'" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

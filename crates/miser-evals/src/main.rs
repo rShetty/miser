@@ -10,6 +10,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{BufRead, BufReader},
+    num::NonZeroUsize,
 };
 
 #[derive(Parser, Debug)]
@@ -61,6 +62,9 @@ struct Args {
     /// Compare candidate-only and contextual DLP entity detection on a labelled span corpus.
     #[arg(long, conflicts_with_all = ["dlp", "dlp_eval", "quality"])]
     dlp_entities_eval: Option<String>,
+    /// Emit ordered byte spans and this many warmed contextual scan timings per field, without text.
+    #[arg(long, requires = "dlp_entities_eval")]
+    dlp_entities_samples: Option<NonZeroUsize>,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -110,7 +114,7 @@ struct Case {
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     if let Some(path) = args.dlp_entities_eval.as_deref() {
-        return dlp_entities::run(path);
+        return dlp_entities::run(path, args.dlp_entities_samples);
     }
     if let Some(path) = args.dlp_eval.as_deref() {
         return dlp::run_eval(path);

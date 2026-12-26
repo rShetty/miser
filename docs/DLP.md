@@ -900,6 +900,89 @@ substituted in the same response. The payload binds the configuration hash,
 generation, and approving roles. Audit rows record proposal and approval
 outcomes without storing credentials or request text.
 
+### Local Presidio analysis
+
+This is off by default. Set `nlp_entities` per policy. The sidecar receives
+whole logical text fields, including reassembled SSE deltas, and returns
+byte spans for only the requested labels. It cannot suppress an in-memory
+finding or choose a policy action. Rust still handles credential rules,
+allowlists, and decisions.
+
+| Labels | Coverage |
+| --- | --- |
+| `person_name` | English spaCy person recognition; optionally augments the in-memory contextual detector. |
+| `phone` | International phone formats and supported national formats; augments the built-in US-style rule. |
+| `date_of_birth` | A valid date in explicit birth context; not a generic date detector. |
+| `postal_address` | US-style street addresses, including supported secondary units and locality/postal suffixes. Not general place recognition. |
+| `iban`, `us_bank_account` | Validated IBANs and context-labeled US account numbers. |
+| `us_passport`, `in_passport` | Context-labeled US and Indian passport numbers. |
+| `medication_request` | Explicit person-linked medication requests in English; does not infer medication use or diagnoses. |
+
+Each listed entity needs the matching built-in policy rule, with no custom
+pattern or validator. `experimental_pii = true` also enables the existing
+in-memory contextual name and address detectors for those rules. Legacy
+`nlp_fallback = true` works for `person_name` with `experimental_pii = true`;
+use the shorthand or the list, not both. DLP makes no claim that unsupported
+formats, languages, paraphrases, or encoded text are recognized by the sidecar.
+
+Install a CPU model ahead of time. For a same-user local setup:
+
+```sh
+(cd addons/presidio && uv sync --locked --python 3.12 --extra lg)
+runtime=$(mktemp -d)
+export MISER_DLP_NLP_SOCKET="$runtime/presidio.sock"
+addons/presidio/.venv/bin/python addons/presidio/service.py \
+  --model en_core_web_lg --socket "$MISER_DLP_NLP_SOCKET"
+```
+
+Start Miser separately with that same absolute `MISER_DLP_NLP_SOCKET` value.
+The directory must be owned by the service user with mode `0700`, and the
+socket is `0600`. Run the sidecar under the gateway UID and restrict it to
+`AF_UNIX` in a Linux service sandbox. The analyzer makes no model downloads
+at runtime, does not log or persist fields, and releases temporary NLP
+vocabulary entries after inference. Matched text never appears in its
+response. All model flags enable a local plaintext inspection surface;
+use the socket only inside the gateway's trust boundary.
+
+```toml
+[dlp.policies.nlp-pii-shadow]
+mode = "monitor"
+direction = "input"
+experimental_pii = true
+nlp_entities = ["person_name", "phone", "date_of_birth", "postal_address", "iban", "us_bank_account", "us_passport", "in_passport", "medication_request"]
+rules = ["person_name", "phone", "date_of_birth", "postal_address", "iban", "us_bank_account", "us_passport", "in_passport", "medication_request"]
+```
+
+Attach it to a governing policy with `shadow_policies = ["nlp-pii-shadow"]`
+to record findings without enforcing them. A direct `monitor` policy also
+supports it. If a governing policy requires analysis, a failed or incomplete
+batch for nonempty text returns `503 dlp_nlp_unavailable`, even when that
+batch also requests labels for shadow policies. When analysis is only for
+monitoring, failure falls back to in-memory detection. Check
+`miser_dlp_nlp_batches_total{direction,result}` for analyzer availability.
+The gateway rejects invalid or incomplete span replies, caps concurrent calls
+and payload size, and gives each call a three-second deadline. Enforcing
+NLP output policies use complete, buffered output instead of bounded SSE.
+The HTTP simulator can call the sidecar; the offline Rust policy simulator
+cannot.
+
+To compare models on the same labeled English text, build the release evaluator
+and install the model profiles in an isolated environment:
+
+```sh
+cargo build --locked --release -p miser-evals
+(cd addons/presidio && uv sync --locked --python 3.12 --extra sm --extra lg --extra trf)
+addons/presidio/.venv/bin/python scripts/bench_dlp_nlp.py
+```
+
+The report separates the original synthetic corpus, the name/address holdout,
+and the extended multi-entity cases, including hard negatives. Per entity it
+compares exact spans and full-span coverage for each analyzer profile and any
+available in-memory detector. Warm CPU timings exclude socket transport and
+are not VPS latency.
+Prefer a representative labeled corpus and the deployment hardware before
+promoting a model out of monitor mode.
+
 ## 15. Limitations and future work
 
 Related operator guides: [DLP policy model v2](DLP_POLICY_V2.md) and
