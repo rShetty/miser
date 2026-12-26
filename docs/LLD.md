@@ -5,21 +5,28 @@ See [High-Level Design](./HLD.md) for component boundaries and
 
 ## Workspace
 
-```text
-crates/
-  miser-types/         serde request, configuration, and result types
-  miser-classifier/    override, heuristic, Jev, and LLM classifiers
-  miser-policy/        tier selection, floors, and quality scoring
-  miser-provider/      OpenRouter HTTP adapter
-  miser-gateway/       Axum binary, auth, accounting, DLP runtime, cache
-  miser-dlp/           detector, policy, redaction, and SSE engine
-  miser-evals/         corpus evaluator and offline simulators
-config/                shipped configuration and env example
-deploy/                hardened systemd unit
-evals/                 versioned labeled cases
-scripts/               benchmark and integration runners
-prototypes/typescript/ original Bun/TypeScript prototype
+Arrows point from a crate to its direct workspace dependencies. External
+libraries and optional workers are not shown.
+
+```mermaid
+flowchart TD
+    Gateway["miser-gateway"] --> Classifier["miser-classifier"]
+    Gateway --> Policy["miser-policy"]
+    Gateway --> Provider["miser-provider"]
+    Gateway --> DLP["miser-dlp"]
+    Gateway --> Types["miser-types"]
+    Evals["miser-evals"] --> Classifier
+    Evals --> DLP
+    Evals --> Types
+    Policy --> Types
+    Classifier --> Types
+    DLP --> Types
 ```
+
+See [`config/`](../config/) for shipped configuration, [`deploy/`](../deploy/)
+for systemd units, and [`evals/`](../evals/) and [`scripts/`](../scripts/) for
+corpora and benchmark runners. The original TypeScript prototype is under
+[`prototypes/typescript/`](../prototypes/typescript/).
 
 ## Data contracts
 
@@ -44,24 +51,19 @@ object `{"keys": [...]}`. An empty tier allowlist permits all tiers. See
 
 ## Gateway handler and controls
 
-1. Parse the request and establish gateway identity. Chat completions permit
-   anonymous use only when neither an admin secret nor any client key is
-   configured. The shared admin secret can be used for operator smoke tests.
-   The `/v1/models` handler does not apply this check.
-2. Enforce rate and budget checks. Resolve DLP policy from the authenticated
-   key or default and scan input using one engine generation for the request.
-3. Check the response caches. An entry's producing tier must be authorized.
-   A disallowed cached tier is treated as a miss. Re-scan hit bodies under
-   output DLP before returning them.
-4. Classify the miss, apply session continuity and policy floors, authorize
-   the effective tier, then select the upstream model and request defaults.
-5. Reserve estimated budget for the upstream attempt, forward, and settle the
-   reservation from the result. Rejected attempts are refunded. Usage reports
-   aggregate provider-reported usage across attempts, including a quality retry.
-   See the [runbook](./OPERATIONS.md#api-key-store) for budget limitations.
-6. Inspect successful output for DLP where required, then apply the eligible
-   non-streaming quality path. Deliver the response and cache eligible
-   non-streaming results. Streaming skips the quality gate.
+**Identity:** Chat completions permit anonymous use only when neither an admin
+secret nor any client key is configured. The shared admin secret can be used
+for operator smoke tests. The `/v1/models` handler does not apply this check.
+
+**Policy consistency:** Resolve the DLP policy from the authenticated key or
+default and use one engine generation for the request. Treat a cache hit as a
+miss if its producing tier is not authorized for the key.
+
+**Accounting:** Reserve estimated budget for each upstream attempt and settle
+it from the result. Rejected attempts are refunded. Usage reports aggregate
+provider-reported usage across attempts, including a quality retry. See the
+[runbook](./OPERATIONS.md#api-key-store) for budget limitations and the
+[request sequence](./ARCHITECTURE.md#request-routing) for ordering.
 
 Client errors include 401 for an invalid or missing required credential, 403
 for inactive or expired keys and disallowed tiers, 429 for RPM exhaustion,

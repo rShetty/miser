@@ -148,8 +148,9 @@ finding does not change the verdict. Blocked responses carry `blocked`.
 - all string values under `tools[*].function.parameters`
 - assistant/tool messages are included because they are in `messages`
 - **Non-text content parts** are normally forwarded unchanged and not scanned.
-  [Opt-in PDF inspection](#inline-pdf-attachments) adds text extraction for
-  inline PDF attachments; it does not scan image or audio content.
+  [Opt-in PDF inspection](#inline-pdf-attachments) scans selectable text and
+  can use OCR for visual text in inline PDFs. It does not enable standalone
+  image or audio inspection.
 
 ### Inline PDF attachments
 
@@ -215,10 +216,32 @@ also contain unscanned images. Use an OCR policy when visual text matters.
 #### OCR for scanned and mixed PDFs
 
 Set `pdf_ocr = true` alongside `pdf_attachments = true` on an input policy.
-The opt-in can be on a governing policy or a monitor shadow. The gateway uses
-its normal PDF parser and then sends the PDF to a separate, local OCR process
-on the Unix socket named by `MISER_DLP_PDF_OCR_SOCKET`. See the
-[systemd setup](OPERATIONS.md#optional-pdf-ocr-worker).
+The opt-in can be on a governing policy or a monitor shadow. OCR runs in a
+separate local process on the Unix socket named by `MISER_DLP_PDF_OCR_SOCKET`.
+See the [systemd setup](OPERATIONS.md#optional-pdf-ocr-worker).
+
+```mermaid
+sequenceDiagram
+    participant Miser
+    participant Text as PDF text worker
+    participant OCR as Local OCR worker
+    participant Upstream
+    Miser->>Text: Send inline PDF for extraction
+    Text-->>Miser: Selectable text and ancillary fields, or failure
+    opt An applicable policy requests OCR and the PDF can be rendered
+        Miser->>OCR: Send the same PDF under separate limits
+        OCR-->>Miser: Recognized page text, or failure
+    end
+    Miser->>Miser: Apply each policy to its eligible fields
+    opt Monitor shadow has findings
+        Miser->>Miser: Record metadata without changing the verdict
+    end
+    alt Governing policy allows the request
+        Miser->>Upstream: Forward the original PDF after routing
+    else Governing policy blocks
+        Note over Miser,Upstream: Reject without forwarding the attachment
+    end
+```
 
 OCR renders **every** page at 200 DPI even if it already has selectable text.
 It uses PDFium and English Tesseract with orientation detection. Findings from
@@ -227,7 +250,17 @@ recognized visual text use paths such as
 Presidio analyzer apply. Selectable text, annotations, metadata, and embedded-file
 names still go through the text parser. Allowed PDFs are never rewritten.
 A text-only governing policy retains its original limits and failure behavior
-when an OCR shadow is active, and only the shadow receives OCR findings.
+when an OCR shadow is active. For example, an enforcing text-only policy can
+still reject a raster-only PDF with `dlp_pdf_no_text`; a shadow cannot override
+that decision.
+
+**Miser OCR inspects the request; it does not make the PDF readable to the
+upstream model.** Miser forwards an allowed attachment unchanged, without
+inserting recognized text into the prompt. To read a raster-only PDF, select a
+model with native PDF support or an upstream OCR parser. With OpenRouter,
+[`file-parser` with `pdf.engine = "mistral-ocr"`](https://openrouter.ai/docs/guides/overview/multimodal/pdfs#plugin-configuration)
+is one option and may incur OCR charges. A model's failure to read a scan does
+not by itself mean Miser missed it.
 
 Additional OCR limits: four rendered pages and 16 megapixels across all PDFs
 in one request, four megapixels per page, one OCR batch in flight, and a
@@ -1020,6 +1053,47 @@ probe on the receiving gateway:
 curl -fsS http://127.0.0.1:8787/metrics |
   grep -E '^miser_dlp_(nlp_batches|shadow_findings|blocked_labeled)_total\{'
 ```
+
+### Verify inline PDFs
+
+Use a temporary key and synthetic PDFs only. Start with one selectable-text
+PDF and one raster-only or mixed PDF that contains a known reference and a
+synthetic value matched by the policy. The [OCR fixture generator](../addons/pdf-ocr/fixtures.py)
+provides named, repeatable samples such as `image-positive` and `mixed-positive`.
+Use the developer environment from the [OCR benchmark](BENCHMARKS.md#scanned-and-mixed-pdf-ocr)
+to generate them. For example, from the repository root:
+
+```bash
+addons/pdf-ocr/.venv/bin/python -B addons/pdf-ocr/fixtures.py image-positive -o synthetic.pdf
+```
+
+The text simulator does not exercise attachment inspection.
+
+Set `MISER_BASE_URL` to your gateway origin (without `/v1`) and `MISER_API_KEY`
+to the test key. For an OpenRouter-backed scanned PDF test in which the model
+must read image-only text, set `MISER_PDF_ENGINE=mistral-ocr` before running.
+Leave it unset to use the upstream default.
+
+```bash
+base64 < synthetic.pdf | tr -d '\r\n' |
+  jq -Rs --arg engine "${MISER_PDF_ENGINE:-}" '
+    {model:"auto", stream:false, max_tokens:32, messages:[{role:"user", content:[
+      {type:"text", text:"What is the synthetic document heading? Do not repeat any identifiers."},
+      {type:"file", file:{filename:"synthetic.pdf", file_data:("data:application/pdf;base64," + .)}}
+    ]}]} |
+    if $engine == "" then . else . + {plugins:[{id:"file-parser", pdf:{engine:$engine}}]} end' |
+  curl -sS -D - "${MISER_BASE_URL%/}/v1/chat/completions" \
+    -H "Authorization: Bearer $MISER_API_KEY" -H 'Content-Type: application/json' \
+    --data-binary @-
+```
+
+| Test | Expected result |
+|---|---|
+| Clean allowed PDF | `200`, with the expected document heading or reference returned if the upstream can read the file |
+| Match in a governing monitor policy | `200`, `x-miser-dlp: tagged`; the original PDF is forwarded |
+| Match only in a monitor shadow | `200`; the governing verdict can still be `x-miser-dlp: clean`. Check `miser_dlp_shadow_findings_total` for the shadow policy and inspect an audit finding's `.ocr` field path to verify visual-text detection |
+| Match to a block rule in a governing enforce policy | `403 dlp_blocked` before forwarding |
+| OCR worker unavailable | The monitor shadow records `pdf_ocr_inspection_failed` without blocking. A governing enforce policy requiring OCR returns `503 dlp_pdf_ocr_unavailable` |
 
 ### Troubleshooting
 

@@ -8,23 +8,52 @@ for what can be scanned before data leaves the gateway.
 
 ## Request routing
 
-1. Parse the chat request, authenticate, and check the key's quotas. If DLP is
-   enabled, snapshot the effective policy and scan input before either cache
-   lookup or classifier calls.
-2. Look for a permitted exact or semantic cache hit. A hit bypasses classification
-   and upstream generation; its producing tier must be allowed for the key and
-   cached output is checked by the active DLP policy.
-3. On a miss, classify the request. Apply session continuity and capability
-   floors: Standard for low confidence, non-empty tools or structured output;
-   Hard for agentic tasks or tool history; Reasoning for reasoning tasks.
-4. Authorize the effective tier and select its model. The shipped fixed mode
-   uses `[tiers.*].model`; catalog mode can substitute the tier's active pin.
-   Tier `max_tokens` and `temperature` are defaults, not ceilings on values
-   supplied by a client.
-5. Forward the request and process the response. A successful non-streaming
-   response can be checked for quality and retried at most once at the next
-   permitted tier. Streamed results skip the quality gate; DLP output policies
-   can delay streaming to inspect the response before delivery.
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Miser
+    participant Cache
+    participant Classifier
+    participant OpenRouter
+    Client->>Miser: Submit chat completion
+    Miser->>Miser: Authenticate and check quotas
+    Miser->>Miser: Snapshot policy and inspect enabled DLP inputs
+    alt Input or authorization rejected
+        Miser-->>Client: Reject before provider forwarding
+    else Request allowed
+        Miser->>Cache: Look for an exact or semantic hit
+        Cache-->>Miser: Candidate response or miss
+        alt Cached answer is eligible for the key
+            Miser->>Miser: Apply output DLP if configured
+            Miser-->>Client: Cache hit or DLP error
+        else No eligible cached answer
+            Miser->>Classifier: Classify or resolve an override
+            Classifier-->>Miser: Proposed tier and task
+            Miser->>Miser: Apply floors and authorize the selected tier
+            alt Tier is not allowed
+                Miser-->>Client: Reject before generation
+            else Tier is allowed
+                Miser->>OpenRouter: Forward with the selected model
+                OpenRouter-->>Miser: Response or SSE stream
+                Miser->>Miser: Apply output DLP as policy requires
+                opt Non-streaming quality retry is eligible
+                    Miser->>OpenRouter: Try one higher authorized tier
+                    OpenRouter-->>Miser: Retry response
+                    Miser->>Miser: Apply output DLP to the retry
+                end
+                Miser-->>Client: Completion, stream, or error
+            end
+        end
+    end
+```
+
+The floors depend on session continuity and request capabilities: for example,
+non-empty tools can require Standard, and agentic work can require Hard.
+The shipped fixed mode uses `[tiers.*].model`; catalog mode can substitute
+the tier's active pin. Tier `max_tokens` and `temperature` values are defaults,
+not ceilings on client-supplied values. Streamed results skip the quality gate,
+but output DLP may still buffer them. See [inline PDF inspection](./DLP.md#inline-pdf-attachments)
+for how attachment checks differ from upstream parsing.
 
 Fresh successful completions include `x-miser-tier`, `x-miser-model`,
 `x-miser-classifier` and `x-miser-confidence`. Cache hits use `x-miser-cache`

@@ -11,18 +11,29 @@ shared database, or guarantee quality equivalence across providers.
 
 ## Deployment and trust boundaries
 
-```text
-Client or agent → TLS reverse proxy → Miser (plain HTTP) → OpenRouter
-                                       ├─ Jev evaluation endpoint (optional)
-                                       ├─ local/cloud LLM classifier (optional)
-                                       └─ Sentiel finding metadata (optional)
+```mermaid
+flowchart LR
+    Client["Client or agent"] -->|"HTTPS"| Proxy["TLS reverse proxy"]
+    subgraph Host["Gateway host"]
+        Gateway["Miser"]
+        PDF["PDF text worker"]
+        OCR["OCR worker"]
+        NLP["Presidio analyzer"]
+        Gateway <-->|"Inline PDF, extracted text"| PDF
+        Gateway <-->|"Inline PDF, recognized text"| OCR
+        Gateway <-->|"Selected text, entity spans"| NLP
+    end
+    Proxy -->|"HTTP on private listener"| Gateway
+    Gateway -->|"Authorized completion request"| Router["OpenRouter"]
+    Gateway <-->|"Optional classification"| Classifier["Jev or configured LLM endpoint"]
+    Gateway -.->|"Optional finding metadata"| Audit["Sentiel"]
 ```
 
-The client sends a gateway bearer key. Provider and classifier credentials stay
-on the gateway. DLP input checks run before cache lookup or any provider or
-classifier call. An output DLP policy evaluates successful responses before
-release, including responses served from cache. Sentiel delivery is asynchronous
-and does not gate inference. See [DLP](./DLP.md) for scanned fields and limitations.
+The client sends a gateway bearer key. Miser does not send gateway or upstream
+credentials to local DLP workers. The OCR worker has no network access in the supplied
+systemd configuration. Sentiel delivery is asynchronous and does not gate
+inference. See the [request sequence](./ARCHITECTURE.md#request-routing) for
+when inspection runs and [DLP](./DLP.md) for what it covers.
 
 The shipped systemd unit and container run as non-root. Deploy behind a reverse
 proxy for TLS and restrict access to the listener. See [Security](./SECURITY.md)

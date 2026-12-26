@@ -8,14 +8,14 @@
 - [Low-Level Design](./LLD.md)
 - [Security Model](./SECURITY.md)
 - [Authentication and API keys](./AUTH.md)
-- [Data-Loss Prevention (DLP)](./DLP.md) — exhaustive reference for policies,
+- [Data-Loss Prevention (DLP)](./DLP.md) — policies, [inline PDF and OCR inspection](./DLP.md#inline-pdf-attachments),
   streaming output scanning, Sentiel events, admin APIs, e2e tests, and Lean
   formal verification
 - [Benchmarks](./BENCHMARKS.md) — historical routing accuracy, cost, and VPS runs
 - [Quality benchmarks](./QUALITY.md) — completion/SE quality, quality gates,
   Jev judge design and bias mitigations
 - [Evaluation Methodology](./EVALUATION.md)
-- [Operations Runbook](./OPERATIONS.md)
+- [Operations Runbook](./OPERATIONS.md) — deployment, [PDF OCR setup](./OPERATIONS.md#optional-pdf-ocr-worker), and rollback
 - [Ecosystem and addons](./ECOSYSTEM.md)
 - [Formal specification](./SPEC.md)
 - [Correctness Findings](./CORRECTNESS_FINDINGS.md) — historical record of a

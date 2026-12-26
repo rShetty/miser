@@ -123,29 +123,62 @@ The standard deploy neither installs the local OCR add-on nor enables OCR in
 any policy. On a Linux systemd host with `uv` and a system CPython 3.12 or 3.13,
 install the worker from the same checkout as the gateway. Use a root-managed
 install directory; the socket-activated worker runs as a separate, unprivileged
-user with no network access or gateway credentials.
+user with no network access or gateway credentials. Its runtime files are
+public dependencies and language data: the worker must be able to traverse the
+Python environment and read the language files. Keep gateway secrets separate.
 
 From the repository root, as an administrator:
 
 ```bash
 install -d -m 0755 /opt/miser-pdf-ocr
 install -m 0644 addons/pdf-ocr/{ocr.py,worker.py,pyproject.toml,uv.lock} /opt/miser-pdf-ocr/
-uv sync --project /opt/miser-pdf-ocr --locked --no-dev --no-managed-python --python /usr/bin/python3
-addons/pdf-ocr/fetch-tessdata.sh /opt/miser-pdf-ocr/tessdata
+(
+  umask 022
+  uv sync --project /opt/miser-pdf-ocr --locked --no-dev --no-managed-python --python /usr/bin/python3
+  addons/pdf-ocr/fetch-tessdata.sh /opt/miser-pdf-ocr/tessdata
+)
 install -m 0644 deploy/{miser-pdf-ocr.socket,miser-pdf-ocr@.service} /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now miser-pdf-ocr.socket
 ```
 
-Keep `MISER_DLP_PDF_WORKER=/usr/local/bin/miser-pdf-worker` and add
-`MISER_DLP_PDF_OCR_SOCKET=/run/miser-pdf-ocr.sock` in the managed gateway
-service environment. Restart the gateway and check readiness. Neither variable
-changes policy by itself. Start with `pdf_attachments = true`, `pdf_ocr = true`
-on a monitor shadow attached to a dedicated test key. Confirm a clean inline
-scan is forwarded unchanged and synthetic raster text is detected. Then verify
-blocking on that key before considering wider enforcement. To stop OCR without
-changing text inspection, remove `pdf_ocr` from the policy first; stopping the
-worker while an enforced OCR policy is active will reject its PDF traffic.
+Set both paths in the managed gateway service environment, for example with
+`systemctl edit miser.service`:
+
+```ini
+[Service]
+Environment=MISER_DLP_PDF_WORKER=/usr/local/bin/miser-pdf-worker
+Environment=MISER_DLP_PDF_OCR_SOCKET=/run/miser-pdf-ocr.sock
+```
+
+Restart the gateway and check readiness. Neither variable changes policy by
+itself, and an active socket or ready gateway does not prove the worker can run.
+
+```mermaid
+flowchart TD
+    Worker["Configure the text worker and start the OCR socket"] --> Pilot["Opt one test key into a monitor shadow"]
+    Pilot --> Gate{"Do selectable and scanned probes produce expected findings?"}
+    Gate -->|"No"| Repair["Diagnose worker or policy before widening"]
+    Repair --> Pilot
+    Gate -->|"Yes"| Persist["Persist the reviewed monitor policy and worker paths"]
+    Persist --> Repeat["Restart, check effective bindings, and repeat probes"]
+```
+
+The pilot shadow sets `pdf_attachments = true` and `pdf_ocr = true`. Use the
+[inline PDF probes](DLP.md#verify-inline-pdfs); HTTP `200` alone is not success.
+Widen observation without changing governing rules or bindings, and keep the
+startup overlay outside the deploy checkout. Test both blocks and worker
+failure with an isolated key before switching any policy to enforcement.
+
+For rollback, remove `pdf_ocr` from live and startup policies before stopping
+the worker. With `pdf_attachments` still enabled, text-only enforcement can
+reject raster-only PDFs. Remove both flags to stop PDF inspection entirely.
+
+If a scan is allowed but no OCR finding appears, check for
+`pdf_ocr_inspection_failed` and inspect `journalctl -u 'miser-pdf-ocr@*.service'`.
+A `Permission denied` launching Python can mean the virtual environment was
+created with a restrictive umask. Correct the worker environment; do not
+make the gateway's credentials readable to the worker.
 
 ## Failure diagnosis
 

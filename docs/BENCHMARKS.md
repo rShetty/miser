@@ -170,6 +170,26 @@ OMP_THREAD_LIMIT=1 addons/pdf-ocr/.venv/bin/python -B addons/pdf-ocr/benchmark.p
 Add `--no-orientation` for the matched baseline. No production requests,
 credentials, or external model calls are used by this benchmark.
 
+### Production PDF acceptance
+
+On the VPS running [the PDF OCR release](https://github.com/rShetty/miser/pull/150)
+(`7ec0ee7`), test requests reached the running production gateway on loopback.
+The tests used synthetic documents and temporary policies and keys. The public
+readiness endpoint was checked separately.
+
+| Scope | Passed | Coverage |
+|---|---:|---|
+| Selectable-text PDFs | 11/11 | Clean and monitor forwarding, page text, metadata and annotations, Presidio, unsupported redaction, malformed and encrypted markers, and text-only behavior without OCR |
+| Scanned and mixed PDFs | 12/12 | Clean, monitor and shadow forwarding, image-only, mixed, rotated and degraded scans, redaction refusal, incomplete recognition, page and pixel limits, and worker unavailability |
+| Persistent monitor rollout | 4/4 | Selectable-text and raster requests were allowed and both shadow counters rose; existing plaintext credential blocks still returned `403` under both governing policies |
+
+The model returned all three expected image-only references after selecting an
+upstream OCR parser. Miser's local OCR supplied DLP findings, not model input.
+No raw fixture values appeared in the gateway journal, and the temporary keys
+and policies were removed. These functional probes are not a recall or latency
+benchmark for customer PDFs. Production PDF inspection was enabled in monitor
+shadows only; the standard deployment still leaves OCR opt-in.
+
 ## VPS classification benchmark (2026-08-09)
 
 Historical results on a 2-vCPU, 7.8 GiB RAM VPS with no GPU. The run used 25
