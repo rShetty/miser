@@ -95,6 +95,33 @@ fn resolve_library(explicit: Option<&str>) -> Result<PathBuf, ClassifierError> {
     )))
 }
 
+fn load_library(path: PathBuf) -> Result<ClassifyFn, ClassifierError> {
+    let mut libraries = BLOOD_LIBRARIES.lock().expect("Blood library registry");
+    let loaded = match libraries.entry(path) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => {
+            let path = entry.key();
+            // SAFETY: loading runs initializers. The operator supplies the Blood
+            // classifier; its entry point has the documented C ABI.
+            let library = unsafe { Library::new(path) }
+                .map_err(|e| ClassifierError::Backend(format!("load {}: {e}", path.display())))?;
+            let func = unsafe { library.get::<ClassifyFn>(EXPORT_NAME) }
+                .map(|symbol| *symbol)
+                .map_err(|e| format!("symbol lookup: {e}"));
+            // Initializers already ran, so retain the image even if lookup failed.
+            entry.insert(LoadedBlood {
+                _library: library,
+                func,
+            })
+        }
+    };
+    loaded
+        .func
+        .as_ref()
+        .copied()
+        .map_err(|error| ClassifierError::Backend(error.clone()))
+}
+
 impl BloodClassifier {
     pub fn new(config: ClassifierConfig) -> Result<Self, ClassifierError> {
         let func = load_library(resolve_library(config.blood_lib.as_deref())?)?;
