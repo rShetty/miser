@@ -186,7 +186,7 @@ fn with_output_buffer(
 fn decode_reply(status: i64, out: &[u8]) -> Result<ClassificationResult, ClassifierError> {
     match status {
         0 | -3 => Err(ClassifierError::Format),
-        len if len > 0 => {
+        len @ 1.. => {
             let bytes = usize::try_from(len)
                 .ok()
                 .and_then(|len| out.get(..len))
