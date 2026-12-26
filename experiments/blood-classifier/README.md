@@ -94,7 +94,8 @@ A pattern that fails to compile is silently skipped in `compile_all`
 CI builds the native library on Linux using the pinned Blood toolchain and
 runs `blood_parity` with the library path set. Scheduled mutation shards use
 that same build so the Rust-to-Blood tests run in every shard. To require the
-real library in a local parity run, build it with `build.sh` and set
+real library in a local parity run, run `blood pkg fetch` in this directory
+on a clean checkout, build it with `build.sh`, and set
 `MISER_BLOOD_CLASSIFIER_LIB` to its absolute path before running the test.
 
 ```sh
