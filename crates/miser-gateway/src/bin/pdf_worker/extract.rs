@@ -68,7 +68,14 @@ impl Fields {
     }
 }
 
-pub(super) fn extract(input: &[u8]) -> Result<Vec<Field>> {
+#[derive(Debug, Serialize)]
+pub(super) struct Extraction {
+    pub(super) fields: Vec<Field>,
+    pub(super) page_count: usize,
+    pub(super) text_complete: bool,
+}
+
+pub(super) fn extract(input: &[u8], allow_empty_pages: bool) -> Result<Extraction> {
     // The trailer (including the dictionary of an xref stream) is not compressed. Lopdf
     // auto-authenticates with an empty password; don't enter its reader if there is any
     // possible Encrypt key, even if it is only present in unparsed PDF data.
@@ -113,6 +120,7 @@ pub(super) fn extract(input: &[u8]) -> Result<Vec<Field>> {
     };
     ancillary::metadata(&doc, catalog, &mut streams, &mut fields)?;
     let mut encodings = HashMap::new();
+    let mut text_complete = true;
     for (number, page) in pages.iter().enumerate() {
         let mut text = PageText {
             doc: &doc,
@@ -127,11 +135,19 @@ pub(super) fn extract(input: &[u8]) -> Result<Vec<Field>> {
             .chars()
             .any(|ch| !ch.is_whitespace() && !ch.is_control())
         {
-            return Err(Error::NoText);
+            if !allow_empty_pages {
+                return Err(Error::NoText);
+            }
+            text_complete = false;
+        } else {
+            fields.push(Kind::Page, Some(number), text.text)?;
         }
-        fields.push(Kind::Page, Some(number), text.text)?;
     }
-    Ok(fields.fields)
+    Ok(Extraction {
+        fields: fields.fields,
+        page_count: pages.len(),
+        text_complete,
+    })
 }
 
 fn has_encrypt_name(input: &[u8]) -> bool {

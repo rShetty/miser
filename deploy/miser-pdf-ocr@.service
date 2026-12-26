@@ -1,0 +1,40 @@
+[Unit]
+Description=Miser PDF OCR worker
+CollectMode=inactive-or-failed
+
+[Service]
+Type=exec
+ExecStart=/opt/miser-pdf-ocr/.venv/bin/python -B /opt/miser-pdf-ocr/worker.py /opt/miser-pdf-ocr/tessdata
+WorkingDirectory=/opt/miser-pdf-ocr
+StandardInput=socket
+StandardOutput=socket
+StandardError=null
+RuntimeMaxSec=5s
+KillSignal=SIGKILL
+Environment=OMP_THREAD_LIMIT=1
+CPUQuota=100%
+MemoryMax=256M
+MemorySwapMax=0
+TasksMax=8
+LimitCORE=0
+DynamicUser=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadOnlyPaths=/opt/miser-pdf-ocr
+ProtectHome=yes
+ProtectProc=invisible
+InaccessiblePaths=-/etc/miser -/var/lib/miser
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

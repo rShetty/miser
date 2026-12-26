@@ -133,9 +133,13 @@ impl Outcome {
     }
 }
 
-fn pdf_failure_finding(field: &str) -> Finding {
+fn pdf_failure_finding(field: &str, scope: PdfScope) -> Finding {
     Finding {
-        rule: "pdf_inspection_failed".into(),
+        rule: match scope {
+            PdfScope::Ocr => "pdf_ocr_inspection_failed",
+            PdfScope::All | PdfScope::TextOnly => "pdf_inspection_failed",
+        }
+        .into(),
         severity: DlpSeverity::Medium,
         field: field.into(),
         count: 1,
@@ -169,12 +173,24 @@ struct CompiledPolicy {
     prefilter: RegexSet,
 }
 
+/// Controls which opted-in PDF policies receive a field or inspection failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PdfScope {
+    /// Selectable text, ancillary fields, or parser failures common to all policies.
+    All,
+    /// No selectable text on a page: an error only for text-only inspection.
+    TextOnly,
+    /// Visible text and other fields available only when OCR was requested.
+    Ocr,
+}
+
 struct PolicyRoutes {
     mode: DlpMode,
     routes: Vec<CompiledPolicy>,
     shadows: Vec<String>,
     bounded_stream: bool,
     pdf_attachments: bool,
+    pdf_ocr: bool,
     restore: Option<DlpRestoreConfig>,
 }
 
@@ -183,12 +199,14 @@ impl PolicyRoutes {
         &self,
         direction: DlpDirection,
         destination: DlpDestination,
-        pdf: bool,
+        pdf: Option<PdfScope>,
     ) -> Option<&CompiledPolicy> {
-        if pdf && !self.pdf_attachments {
-            return None;
+        match pdf {
+            Some(PdfScope::All) if !self.pdf_attachments => None,
+            Some(PdfScope::TextOnly) if !self.pdf_attachments || self.pdf_ocr => None,
+            Some(PdfScope::Ocr) if !self.pdf_ocr => None,
+            _ => self.pick(direction, destination),
         }
-        self.pick(direction, destination)
     }
 
     fn pick(
@@ -435,6 +453,11 @@ fn policy_routes(
         .iter()
         .map(|route| compile_policy(name, policy, route))
         .collect::<Result<_, _>>()?;
+    if policy.pdf_ocr && !policy.pdf_attachments {
+        return Err(format!(
+            "DLP policy '{name}' requires pdf_attachments for pdf_ocr"
+        ));
+    }
     if policy.pdf_attachments
         && !routes.iter().any(|route| {
             matches!(route.direction, DlpDirection::Input | DlpDirection::Both)
@@ -451,6 +474,7 @@ fn policy_routes(
         shadows: policy.shadow_policies.clone(),
         bounded_stream: policy.bounded_stream == Some(true),
         pdf_attachments: policy.pdf_attachments,
+        pdf_ocr: policy.pdf_ocr,
         restore: policy.restore.clone(),
     })
 }
@@ -703,7 +727,7 @@ impl DlpEngine {
             policy_name,
             direction,
             destination,
-            false,
+            None,
             redactor,
             annotations,
             visit_fields,
@@ -716,7 +740,7 @@ impl DlpEngine {
         policy_name: &str,
         direction: DlpDirection,
         destination: DlpDestination,
-        pdf: bool,
+        pdf: Option<PdfScope>,
         mut redactor: Option<&mut Redactor<'_>>,
         annotations: Option<&[Vec<NlpSpan>]>,
         visit_fields: impl FnOnce(&mut dyn FnMut(&str, &mut String)),
@@ -760,10 +784,10 @@ impl DlpEngine {
                             bytes,
                             &mut None,
                             spans,
-                            pdf,
+                            pdf.is_some(),
                         );
-                        if pdf && result.is_err() {
-                            observed.findings.push(pdf_failure_finding(field));
+                        if let (Err(_), Some(scope)) = (result, pdf) {
+                            observed.findings.push(pdf_failure_finding(field, scope));
                         }
                     }
                 }
@@ -778,7 +802,7 @@ impl DlpEngine {
                             &mut scanned,
                             &mut redactor,
                             spans,
-                            pdf,
+                            pdf.is_some(),
                         )
                         .err();
                 }

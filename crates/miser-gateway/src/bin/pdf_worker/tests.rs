@@ -55,12 +55,16 @@ fn extracts_clean_and_hidden_page_text() {
     let (doc, _, _) = text_pdf(
         b"BT /F1 12 Tf 72 720 Td (Illustration) Tj T* 3 Tr [(sample) 0 (@example.test)] TJ ET",
     );
-    let fields = extract::extract(&save(doc)).unwrap();
+    let extraction = extract::extract(&save(doc), false).unwrap();
     assert_eq!(
-        serde_json::to_value(fields).unwrap(),
-        json!([
-            {"kind":"page", "page":0, "index":0, "text":"Illustration\nsample@example.test\n"}
-        ])
+        serde_json::to_value(extraction).unwrap(),
+        json!({
+            "page_count": 1,
+            "text_complete": true,
+            "fields": [
+                {"kind":"page", "page":0, "index":0, "text":"Illustration\nsample@example.test\n"}
+            ],
+        })
     );
 }
 
@@ -75,9 +79,9 @@ fn extracts_flate_compressed_page_text() {
         dictionary! { "Filter" => "FlateDecode" },
         compressed.finish().unwrap(),
     ));
-    let fields = extract::extract(&save(fixture(&[Some(contents)], doc).0)).unwrap();
+    let extraction = extract::extract(&save(fixture(&[Some(contents)], doc).0), false).unwrap();
     assert_eq!(
-        serde_json::to_value(fields).unwrap()[0]["text"],
+        serde_json::to_value(extraction.fields).unwrap()[0]["text"],
         "compressed@example.test\n"
     );
 }
@@ -117,7 +121,7 @@ fn extracts_annotations_info_xmp_and_attachment_names_not_bodies() {
     }.into()],
     );
 
-    let fields = serde_json::to_value(extract::extract(&save(doc)).unwrap()).unwrap();
+    let fields = serde_json::to_value(extract::extract(&save(doc), false).unwrap().fields).unwrap();
     let fields = fields.as_array().unwrap();
     for (kind, page, expected) in [
         ("annotation", Some(0), "note@example.test"),
@@ -161,20 +165,23 @@ fn extracts_text_drawn_through_form_xobjects() {
         .as_dict_mut()
         .unwrap()
         .set("XObject", dictionary! { "Fm" => form });
-    let fields = serde_json::to_value(extract::extract(&save(doc)).unwrap()).unwrap();
+    let fields = serde_json::to_value(extract::extract(&save(doc), false).unwrap().fields).unwrap();
     assert_eq!(fields[0]["text"], "form@example.test\n");
 }
 
 #[test]
 fn rejects_malformed_encrypted_and_unverified_pages() {
     assert_eq!(
-        extract::extract(b"%PDF-1.7\n%%EOF\n").unwrap_err(),
+        extract::extract(b"%PDF-1.7\n%%EOF\n", false).unwrap_err(),
         Error::Malformed
     );
     let (mut doc, _, _) = text_pdf(b"BT /F1 12 Tf (Page) Tj ET");
     doc.trailer.set("Encrypt", Object::Null);
     let encrypted = save(doc);
-    assert_eq!(extract::extract(&encrypted).unwrap_err(), Error::Encrypted);
+    assert_eq!(
+        extract::extract(&encrypted, false).unwrap_err(),
+        Error::Encrypted
+    );
     let marker = encrypted
         .windows(b"/Encrypt".len())
         .position(|window| window == b"/Encrypt")
@@ -184,12 +191,15 @@ fn rejects_malformed_encrypted_and_unverified_pages() {
         marker..marker + b"/Encrypt".len(),
         b"/Encr#79pt".iter().copied(),
     );
-    assert_eq!(extract::extract(&escaped).unwrap_err(), Error::Encrypted);
+    assert_eq!(
+        extract::extract(&escaped, false).unwrap_err(),
+        Error::Encrypted
+    );
 
     let complete = save(text_pdf(b"BT /F1 12 Tf (Ordinary test page) Tj ET").0);
     for end in [8, complete.len() / 2, complete.len() - 16] {
         assert_eq!(
-            extract::extract(&complete[..end]).unwrap_err(),
+            extract::extract(&complete[..end], false).unwrap_err(),
             Error::Malformed
         );
     }
@@ -199,8 +209,43 @@ fn rejects_malformed_encrypted_and_unverified_pages() {
         Dictionary::new(),
         b"BT /F1 12 Tf (Page) Tj ET".to_vec(),
     ));
+    let (mut doc, _, _) = fixture(&[None, Some(stream)], doc);
+    let info = doc.add_object(dictionary! { "Title" => text_string("report@example.test") });
+    doc.trailer.set("Info", info);
+    let input = save(doc);
+    assert_eq!(extract::extract(&input, false).unwrap_err(), Error::NoText);
     assert_eq!(
-        extract::extract(&save(fixture(&[Some(stream), None], doc).0)).unwrap_err(),
+        serde_json::to_value(extract::extract(&input, true).unwrap()).unwrap(),
+        json!({
+            "page_count": 2,
+            "text_complete": false,
+            "fields": [
+                {"kind":"metadata", "page":null, "index":0, "text":"report@example.test"},
+                {"kind":"page", "page":1, "index":0, "text":"Page\n"},
+            ],
+        })
+    );
+}
+
+#[test]
+fn allow_empty_pages_does_not_allow_missing_pages_or_unsupported_text_decoding() {
+    let doc = Document::with_version("1.7");
+    assert_eq!(
+        extract::extract(&save(fixture(&[], doc).0), true).unwrap_err(),
+        Error::NoText
+    );
+
+    let (mut doc, _, _) = text_pdf(b"BT /F1 12 Tf <0001> Tj ET");
+    let font = doc
+        .objects
+        .values_mut()
+        .filter_map(|object| object.as_dict_mut().ok())
+        .find(|dict| dict.has_type(b"Font"))
+        .unwrap();
+    // The one-byte WinAnsi encoding from the fixture cannot decode a composite font.
+    font.set("Subtype", "Type0");
+    assert_eq!(
+        extract::extract(&save(doc), true).unwrap_err(),
         Error::NoText
     );
 }
@@ -217,7 +262,7 @@ fn rejects_input_page_and_extracted_text_limits() {
     );
     let doc = Document::with_version("1.7");
     assert_eq!(
-        extract::extract(&save(fixture(&[None; 33], doc).0)).unwrap_err(),
+        extract::extract(&save(fixture(&[None; 33], doc).0), false).unwrap_err(),
         Error::Limit
     );
 
@@ -228,7 +273,7 @@ fn rejects_input_page_and_extracted_text_limits() {
     }
     content.extend_from_slice(b"ET\n");
     assert_eq!(
-        extract::extract(&save(text_pdf(&content).0)).unwrap_err(),
+        extract::extract(&save(text_pdf(&content).0), false).unwrap_err(),
         Error::Limit
     );
 }

@@ -24,22 +24,28 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Response {
-    Success { fields: Vec<extract::Field> },
+    Success(extract::Extraction),
     Failure { error: Error },
 }
 
 fn main() -> ExitCode {
     // In particular, never print parser panic payloads or input-dependent diagnostics.
     std::panic::set_hook(Box::new(|_| {}));
+    let mut args = std::env::args_os().skip(1);
+    let allow_empty_pages = match args.next() {
+        None => false,
+        Some(flag) if flag == "--allow-empty-pages" && args.next().is_none() => true,
+        Some(_) => return ExitCode::FAILURE,
+    };
     let result = configure_limits().and_then(|()| {
         std::panic::catch_unwind(|| {
             let input = read_input(io::stdin().lock())?;
-            extract::extract(&input)
+            extract::extract(&input, allow_empty_pages)
         })
         .unwrap_or(Err(Error::Malformed))
     });
     let response = match result {
-        Ok(fields) => Response::Success { fields },
+        Ok(extraction) => Response::Success(extraction),
         Err(error) => Response::Failure { error },
     };
     let mut stdout = io::BufWriter::new(io::stdout().lock());
