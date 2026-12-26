@@ -5018,7 +5018,7 @@ mod integration_tests {
             spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
         let mut state = test_state_with_upstream("", upstream.base_url.clone());
         state.config.session.enabled = true;
-        let (a_id, key_a) = state
+        let (_a_id, key_a) = state
             .auth
             .create_key_full("tenant-a", "-", vec![], None, None, None)
             .unwrap();
@@ -5067,7 +5067,7 @@ mod integration_tests {
         assert_eq!(
             headers.get("x-miser-tier").and_then(|v| v.to_str().ok()),
             Some("trivial"),
-            "tenant B must not inherit tenant A's session tier (key_a={a_id})"
+            "tenant B must not inherit tenant A's session tier"
         );
     }
 

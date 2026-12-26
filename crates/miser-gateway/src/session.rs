@@ -233,7 +233,8 @@ mod tests {
         let key = session_key(&empty_user, "key_a").unwrap();
         assert!(
             key.starts_with("key_a:msg:"),
-            "empty user must fall back to message hash: {key}"
+            "empty user must fall back to message hash (got {})",
+            key.split_once(':').map_or("", |(_, rest)| rest)
         );
 
         // Multi-part user content hashes the joined text, so a plain-text
