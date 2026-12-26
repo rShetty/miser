@@ -1,6 +1,5 @@
-//! Differential test: the Rust classifier and the Blood classifier must agree
-//! on the curated heuristic corpus. Skips when the Blood cdylib is not built
-//! (`experiments/blood-classifier/build.sh`).
+//! Differential tests for the native Blood classifier. CI builds it and
+//! requires it to load; local runs without a built library may skip.
 
 use std::path::Path;
 use std::sync::Arc;

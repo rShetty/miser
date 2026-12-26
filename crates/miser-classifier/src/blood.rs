@@ -5,8 +5,9 @@
 //! `{config, request}`. The same config/result types are used as the Rust
 //! classifier, so the two engines are interchangeable at runtime.
 
+use std::collections::{HashMap, hash_map::Entry};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{LazyLock, Mutex};
 
 use libloading::Library;
 use miser_types::{ChatCompletionRequest, ClassificationResult, ClassifierConfig, ClassifierMode};
@@ -20,9 +21,19 @@ type ClassifyFn = unsafe extern "C" fn(*const u8, usize, *mut u8, usize) -> i64;
 
 pub struct BloodClassifier {
     config: ClassifierConfig,
-    library: Arc<Library>,
     func: ClassifyFn,
 }
+
+struct LoadedBlood {
+    _library: Library,
+    func: Result<ClassifyFn, String>,
+}
+
+// Blood registers thread-exit cleanup in the loaded image. Unloading it
+// while a host thread can still run that cleanup crashes the host (Blood #2472).
+// Static storage does not drop its contents: keep one handle per configured path.
+static BLOOD_LIBRARIES: LazyLock<Mutex<HashMap<PathBuf, LoadedBlood>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn library_filename() -> &'static str {
     if cfg!(target_os = "macos") {
@@ -84,25 +95,37 @@ fn resolve_library(explicit: Option<&str>) -> Result<PathBuf, ClassifierError> {
     )))
 }
 
+fn load_library(path: PathBuf) -> Result<ClassifyFn, ClassifierError> {
+    let mut libraries = BLOOD_LIBRARIES.lock().expect("Blood library registry");
+    let loaded = match libraries.entry(path) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => {
+            let path = entry.key();
+            // SAFETY: loading runs initializers. The operator supplies the Blood
+            // classifier; its entry point has the documented C ABI.
+            let library = unsafe { Library::new(path) }
+                .map_err(|e| ClassifierError::Backend(format!("load {}: {e}", path.display())))?;
+            let func = unsafe { library.get::<ClassifyFn>(EXPORT_NAME) }
+                .map(|symbol| *symbol)
+                .map_err(|e| format!("symbol lookup: {e}"));
+            // Initializers already ran, so retain the image even if lookup failed.
+            entry.insert(LoadedBlood {
+                _library: library,
+                func,
+            })
+        }
+    };
+    loaded
+        .func
+        .as_ref()
+        .copied()
+        .map_err(|error| ClassifierError::Backend(error.clone()))
+}
+
 impl BloodClassifier {
     pub fn new(config: ClassifierConfig) -> Result<Self, ClassifierError> {
-        let path = resolve_library(config.blood_lib.as_deref())?;
-        // SAFETY: loading a shared object runs its initializers. The library
-        // is the locally built Blood classifier; `miser_blood_classify` has
-        // the documented C ABI.
-        let library = unsafe { Library::new(&path) }
-            .map_err(|e| ClassifierError::Backend(format!("load {}: {e}", path.display())))?;
-        let func = unsafe {
-            let symbol = library
-                .get::<ClassifyFn>(EXPORT_NAME)
-                .map_err(|e| ClassifierError::Backend(format!("symbol lookup: {e}")))?;
-            *symbol
-        };
-        Ok(Self {
-            config,
-            library: Arc::new(library),
-            func,
-        })
+        let func = load_library(resolve_library(config.blood_lib.as_deref())?)?;
+        Ok(Self { config, func })
     }
 
     fn mode_name_for(mode: &ClassifierMode) -> &'static str {
@@ -132,14 +155,12 @@ impl ClassifierBackend for BloodClassifier {
             request,
         })?;
         let func = self.func;
-        let library = Arc::clone(&self.library);
         tokio::task::spawn_blocking(move || {
-            // The blocking task can outlive an aborted classification future.
-            let _library = library;
-            let mut out = vec![0u8; OUTPUT_CAPACITY];
-            // SAFETY: the library is still loaded and both buffers are valid for the call.
-            let status = unsafe { func(input.as_ptr(), input.len(), out.as_mut_ptr(), out.len()) };
-            decode_reply(status, &out)
+            with_output_buffer(|out| {
+                // SAFETY: the library stays loaded for the process lifetime,
+                // and both buffers are valid for the duration of the call.
+                unsafe { func(input.as_ptr(), input.len(), out.as_mut_ptr(), out.len()) }
+            })
         })
         .await
         .map_err(|e| ClassifierError::Backend(format!("blood join error: {e}")))?
@@ -154,10 +175,18 @@ impl ClassifierBackend for BloodClassifier {
     }
 }
 
+fn with_output_buffer(
+    call: impl FnOnce(&mut [u8]) -> i64,
+) -> Result<ClassificationResult, ClassifierError> {
+    let mut out = vec![0; OUTPUT_CAPACITY];
+    let status = call(&mut out);
+    decode_reply(status, &out)
+}
+
 fn decode_reply(status: i64, out: &[u8]) -> Result<ClassificationResult, ClassifierError> {
     match status {
         0 | -3 => Err(ClassifierError::Format),
-        len if len > 0 => {
+        len @ 1.. => {
             let bytes = usize::try_from(len)
                 .ok()
                 .and_then(|len| out.get(..len))
@@ -209,9 +238,33 @@ mod tests {
     }
 
     #[test]
+    fn an_extended_classifier_explanation_survives_the_output_buffer() {
+        let reason =
+            "This edit spans configuration, validation, and integration tests. ".repeat(30);
+        let body = serde_json::json!({
+            "tier": "hard", "confidence": 0.75, "reasons": [reason],
+            "classifier": "local_llm", "latency_ms": 0,
+        })
+        .to_string();
+        let result = with_output_buffer(|out| {
+            let Some(dest) = out.get_mut(..body.len()) else {
+                return -4; // Native ABI: caller's buffer is too small.
+            };
+            dest.copy_from_slice(body.as_bytes());
+            body.len() as i64
+        })
+        .unwrap();
+        assert_eq!(result.reasons, [reason]);
+    }
+
+    #[test]
     fn a_refusal_preserves_the_risk_from_the_zero_padded_buffer() {
         assert!(matches!(
-            decode_reply(-2, b"{\"risk\":0.25}\0\0"),
+            with_output_buffer(|out| {
+                let body = br#"{"risk":0.25}"#;
+                out[..body.len()].copy_from_slice(body);
+                -2
+            }),
             Err(ClassifierError::SecurityRefused { risk }) if risk == 0.25
         ));
     }

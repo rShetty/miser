@@ -2,7 +2,7 @@ name: Verify
 
 # Tiered deliberately, per docs/SPEC.md section 8.
 #
-#   PR-blocking:  fmt, clippy, workflow lint, cargo test, corpus accuracy, DLP latency
+#   Fast:         fmt, clippy, workflow lint, cargo test, Blood parity, corpus accuracy, DLP latency
 #   nightly:      TLC (TLA+), mutation testing, live provider contract
 #
 # TLC, mutation testing and the live contract are slow. Making them block every
@@ -112,6 +112,47 @@ jobs:
       - name: Run the suite
         run: cargo test --locked --workspace --all-targets
 
+  blood-parity:
+    name: Blood classifier parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      MISER_BLOOD_CLASSIFIER_LIB: ${{ github.workspace }}/experiments/blood-classifier/libmiser_blood_classifier.so
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: blood-parity
+      - name: Build the native Blood classifier
+        run: |
+          toolchain=$(mktemp -d)
+          trap 'rm -rf "$toolchain"' EXIT
+          archive="$toolchain/blood.tar.gz"
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
+            --retry 2 --max-time 120 -o "$archive" \
+            https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-x86_64.tar.gz
+          echo "f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b  $archive" | sha256sum --check -
+          tar -xzf "$archive" -C "$toolchain"
+          export PATH="$toolchain:$PATH"
+          (
+            cd experiments/blood-classifier
+            blood pkg fetch
+            git diff --exit-code -- package.lock
+          )
+          sh experiments/blood-classifier/build.sh
+          test -s "$MISER_BLOOD_CLASSIFIER_LIB"
+      - name: Test against the real Blood library
+        run: cargo test --locked -p miser-classifier --test blood_parity
+      - name: Share the checked library with the mutation shards
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: blood-classifier-linux-x86_64
+          path: ${{ env.MISER_BLOOD_CLASSIFIER_LIB }}
+          if-no-files-found: error
+          retention-days: 1
+
   corpora:
     name: Corpus accuracy floors
     runs-on: ubuntu-latest
@@ -198,6 +239,7 @@ jobs:
 
   mutants:
     name: Mutation kill rate ${{ matrix.shard }}/4 (of 0-3)
+    needs: blood-parity
     strategy:
       # Same reasoning as the Kani job: the default cancels siblings on the
       # first failure, which for an hours-long job throws away the shards that
@@ -225,6 +267,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: blood-classifier-linux-x86_64
+          path: ${{ runner.temp }}/miser-blood
       - name: Install cargo-mutants
         run: cargo install --locked cargo-mutants --version 27.1.0
       - name: Count the mutants under test
@@ -235,6 +281,10 @@ jobs:
         # otherwise silently change the denominator between runs.
         run: cargo mutants --list | tee mutants-listed.txt | tail -1
       - name: Mutate the decision core
+        # Use an absolute path outside the checkout: cargo-mutants runs tests
+        # from copied worktrees that do not contain the native library.
+        env:
+          MISER_BLOOD_CLASSIFIER_LIB: ${{ runner.temp }}/miser-blood/libmiser_blood_classifier.so
         # cargo-mutants 27.1 has no minimum-sample flag -- the only `--min*`
         # option is --minimum-test-timeout, which .cargo/mutants.toml already
         # sets. The sample-size floor an earlier comment here claimed does not
@@ -251,6 +301,7 @@ jobs:
           # surviving shards look like a complete run. Echo the shard and the
           # expected mutant count up front so a partial result is labelled as
           # one in the log rather than being read as a total.
+          test -s "$MISER_BLOOD_CLASSIFIER_LIB"
           echo "shard ${{ matrix.shard }} of 4; total mutants: $(grep -c . mutants-listed.txt)"
           cargo mutants -j 2 --timeout 300 --shard '${{ matrix.shard }}/4'
       - name: Upload this shard's report
