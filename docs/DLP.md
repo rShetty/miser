@@ -190,8 +190,8 @@ through untouched.
 
 ## 5. Streaming output DLP semantics
 
-Under an output-capable policy and `stream: true`, the gateway **buffers the
-upstream SSE response until the upstream finishes**. This is intentional:
+By default, an output-capable policy with `stream: true` buffers the upstream
+SSE response until the upstream finishes. This is intentional:
 
 1. A secret can be split across arbitrary delta chunks, so scanning each chunk
    independently leaks it. The scanner concatenates chunks per logical field
@@ -226,6 +226,18 @@ After scanning:
 - Monitor mode still buffers under an output policy so it can report findings
   and set `x-miser-dlp: tagged`; it returns the original bytes unchanged.
 - Output DLP on streams is not cached.
+
+### Opt-in bounded streaming
+
+Set `bounded_stream = true` on a policy whose output rules are fixed literals
+(ASCII letters, digits, `_`, or `-`; maximum 1024 bytes). It releases complete
+SSE frames once the relevant prefixes are safe to send. It holds undecided
+literal and encoded candidates across delta boundaries and applies the same
+redaction rules as the buffered scanner. Block actions, nonliteral rules,
+allowlists, shadows, contextual detection, and restoration keep the buffered
+path. With bounded streaming, `x-miser-dlp: pending` means the output verdict
+is not yet final. An invalid or over-limit stream terminates without releasing
+undecided bytes. Policies that can block still return `403` before any bytes.
 
 ### Tradeoff
 
@@ -864,14 +876,42 @@ Build the model locally with `cd formal/lean && lake build`.
 
 ---
 
+### Two-person policy approval
+
+The shared admin bearer cannot propose or approve an enforced configuration
+when approval is enabled. Set the independent startup secrets
+`MISER_DLP_PROPOSER_TOKEN`, `MISER_DLP_APPROVER_TOKEN`, and
+`MISER_DLP_SIGNING_SEED` (a Base64-encoded 32-byte Ed25519 seed). Give the two
+bearers to separate administrators. A proposer submits a full DLP config to
+`POST /admin/dlp/proposals`, or a generation selection to
+`POST /admin/dlp/proposals/rollback`. The approver reviews the candidate using
+`GET /admin/dlp/proposals/{id}` and submits its `candidate_hash` to
+`POST /admin/dlp/proposals/{id}/approve`. The preview returns the exact
+canonical candidate as a JSON string, with the startup-only token omitted.
+Its UTF-8 bytes must match the proposed SHA-256 hash.
+Proposals expire after five minutes and are bound to the current generation.
+Direct enforce changes, including reload/rollback, require approval. A
+restart reads the operator-managed startup config; the HTTP proposal history
+and rollback snapshots are in memory.
+
+Status and history include an Ed25519 signature over the exact `signing.payload`
+string. Verify it against the operator-pinned public key, not an untrusted key
+substituted in the same response. The payload binds the configuration hash,
+generation, and approving roles. Audit rows record proposal and approval
+outcomes without storing credentials or request text.
+
 ## 15. Limitations and future work
 
-Related design records: [DLP policy model v2](DLP_POLICY_V2.md), [redaction vault](DLP_REDACTION_VAULT.md).
+Related operator guides: [DLP policy model v2](DLP_POLICY_V2.md) and
+[redaction vault](DLP_REDACTION_VAULT.md).
 
-- Streaming under output policies is buffered, not incremental (see §5).
+- Unbounded and blocking output policies remain buffered (see §5).
 - Sink configuration (Sentiel URL/token/queue) is startup-only.
-- Detector coverage is regex/validator based; no ML models and no non-text
-  scanning.
+- The core scans text, not image/audio content. Opt into the local contextual
+  prototype with `experimental_pii = true` and a `person_name` or
+  `postal_address` rule. It uses deterministic context scoring, not a trained
+  model or a remote service. Review it in monitor mode first; evaluate exact
+  spans and stage latency with `miser-evals --dlp-entities-eval evals/dlp_entities.jsonl`.
 - Streaming `function.name` is not rewritten; tool/function names are left intact
   so client dispatch works. Arguments, content, reasoning, and refusal are scanned
   on both streaming and non-streaming paths.

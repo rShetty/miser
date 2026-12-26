@@ -10,12 +10,15 @@ use std::fmt;
 use std::sync::LazyLock;
 
 use miser_types::{
-    DlpAction, DlpConfig, DlpDirection, DlpMode, DlpPolicyConfig, DlpRuleConfig, DlpSeverity,
+    DlpAction, DlpConfig, DlpDestination, DlpDirection, DlpMode, DlpPolicyConfig, DlpRestoreConfig,
+    DlpRouteConfig, DlpRuleConfig, DlpSeverity,
 };
 use regex::{Regex, RegexSet};
 use serde_json::Value;
 
+pub mod entities;
 pub mod stream;
+pub mod vault;
 
 /// Built-in detectors, kept in lockstep with Sentiel's `load_default_patterns`.
 /// `entropy_secret` is a Miser extension: a generic high-entropy secret
@@ -59,6 +62,7 @@ pub enum DlpError {
     UnknownPolicy(String),
     TooLarge,
     MalformedStream,
+    RestoreFailed,
 }
 
 impl fmt::Display for DlpError {
@@ -69,6 +73,7 @@ impl fmt::Display for DlpError {
             DlpError::MalformedStream => {
                 write!(f, "streaming response could not be scanned by DLP")
             }
+            DlpError::RestoreFailed => write!(f, "DLP restoration failed"),
         }
     }
 }
@@ -98,7 +103,16 @@ pub struct Outcome {
     pub action: DlpAction,
     pub findings: Vec<Finding>,
     pub changed: bool,
+    pub shadow: Vec<ShadowFinding>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowFinding {
+    pub policy: String,
+    pub findings: Vec<Finding>,
+}
+
+pub type Redactor<'a> = dyn FnMut(&str, &str, &str) -> Result<String, DlpError> + 'a;
 
 impl Outcome {
     pub fn is_blocked(&self) -> bool {
@@ -116,9 +130,10 @@ impl Outcome {
 
 struct CompiledRule {
     name: String,
+    qualified: Option<String>,
     action: DlpAction,
     severity: DlpSeverity,
-    regex: Regex,
+    regex: Option<Regex>,
     validate_luhn: bool,
     validate_entropy: bool,
     validate_verhoeff: bool,
@@ -126,7 +141,9 @@ struct CompiledRule {
 
 struct CompiledPolicy {
     direction: DlpDirection,
+    destinations: Vec<DlpDestination>,
     rules: Vec<CompiledRule>,
+    has_entities: bool,
     allowlist: Vec<Regex>,
     /// Single-pass prefilter over every rule regex. Clean fields avoid running
     /// each rule's find_iter; any match falls through to the exact per-rule
@@ -134,20 +151,48 @@ struct CompiledPolicy {
     prefilter: RegexSet,
 }
 
+struct PolicyRoutes {
+    mode: DlpMode,
+    routes: Vec<CompiledPolicy>,
+    shadows: Vec<String>,
+    bounded_stream: bool,
+    restore: Option<DlpRestoreConfig>,
+}
+
+impl PolicyRoutes {
+    fn pick(
+        &self,
+        direction: DlpDirection,
+        destination: DlpDestination,
+    ) -> Option<&CompiledPolicy> {
+        (self.mode != DlpMode::Off)
+            .then(|| {
+                self.routes.iter().find(|route| {
+                    (route.direction == DlpDirection::Both || route.direction == direction)
+                        && (route.destinations.is_empty()
+                            || route.destinations.contains(&destination))
+                        && !route.rules.is_empty()
+                })
+            })
+            .flatten()
+    }
+}
+
 pub struct DlpEngine {
     mode: DlpMode,
+    enabled: bool,
     default_policy: String,
     max_scan_bytes: usize,
     include_spans: bool,
-    policies: HashMap<String, CompiledPolicy>,
+    provider_destination: DlpDestination,
+    policies: HashMap<String, PolicyRoutes>,
 }
 
-fn action_rank(action: DlpAction) -> u8 {
-    match action {
-        DlpAction::Allow => 0,
-        DlpAction::Tag => 1,
-        DlpAction::Redact => 2,
-        DlpAction::Block => 3,
+fn merge_action(left: DlpAction, right: DlpAction) -> DlpAction {
+    if left.rank() >= right.rank() {
+        left
+    } else {
+        right
     }
 }
 
@@ -159,20 +204,33 @@ fn builtin_pattern(name: &str) -> Option<&'static str> {
 }
 
 fn compile_rule(
+    policy_name: &str,
+    policy: &DlpPolicyConfig,
     name: &str,
     rule: &DlpRuleConfig,
     on_match: DlpAction,
 ) -> Result<CompiledRule, String> {
-    let pattern = match rule.pattern.as_deref() {
-        Some(pattern) => pattern.to_string(),
-        None => builtin_pattern(name)
+    let entity = rule.pattern.is_none() && entities::NAMES.contains(&name);
+    if entity && (policy.experimental_pii != Some(true) || rule.validate.is_some()) {
+        return Err(format!(
+            "DLP entity rule '{name}' needs experimental_pii and no custom validator"
+        ));
+    }
+    let regex = if entity {
+        None
+    } else {
+        let pattern = rule
+            .pattern
+            .as_deref()
+            .or_else(|| builtin_pattern(name))
             .ok_or_else(|| {
                 format!("DLP rule '{name}' has no pattern and is not a built-in detector")
-            })?
-            .to_string(),
+            })?;
+        Some(
+            Regex::new(pattern)
+                .map_err(|error| format!("DLP rule '{name}' has an invalid pattern: {error}"))?,
+        )
     };
-    let regex = Regex::new(&pattern)
-        .map_err(|error| format!("DLP rule '{name}' has an invalid pattern: {error}"))?;
     let validate = rule.validate.as_deref().map(|v| v.to_ascii_lowercase());
     if let Some(validate) = &validate {
         if validate != "luhn" && validate != "entropy" && validate != "verhoeff" {
@@ -189,6 +247,8 @@ fn compile_rule(
         || (rule.pattern.is_none() && name == "aadhaar_india");
     Ok(CompiledRule {
         name: name.to_string(),
+        qualified: (policy.qualify_redactions == Some(true))
+            .then(|| format!("{policy_name}.{name}")),
         action: rule.action.unwrap_or(on_match),
         severity: rule.severity,
         regex,
@@ -198,10 +258,20 @@ fn compile_rule(
     })
 }
 
-fn compile_policy(name: &str, policy: &DlpPolicyConfig) -> Result<CompiledPolicy, String> {
+fn compile_policy(
+    name: &str,
+    policy: &DlpPolicyConfig,
+    route: &DlpRouteConfig,
+) -> Result<CompiledPolicy, String> {
     let mut rules = Vec::with_capacity(policy.rules.len());
     for (rule_name, rule) in &policy.rules {
-        rules.push(compile_rule(rule_name, rule, policy.on_match)?);
+        rules.push(compile_rule(
+            name,
+            policy,
+            rule_name,
+            rule,
+            route.action.unwrap_or(policy.on_match),
+        )?);
     }
     let mut allowlist = Vec::with_capacity(policy.allowlist.len());
     for pattern in &policy.allowlist {
@@ -210,13 +280,93 @@ fn compile_policy(name: &str, policy: &DlpPolicyConfig) -> Result<CompiledPolicy
         })?;
         allowlist.push(regex);
     }
-    let prefilter = RegexSet::new(rules.iter().map(|rule| rule.regex.as_str()))
-        .map_err(|error| format!("DLP policy '{name}' failed to compile its prefilter: {error}"))?;
+    let prefilter = RegexSet::new(
+        rules
+            .iter()
+            .filter_map(|rule| rule.regex.as_ref().map(Regex::as_str)),
+    )
+    .map_err(|error| format!("DLP policy '{name}' failed to compile its prefilter: {error}"))?;
     Ok(CompiledPolicy {
-        direction: policy.direction,
+        direction: route.direction,
+        destinations: route.destinations.clone(),
+        has_entities: rules.iter().any(|rule| rule.regex.is_none()),
         rules,
         allowlist,
         prefilter,
+    })
+}
+
+fn policy_routes(
+    name: &str,
+    policy: &DlpPolicyConfig,
+    global: DlpMode,
+) -> Result<PolicyRoutes, String> {
+    let mode = if policy.enabled == Some(false) {
+        DlpMode::Off
+    } else {
+        policy.mode.unwrap_or(global)
+    };
+    let fallback;
+    let routes = if policy.routes.is_empty() {
+        fallback = [DlpRouteConfig {
+            direction: policy.direction,
+            ..Default::default()
+        }];
+        &fallback[..]
+    } else {
+        policy.routes.as_slice()
+    };
+    for (index, route) in routes.iter().enumerate() {
+        if route
+            .destinations
+            .iter()
+            .enumerate()
+            .any(|(i, dest)| route.destinations[..i].contains(dest))
+        {
+            return Err(format!(
+                "DLP policy '{name}' repeats a destination on one route"
+            ));
+        }
+        for other in &routes[..index] {
+            let shared_direction = route.direction == other.direction
+                || route.direction == DlpDirection::Both
+                || other.direction == DlpDirection::Both;
+            let shared_destination = route.destinations.is_empty()
+                || other.destinations.is_empty()
+                || route
+                    .destinations
+                    .iter()
+                    .any(|dst| other.destinations.contains(dst));
+            if shared_direction && shared_destination {
+                return Err(format!("DLP policy '{name}' has overlapping routes"));
+            }
+        }
+    }
+    if let Some(restore) = &policy.restore {
+        if !(1..=300_000).contains(&restore.ttl_ms)
+            || !(1..=256).contains(&restore.capacity)
+            || restore.trusted_key_ids.is_empty()
+            || restore.trusted_key_ids.iter().any(|id| id.is_empty())
+            || restore.fields.is_empty()
+            || restore
+                .fields
+                .iter()
+                .any(|field| !vault::valid_restore_field(field))
+        {
+            return Err(format!(
+                "DLP policy '{name}' has invalid restore bounds, keys, or tool fields"
+            ));
+        }
+    }
+    Ok(PolicyRoutes {
+        mode,
+        routes: routes
+            .iter()
+            .map(|route| compile_policy(name, policy, route))
+            .collect::<Result<_, _>>()?,
+        shadows: policy.shadow_policies.clone(),
+        bounded_stream: policy.bounded_stream == Some(true),
+        restore: policy.restore.clone(),
     })
 }
 
@@ -224,9 +374,25 @@ impl DlpEngine {
     pub fn compile(config: &DlpConfig) -> Result<Self, String> {
         let mut policies = HashMap::with_capacity(config.policies.len());
         for (name, policy) in &config.policies {
-            policies.insert(name.clone(), compile_policy(name, policy)?);
+            policies.insert(name.clone(), policy_routes(name, policy, config.mode)?);
         }
-        if config.mode != DlpMode::Off && !policies.contains_key(&config.default_policy) {
+        for (name, policy) in &policies {
+            for (index, shadow) in policy.shadows.iter().enumerate() {
+                if shadow == name
+                    || policy.shadows[..index].contains(shadow)
+                    || !policies.get(shadow).is_some_and(|other| {
+                        other.mode == DlpMode::Monitor && other.shadows.is_empty()
+                    })
+                {
+                    return Err(format!(
+                        "DLP policy '{name}' has an invalid shadow policy '{shadow}'"
+                    ));
+                }
+            }
+        }
+        let enabled = config.mode != DlpMode::Off
+            || policies.values().any(|policy| policy.mode != DlpMode::Off);
+        if enabled && !policies.contains_key(&config.default_policy) {
             return Err(format!(
                 "DLP default_policy '{}' is not defined",
                 config.default_policy
@@ -235,17 +401,26 @@ impl DlpEngine {
         if config.max_scan_bytes == 0 {
             return Err("DLP max_scan_bytes must be greater than 0".to_string());
         }
+        let provider_destination = config.provider_destination.unwrap_or_default();
+        if !matches!(
+            provider_destination,
+            DlpDestination::External | DlpDestination::Internal
+        ) {
+            return Err("DLP provider_destination must be external or internal".into());
+        }
         Ok(Self {
             mode: config.mode,
+            enabled,
             default_policy: config.default_policy.clone(),
             max_scan_bytes: config.max_scan_bytes,
             include_spans: config.include_spans,
+            provider_destination,
             policies,
         })
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.mode != DlpMode::Off
+        self.enabled
     }
 
     pub fn mode(&self) -> DlpMode {
@@ -264,135 +439,268 @@ impl DlpEngine {
         self.policies.contains_key(name)
     }
 
+    pub fn provider_destination(&self) -> DlpDestination {
+        self.provider_destination
+    }
+
+    pub fn policy_mode(&self, name: &str) -> DlpMode {
+        self.policies
+            .get(name)
+            .map_or(DlpMode::Off, |policy| policy.mode)
+    }
+
+    pub fn has_rules_for(
+        &self,
+        name: &str,
+        direction: DlpDirection,
+        destination: DlpDestination,
+    ) -> bool {
+        self.policies.get(name).is_some_and(|policy| {
+            policy.pick(direction, destination).is_some()
+                || policy
+                    .shadows
+                    .iter()
+                    .any(|shadow| self.policies[shadow].pick(direction, destination).is_some())
+        })
+    }
+
     pub fn has_output_rules(&self, policy: &str) -> bool {
-        match self.policies.get(policy) {
-            Some(policy) => {
-                (policy.direction == DlpDirection::Output || policy.direction == DlpDirection::Both)
-                    && !policy.rules.is_empty()
-            }
-            None => false,
+        self.has_output_rules_for(policy, DlpDestination::External)
+    }
+
+    pub fn has_output_rules_for(&self, policy: &str, destination: DlpDestination) -> bool {
+        self.has_rules_for(policy, DlpDirection::Output, destination)
+    }
+
+    pub fn has_primary_output_for(&self, policy: &str, destination: DlpDestination) -> bool {
+        self.policies
+            .get(policy)
+            .is_some_and(|p| p.pick(DlpDirection::Output, destination).is_some())
+    }
+
+    pub fn enforces_output_for(&self, policy: &str, destination: DlpDestination) -> bool {
+        self.policy_mode(policy) == DlpMode::Enforce
+            && self.has_primary_output_for(policy, destination)
+    }
+
+    pub fn needs_cache_sanitization(&self, policy: &str, origin: DlpDestination) -> bool {
+        let Some(selected) = self
+            .policies
+            .get(policy)
+            .filter(|p| p.mode == DlpMode::Enforce)
+        else {
+            return false;
+        };
+        let Some(cache) = selected.pick(DlpDirection::Output, DlpDestination::Cache) else {
+            return false;
+        };
+        !selected
+            .pick(DlpDirection::Output, origin)
+            .is_some_and(|route| std::ptr::eq(route, cache))
+    }
+
+    pub fn restore_config(&self, policy: &str) -> Option<&DlpRestoreConfig> {
+        self.policies
+            .get(policy)
+            .filter(|p| p.mode == DlpMode::Enforce)?
+            .restore
+            .as_ref()
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn bounded_literals(
+        &self,
+        policy: &str,
+        destination: DlpDestination,
+    ) -> Option<(DlpMode, Vec<(&str, &str, DlpAction)>)> {
+        let selected = self.policies.get(policy)?;
+        let route = selected.pick(DlpDirection::Output, destination)?;
+        if !selected.bounded_stream
+            || !selected.shadows.is_empty()
+            || selected.restore.is_some()
+            || !route.allowlist.is_empty()
+            || route.has_entities
+        {
+            return None;
         }
+        let rules = route
+            .rules
+            .iter()
+            .map(|rule| {
+                let literal = rule.regex.as_ref()?.as_str();
+                if rule.action == DlpAction::Block
+                    || rule.qualified.is_some()
+                    || rule.validate_luhn
+                    || rule.validate_entropy
+                    || rule.validate_verhoeff
+                    || literal.is_empty()
+                    || literal.len() > 1024
+                    || !literal
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                {
+                    return None;
+                }
+                Some((rule.name.as_str(), literal, rule.action))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some((selected.mode, rules))
     }
 
     pub fn inspect_request(&self, policy: &str, body: &mut Value) -> Result<Outcome, DlpError> {
-        self.inspect(policy, body, DlpDirection::Input)
+        self.inspect_request_for(policy, DlpDestination::External, body)
+    }
+
+    pub fn inspect_request_for(
+        &self,
+        policy: &str,
+        destination: DlpDestination,
+        body: &mut Value,
+    ) -> Result<Outcome, DlpError> {
+        self.inspect_request_with(policy, destination, body, None)
+    }
+
+    pub fn inspect_request_with(
+        &self,
+        policy: &str,
+        destination: DlpDestination,
+        body: &mut Value,
+        redactor: Option<&mut Redactor<'_>>,
+    ) -> Result<Outcome, DlpError> {
+        self.inspect_fields(
+            policy,
+            DlpDirection::Input,
+            destination,
+            redactor,
+            |visit| visit_request_fields(body, visit),
+        )
     }
 
     pub fn inspect_response(&self, policy: &str, body: &mut Value) -> Result<Outcome, DlpError> {
-        self.inspect(policy, body, DlpDirection::Output)
+        self.inspect_response_for(policy, DlpDestination::External, body)
     }
 
-    /// Scan one free-form text field. Used by the SSE streaming scanner,
-    /// which reassembles delta content across chunks before applying the
-    /// same policy rules as the non-streaming body walker.
+    pub fn inspect_response_for(
+        &self,
+        policy: &str,
+        destination: DlpDestination,
+        body: &mut Value,
+    ) -> Result<Outcome, DlpError> {
+        self.inspect_fields(policy, DlpDirection::Output, destination, None, |visit| {
+            visit_response_fields(body, visit)
+        })
+    }
+
+    /// Scan one logical field, including reassembled SSE output.
     pub fn inspect_text(
         &self,
-        policy_name: &str,
+        policy: &str,
         direction: DlpDirection,
         field: &str,
         text: &mut String,
     ) -> Result<Outcome, DlpError> {
-        if self.mode == DlpMode::Off {
-            return Ok(Outcome::default());
-        }
-        let policy = self
-            .policies
-            .get(policy_name)
-            .ok_or_else(|| DlpError::UnknownPolicy(policy_name.to_string()))?;
-        let applies = policy.direction == DlpDirection::Both || policy.direction == direction;
-        if !applies || policy.rules.is_empty() {
-            return Ok(Outcome::default());
-        }
-        let mut findings = Vec::new();
-        let mut overall = DlpAction::Allow;
-        let mut changed = false;
-        let mut scanned = 0usize;
-        self.process_field(
-            policy,
-            field,
-            text,
-            &mut findings,
-            &mut overall,
-            &mut changed,
-            &mut scanned,
-        )?;
-        Ok(Outcome {
-            action: overall,
-            findings,
-            changed,
+        self.inspect_text_for(policy, direction, DlpDestination::External, field, text)
+    }
+
+    pub fn inspect_text_for(
+        &self,
+        policy: &str,
+        direction: DlpDirection,
+        destination: DlpDestination,
+        field: &str,
+        text: &mut String,
+    ) -> Result<Outcome, DlpError> {
+        self.inspect_fields(policy, direction, destination, None, |visit| {
+            visit(field, text)
         })
     }
 
-    fn inspect(
+    fn inspect_fields(
         &self,
         policy_name: &str,
-        body: &mut Value,
         direction: DlpDirection,
+        destination: DlpDestination,
+        mut redactor: Option<&mut Redactor<'_>>,
+        visit_fields: impl FnOnce(&mut dyn FnMut(&str, &mut String)),
     ) -> Result<Outcome, DlpError> {
-        if self.mode == DlpMode::Off {
+        if !self.enabled {
             return Ok(Outcome::default());
         }
-        let policy = self
+        let selected = self
             .policies
             .get(policy_name)
             .ok_or_else(|| DlpError::UnknownPolicy(policy_name.to_string()))?;
-        let applies = policy.direction == DlpDirection::Both || policy.direction == direction;
-        if !applies || policy.rules.is_empty() {
-            return Ok(Outcome::default());
-        }
-
-        let mut findings = Vec::new();
-        let mut overall = DlpAction::Allow;
-        let mut changed = false;
-        let mut scanned = 0usize;
-        let mut error: Option<DlpError> = None;
-
-        {
-            let mut visit = |field: &str, text: &mut String| {
+        let primary = selected.pick(direction, destination);
+        let mut shadows: Vec<_> = selected
+            .shadows
+            .iter()
+            .filter_map(|name| {
+                let route = self.policies[name].pick(direction, destination)?;
+                Some((name, route, Outcome::default(), 0usize))
+            })
+            .collect();
+        let mut outcome = Outcome::default();
+        let mut scanned = 0;
+        let mut error = None;
+        if primary.is_some() || !shadows.is_empty() {
+            visit_fields(&mut |field, text| {
                 if error.is_some() {
                     return;
                 }
-                let result = self.process_field(
-                    policy,
-                    field,
-                    text,
-                    &mut findings,
-                    &mut overall,
-                    &mut changed,
-                    &mut scanned,
-                );
-                if let Err(err) = result {
-                    error = Some(err);
+                // Shadows inspect the input to this stage, never its redacted
+                // replacement, and cannot change the primary verdict or limit.
+                for (_, route, observed, bytes) in &mut shadows {
+                    if *bytes <= self.max_scan_bytes {
+                        let _ = self.process_field(
+                            route,
+                            DlpMode::Monitor,
+                            field,
+                            text,
+                            observed,
+                            bytes,
+                            &mut None,
+                        );
+                    }
                 }
-            };
-            match direction {
-                DlpDirection::Input => visit_request_fields(body, &mut visit),
-                DlpDirection::Output => visit_response_fields(body, &mut visit),
-                DlpDirection::Both => {}
-            }
+                if let Some(route) = primary {
+                    error = self
+                        .process_field(
+                            route,
+                            selected.mode,
+                            field,
+                            text,
+                            &mut outcome,
+                            &mut scanned,
+                            &mut redactor,
+                        )
+                        .err();
+                }
+            });
         }
-
-        if let Some(err) = error {
-            return Err(err);
+        if let Some(error) = error {
+            return Err(error);
         }
-
-        Ok(Outcome {
-            action: overall,
-            findings,
-            changed,
-        })
+        outcome.shadow = shadows
+            .into_iter()
+            .filter(|(_, _, outcome, _)| !outcome.is_clean())
+            .map(|(name, _, observed, _)| ShadowFinding {
+                policy: name.clone(),
+                findings: observed.findings,
+            })
+            .collect();
+        Ok(outcome)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn process_field(
         &self,
         policy: &CompiledPolicy,
+        mode: DlpMode,
         field: &str,
         text: &mut String,
-        findings: &mut Vec<Finding>,
-        overall: &mut DlpAction,
-        changed: &mut bool,
+        outcome: &mut Outcome,
         scanned: &mut usize,
+        redactor: &mut Option<&mut Redactor<'_>>,
     ) -> Result<(), DlpError> {
         if text.is_empty() {
             return Ok(());
@@ -403,7 +711,11 @@ impl DlpEngine {
         }
         let has_zero_width = text.chars().any(is_zero_width);
         let has_base64 = BASE64.is_match(text);
-        if !policy.prefilter.is_match(text) && !has_zero_width && !has_base64 {
+        if !policy.has_entities
+            && !policy.prefilter.is_match(text)
+            && !has_zero_width
+            && !has_base64
+        {
             return Ok(());
         }
 
@@ -415,14 +727,12 @@ impl DlpEngine {
 
         let mut hits: Vec<Hit> = Vec::new();
         for (index, rule) in policy.rules.iter().enumerate() {
-            for matched in rule.regex.find_iter(text) {
-                if validated_match(rule, matched.as_str()) {
-                    hits.push(Hit {
-                        start: matched.start(),
-                        end: matched.end(),
-                        rule: index,
-                    });
-                }
+            for span in match_spans(rule, text) {
+                hits.push(Hit {
+                    start: span.start,
+                    end: span.end,
+                    rule: index,
+                });
             }
         }
         // Zero-width characters inserted inside a secret defeat a direct regex
@@ -431,15 +741,12 @@ impl DlpEngine {
         if has_zero_width {
             if let Some((stripped, index_map)) = strip_zero_width(text) {
                 for (index, rule) in policy.rules.iter().enumerate() {
-                    for matched in rule.regex.find_iter(&stripped) {
-                        let candidate = matched.as_str();
-                        if !validated_match(rule, candidate)
-                            || is_allowlisted(&policy.allowlist, candidate)
-                        {
+                    for span in match_spans(rule, &stripped) {
+                        if is_allowlisted(&policy.allowlist, &stripped[span.clone()]) {
                             continue;
                         }
-                        let start = index_map[matched.start()];
-                        let end = index_map[matched.end() - 1] + 1;
+                        let start = index_map[span.start];
+                        let end = index_map[span.end - 1] + 1;
                         if start < end {
                             hits.push(Hit {
                                 start,
@@ -458,11 +765,7 @@ impl DlpEngine {
                 if let Some(decoded) = decode_base64(token.as_str()) {
                     if let Ok(decoded_text) = std::str::from_utf8(&decoded) {
                         for (index, rule) in policy.rules.iter().enumerate() {
-                            if rule
-                                .regex
-                                .find_iter(decoded_text)
-                                .any(|matched| validated_match(rule, matched.as_str()))
-                            {
+                            if match_spans(rule, decoded_text).next().is_some() {
                                 hits.push(Hit {
                                     start: token.start(),
                                     end: token.end(),
@@ -508,28 +811,24 @@ impl DlpEngine {
                 } else {
                     Vec::new()
                 };
-                findings.push(Finding {
+                outcome.findings.push(Finding {
                     rule: rule.name.clone(),
                     severity: rule.severity,
                     field: field.to_string(),
                     count,
                     spans,
                 });
-                let action = if self.mode == DlpMode::Monitor {
+                let action = if mode == DlpMode::Monitor {
                     DlpAction::Tag
                 } else {
                     rule.action
                 };
-                if action_rank(action) > action_rank(field_action) {
-                    field_action = action;
-                }
+                field_action = merge_action(field_action, action);
             }
         }
-        if action_rank(field_action) > action_rank(*overall) {
-            *overall = field_action;
-        }
+        outcome.action = merge_action(outcome.action, field_action);
 
-        if self.mode == DlpMode::Enforce && field_action == DlpAction::Redact {
+        if mode == DlpMode::Enforce && field_action == DlpAction::Redact {
             let mut spans: Vec<(usize, usize, usize)> = hits
                 .iter()
                 .filter(|hit| policy.rules[hit.rule].action == DlpAction::Redact)
@@ -556,15 +855,20 @@ impl DlpEngine {
                     continue;
                 }
                 out.push_str(&text[cursor..start]);
-                out.push_str("[REDACTED:");
-                out.push_str(&policy.rules[rule_index].name);
-                out.push(']');
+                let rule = &policy.rules[rule_index];
+                if let Some(redactor) = redactor.as_deref_mut() {
+                    out.push_str(&redactor(field, &rule.name, &text[start..end])?);
+                } else {
+                    out.push_str("[REDACTED:");
+                    out.push_str(rule.qualified.as_deref().unwrap_or(&rule.name));
+                    out.push(']');
+                }
                 cursor = end;
             }
             out.push_str(&text[cursor..]);
             if out != *text {
                 *text = out;
-                *changed = true;
+                outcome.changed = true;
             }
         }
 
@@ -577,6 +881,25 @@ fn is_zero_width(character: char) -> bool {
         character,
         '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{2060}'
     )
+}
+
+fn match_spans<'a>(
+    rule: &'a CompiledRule,
+    text: &'a str,
+) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+    let regex = rule.regex.iter().flat_map(move |regex| {
+        regex
+            .find_iter(text)
+            .filter(move |matched| validated_match(rule, matched.as_str()))
+            .map(|matched| matched.range())
+    });
+    let entities = rule
+        .regex
+        .is_none()
+        .then(|| entities::find(text, &rule.name))
+        .into_iter()
+        .flatten();
+    regex.chain(entities)
 }
 
 fn validated_match(rule: &CompiledRule, matched: &str) -> bool {
@@ -921,8 +1244,48 @@ mod tests {
             max_scan_bytes: 1_048_576,
             include_spans: false,
             policies: policies.into_iter().collect(),
-            sentiel: Default::default(),
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn action_merge_is_associative_and_commutative() {
+        let actions = [
+            DlpAction::Allow,
+            DlpAction::Tag,
+            DlpAction::Redact,
+            DlpAction::Block,
+        ];
+        for a in actions {
+            for b in actions {
+                assert_eq!(merge_action(a, b), merge_action(b, a));
+                for c in actions {
+                    assert_eq!(
+                        merge_action(merge_action(a, b), c),
+                        merge_action(a, merge_action(b, c))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_destination_routes_are_rejected() {
+        let config = serde_json::from_value(json!({
+            "mode":"off", "default_policy":"standard", "policies":{"standard":{
+                "mode":"enforce", "rules":["email"], "route":[
+                    {"direction":"both", "destinations":["external"]},
+                    {"direction":"output"}
+                ]
+            }}
+        }))
+        .unwrap();
+        assert!(
+            DlpEngine::compile(&config)
+                .err()
+                .unwrap()
+                .contains("overlapping routes")
+        );
     }
 
     #[test]

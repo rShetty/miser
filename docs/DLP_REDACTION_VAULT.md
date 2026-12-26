@@ -1,65 +1,72 @@
-# DLP redaction vault and restore (design decision)
+# DLP redaction vault and restore
 
-Status: design only; not enabled in the current gateway.
+DLP normally replaces matched text with `[REDACTED:<rule>]` irreversibly.
+Keep that default unless a trusted caller needs an original value in a tool
+argument returned by the model. The gateway does not dispatch tools.
 
-## Problem
+## Enable restoration for a trusted API key
 
-DLP replaces matched spans with `[REDACTED:<rule>]`. That is correct for
-prompts and final answers, but agentic tool calls sometimes need the original
-value after the model has decided what to do with it (for example, an email
-address passed to a send tool). Irreversible redaction breaks those loops.
+Attach a restore table to an enforcing DLP policy with input redaction rules:
 
-Restoring values naively would turn the DLP layer into a secret store and risk
-leaking raw values through caches, logs, retries, and cross-request reuse.
+```toml
+[dlp.policies.standard.restore]
+trusted_key_ids = ["internal-automation"]
+fields = ["/choices/0/message/tool_calls/0/function/arguments/address"]
+ttl_ms = 300000
+capacity = 32
+```
 
-## Threat model and invariants
+`trusted_key_ids` lists authenticated gateway key **IDs**, not bearer tokens.
+The calling key must also resolve to the policy containing this table. Other
+callers continue to get irreversible input redaction. Use a dedicated key for
+callers that need restoration; never allowlist an anonymous or public caller.
 
-1. Raw matched values never enter logs, metrics, errors, cache entries,
-   Sentiel events, or admin responses.
-2. A vault entry is scoped to one authenticated request/response exchange and
-   one policy generation. It is never shared between tenants or reused after
-   the exchange ends.
-3. Restore is opt-in per policy and only on explicitly marked tool-call
-   arguments or response fields. Restoring ordinary message content is not
-   supported in v1 of the vault.
-4. Only the gateway process holds raw values in memory. There is no persistent
-   vault in the initial design.
-5. A missing, expired, or mismatched placeholder fails closed (the tool call is
-   rejected); it never forwards a placeholder or the wrong value.
+`fields` is a list of exact JSON Pointers. In a standard completion, start with
+`/choices/<index>/message/tool_calls/<index>/function/arguments`; legacy
+`/choices/<index>/message/function_call/arguments` is also accepted. To select a
+nested argument, append its property name or array index. For example, a
+selector ending in `/arguments/recipients/0/address` selects the first
+recipient's address. Escape `~` as `~0` and `/` as `~1` in property names. There
+are no wildcard selectors. Selectors name argument fields, not tool names:
+the trusted caller must independently verify the tool name and authorize any
+action it takes.
 
-## Proposed flow
+`ttl_ms` is the exchange lifetime in milliseconds (default `300000`, five
+minutes), and `capacity` is the maximum number of redacted spans retained per
+exchange (default `32`). Both are positive. The gateway's input scan limit
+also bounds the total matched text that can be retained. Use non-streaming
+requests for restoration.
 
-1. On input scan, for redact matches under a policy with `restore = true`, the
-   engine assigns an opaque per-exchange token `MZ_VAULT_<id>` rather than the
-   user-visible `[REDACTED:rule]` placeholder, and stores
-   `token -> (original bytes, rule, field path)` in an in-memory map owned by
-   the request context.
-2. The upstream model sees only opaque tokens. The model may echo a token in a
-   tool call argument.
-3. Before dispatching a tool-call response (or before returning to a trusted
-   internal caller when `restore_field` matches), the gateway replaces only
-   tokens present in the current exchange vault. Unknown tokens are left as-is
-   and can trigger a fail-closed rejection if the policy requires restore.
-4. The vault is dropped when the exchange finishes or after `vault_ttl_ms`
-   (default 5 minutes), whichever comes first. A bounded capacity per exchange
-   prevents memory amplification.
+## What the gateway returns
 
-## What is intentionally not built
+For a trusted request, each input span to be redacted gets a random opaque
+`MZ_VAULT_…` token instead of the original matched text. Restoring a value
+requires the model to return that complete token as a string value at one of
+the configured pointers. Canonical JSON-string arguments are decoded first;
+structured object and array arguments are supported as well. The gateway does
+not restore tokens embedded in larger strings, used as JSON keys, or placed in
+message content, reasoning, tool names, or other response fields.
 
-- Persisted or cross-request vaults; these recreate the secret-storage problem
-  DLP is meant to avoid.
-- Restoring values into cached responses; cache entries remain sanitized.
-- Restoring values into Sentiel events or logs.
+The gateway scans the model response before restoration and does not override
+an output policy decision. An unknown, expired, duplicated, misplaced, or
+otherwise invalid token fails the exchange without delivering the provider
+response or partially restoring any values. A capacity failure rejects the
+request instead of forwarding a partial redaction. A valid token can be used
+only once and only in the exchange that issued it. A response need not return
+all of its issued tokens.
 
-## Acceptance criteria for implementation
+## Data lifetime and isolation
 
-- A request with `restore = true` gets opaque tokens, a tool call containing a
-  valid token restores exactly once, and a second exchange cannot restore the
-  same token.
-- Raw values are absent from logs, cache, metrics, errors, and Sentiel events
-  in tests with restore enabled.
-- Expired or unknown tokens fail closed and are never forwarded as literal
-  placeholders.
-- Capacity and TTL tests prove memory is bounded and no vault state survives
-  an exchange.
-- Admin status reports whether vault support is enabled and the active TTL, never token values.
+The vault is private to the request and lives in gateway memory only. The
+original matched values are not sent upstream. Unused entries are discarded
+when the request finishes; expiration prevents further issuance or restoration
+and ends a pending vault-backed exchange. The gateway does not persist vault
+entries or put restored values in caches, judge calls, logs, metrics, Sentiel
+events, or admin responses. Configuration and administrative status may expose
+whether restoration is configured and its limits, but never the vault's tokens
+or values.
+
+The authenticated recipient is the only intended destination for a restored
+value. The caller must keep that value out of its own logs and must not submit
+a restored tool argument to a model as a substitute for applying a suitable DLP
+policy to the next request.

@@ -650,6 +650,46 @@ pub enum DlpDirection {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DlpDestination {
+    #[default]
+    External,
+    Internal,
+    Cache,
+    AdminSimulate,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct DlpRouteConfig {
+    pub direction: DlpDirection,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<DlpAction>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub destinations: Vec<DlpDestination>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DlpRestoreConfig {
+    pub ttl_ms: u64,
+    pub capacity: usize,
+    pub trusted_key_ids: Vec<String>,
+    pub fields: Vec<String>,
+}
+
+impl Default for DlpRestoreConfig {
+    fn default() -> Self {
+        Self {
+            ttl_ms: 300_000,
+            capacity: 32,
+            trusted_key_ids: Vec::new(),
+            fields: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum DlpAction {
     #[default]
@@ -728,6 +768,10 @@ pub struct DlpConfig {
     #[serde(default)]
     pub include_spans: bool,
     pub policies: BTreeMap<String, DlpPolicyConfig>,
+    /// Explicit destination class for the configured completion provider.
+    /// Unmarked providers, classifiers and judges are external.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_destination: Option<DlpDestination>,
     /// Optional asynchronous audit sink for DLP findings. Sentiel is the
     /// compliance store; findings are emitted as metadata only (rule names,
     /// counts, field paths), never raw matched values.
@@ -742,6 +786,7 @@ impl Default for DlpConfig {
             max_scan_bytes: default_dlp_max_scan_bytes(),
             include_spans: false,
             policies: BTreeMap::new(),
+            provider_destination: None,
             sentiel: DlpSentielConfig::default(),
         }
     }
@@ -804,12 +849,55 @@ impl Default for DlpSentielConfig {
 pub struct DlpPolicyConfig {
     pub direction: DlpDirection,
     pub on_match: DlpAction,
+    #[serde(deserialize_with = "deserialize_dlp_rules")]
     pub rules: BTreeMap<String, DlpRuleConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<DlpMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(rename = "route", skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<DlpRouteConfig>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shadow_policies: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qualify_redactions: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bounded_stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub experimental_pii: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore: Option<DlpRestoreConfig>,
     /// Full-match regexes for approved values, including the text of a match
     /// found by the zero-width normalization pass. No matches are implicitly
     /// allowlisted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowlist: Vec<String>,
+}
+
+fn deserialize_dlp_rules<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, DlpRuleConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Rules {
+        Named(BTreeMap<String, DlpRuleConfig>),
+        Names(Vec<String>),
+    }
+    match Rules::deserialize(deserializer)? {
+        Rules::Named(rules) => Ok(rules),
+        Rules::Names(names) => {
+            let mut rules = BTreeMap::new();
+            for name in names {
+                if rules.insert(name, DlpRuleConfig::default()).is_some() {
+                    return Err(serde::de::Error::custom("duplicate DLP rule name"));
+                }
+            }
+            Ok(rules)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -1710,6 +1798,26 @@ mod tests {
         for pair in ordered.windows(2) {
             assert!(pair[0].rank() < pair[1].rank(), "{pair:?}");
         }
+    }
+
+    #[test]
+    fn v2_rule_lists_and_v1_maps_keep_their_detection_configuration() {
+        let listed: DlpPolicyConfig =
+            serde_json::from_value(json!({"rules":["email", "ssn"]})).unwrap();
+        assert_eq!(
+            listed.rules.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["email", "ssn"]
+        );
+        assert!(listed.rules["email"].action.is_none());
+        let keyed: DlpPolicyConfig = serde_json::from_value(json!({
+            "rules":{"email":{"action":"block", "severity":"critical"}}
+        }))
+        .unwrap();
+        assert_eq!(keyed.rules["email"].action, Some(DlpAction::Block));
+        assert_eq!(keyed.rules["email"].severity, DlpSeverity::Critical);
+        assert!(
+            serde_json::from_value::<DlpPolicyConfig>(json!({"rules":["email","email"]})).is_err()
+        );
     }
 
     #[test]

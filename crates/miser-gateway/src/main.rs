@@ -2,6 +2,7 @@ mod auth;
 mod cache;
 mod catalog;
 mod dlp;
+mod dlp_approval;
 mod judge;
 mod metrics;
 #[cfg(test)]
@@ -22,15 +23,15 @@ use axum::{
     routing::{delete, get, patch, post},
 };
 use clap::Parser;
-use dlp::{DlpEventContext, DlpRuntime};
+use dlp::{DlpChangeError, DlpEventContext, DlpRuntime};
 use miser_classifier::{ClassifierBackend, create_classifier};
 use miser_dlp::{DlpEngine, DlpError, Outcome};
 use miser_policy::PolicyEngine;
 use miser_policy::quality::{QualityScore, deterministic_quality};
 use miser_provider::{Provider, ProviderConfig, safe_response_headers};
 use miser_types::{
-    ChatCompletionRequest, ComplexityTier, DlpConfig, DlpDirection, DlpMode, DlpPolicyConfig,
-    GatewayConfig,
+    ChatCompletionRequest, ComplexityTier, DlpConfig, DlpDestination, DlpDirection, DlpMode,
+    DlpPolicyConfig, GatewayConfig,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -200,8 +201,11 @@ async fn main() -> anyhow::Result<()> {
     // quality config has no key of its own, fall back to the classifier's
     // (env-resolved) key rather than silently disabling the judge.
     let metrics = Arc::new(metrics::Metrics::new()?);
+    let approval =
+        dlp_approval::DlpApprovalConfig::from_env(&admin_key).map_err(anyhow::Error::msg)?;
     let dlp = Arc::new(
-        DlpRuntime::new(config.dlp.clone(), Arc::clone(&metrics)).map_err(anyhow::Error::msg)?,
+        DlpRuntime::new_with_approval(config.dlp.clone(), Arc::clone(&metrics), approval)
+            .map_err(anyhow::Error::msg)?,
     );
     let quality_judge = config
         .quality
@@ -458,12 +462,13 @@ impl AppState {
         request: &ChatCompletionRequest,
         classification: &miser_types::ClassificationResult,
         payload: &[u8],
+        allow_remote_judge: bool,
     ) -> QualityScore {
         let body = serde_json::from_slice::<Value>(payload).unwrap_or(Value::Null);
         let message = &body["choices"][0]["message"];
         let content = message["content"].as_str().unwrap_or_default();
         // Tool-only or empty turns have no prose for the judge to score.
-        if !content.trim().is_empty() {
+        if allow_remote_judge && !content.trim().is_empty() {
             if let Some(judge) = &self.quality_judge {
                 if let Some(score) = judge.score(&judge::last_user_text(request), content).await {
                     return QualityScore {
@@ -565,6 +570,12 @@ fn dlp_error_response(error: DlpError) -> (StatusCode, Json<Value>) {
             }})),
         ),
         DlpError::MalformedStream => dlp_uninspectable_output(),
+        DlpError::RestoreFailed => (
+            StatusCode::FORBIDDEN,
+            Json(
+                json!({"error":{"code":"dlp_restore_failed", "message":"DLP restoration failed"}}),
+            ),
+        ),
     }
 }
 
@@ -598,6 +609,15 @@ fn record_dlp_outcome_metrics(state: &AppState, policy: &str, direction: &str, o
             .metrics
             .dlp_findings_total
             .inc_by(outcome.findings.len() as u64);
+    }
+    for shadow in &outcome.shadow {
+        for finding in &shadow.findings {
+            state
+                .metrics
+                .dlp_shadow_findings_total
+                .with_label_values(&[&finding.rule, &shadow.policy, direction])
+                .inc();
+        }
     }
     let action = outcome.action.as_str();
     for finding in &outcome.findings {
@@ -637,6 +657,43 @@ fn dlp_blocked_with(code: &'static str, message: &'static str) -> Response {
     response
 }
 
+async fn before_vault_expiry<T>(
+    deadline: Option<tokio::time::Instant>,
+    future: impl Future<Output = T>,
+) -> Result<T, (StatusCode, Json<Value>)> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, future)
+            .await
+            .map_err(|_| dlp_error_response(DlpError::RestoreFailed)),
+        None => Ok(future.await),
+    }
+}
+
+fn cacheable_dlp_payload(
+    engine: &DlpEngine,
+    policy: &str,
+    origin: DlpDestination,
+    payload: &bytes::Bytes,
+) -> Option<bytes::Bytes> {
+    if !engine.needs_cache_sanitization(policy, origin) {
+        return Some(payload.clone());
+    }
+    let mut value: Value = serde_json::from_slice(payload).ok()?;
+    if !value.is_object() {
+        return None;
+    }
+    let outcome = engine
+        .inspect_response_for(policy, DlpDestination::Cache, &mut value)
+        .ok()?;
+    if outcome.is_blocked() {
+        None
+    } else if outcome.changed {
+        serde_json::to_vec(&value).ok().map(bytes::Bytes::from)
+    } else {
+        Some(payload.clone())
+    }
+}
+
 struct DlpScan {
     payload: bytes::Bytes,
     blocked: bool,
@@ -645,12 +702,13 @@ struct DlpScan {
 fn scan_response_payload(
     state: &AppState,
     engine: &DlpEngine,
-    policy: &str,
+    destination: DlpDestination,
     payload: &bytes::Bytes,
     verdict: &mut DlpVerdict,
     ctx: &DlpEventContext,
 ) -> Result<DlpScan, (StatusCode, Json<Value>)> {
-    if !engine.is_enabled() || !engine.has_output_rules(policy) {
+    let policy = &ctx.policy;
+    if !engine.has_output_rules_for(policy, destination) {
         return Ok(DlpScan {
             payload: payload.clone(),
             blocked: false,
@@ -658,7 +716,7 @@ fn scan_response_payload(
     }
     let mut value = match serde_json::from_slice::<Value>(payload) {
         Ok(value) if value.is_object() => value,
-        _ if engine.mode() == DlpMode::Enforce => {
+        _ if engine.enforces_output_for(policy, destination) => {
             return Err(dlp_uninspectable_output());
         }
         _ => {
@@ -669,16 +727,17 @@ fn scan_response_payload(
         }
     };
     let outcome = engine
-        .inspect_response(policy, &mut value)
+        .inspect_response_for(policy, destination, &mut value)
         .map_err(dlp_error_response)?;
     let output_verdict = DlpVerdict::from_outcome(&outcome);
     *verdict = verdict.merge(output_verdict);
     record_dlp_outcome_metrics(state, policy, ctx.phase, &outcome);
-    if !outcome.is_clean() {
-        state
-            .dlp
-            .emit_findings(ctx, &outcome, output_verdict.as_str(), engine.mode());
-    }
+    state.dlp.emit_findings(
+        ctx,
+        &outcome,
+        output_verdict.as_str(),
+        engine.policy_mode(policy),
+    );
     if outcome.is_blocked() {
         return Ok(DlpScan {
             payload: bytes::Bytes::new(),
@@ -722,6 +781,20 @@ fn build_router(state: AppState) -> Router {
             Arc::clone(&state),
             require_dlp_admin,
         ));
+    let dlp_proposals = Router::new()
+        .route("/admin/dlp/proposals", post(propose_dlp))
+        .route("/admin/dlp/proposals/rollback", post(propose_dlp_rollback))
+        .route_layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_dlp_proposer,
+        ));
+    let dlp_approvals = Router::new()
+        .route("/admin/dlp/proposals/{id}", get(preview_dlp_proposal))
+        .route("/admin/dlp/proposals/{id}/approve", post(approve_dlp))
+        .route_layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_dlp_approver,
+        ));
     Router::new()
         .route("/health/live", get(live))
         .route("/health/ready", get(ready))
@@ -741,6 +814,8 @@ fn build_router(state: AppState) -> Router {
         .route("/admin/catalog", get(catalog_status))
         .route("/admin/catalog/refresh", post(refresh_catalog))
         .merge(dlp_admin)
+        .merge(dlp_proposals)
+        .merge(dlp_approvals)
         .with_state(state)
         .layer(CatchPanicLayer::new())
         .layer(TraceLayer::new_for_http())
@@ -910,25 +985,52 @@ async fn completions_inner(
     let stream_requested = request.stream.unwrap_or(false);
     let dlp_enabled = dlp_engine.is_enabled();
     let dlp_policy = resolve_dlp_policy(&dlp_engine, authenticated_key.as_ref());
+    let destination = dlp_engine.provider_destination();
+    let restore_config = dlp_engine.restore_config(&dlp_policy);
+    if restore_config.is_some() && stream_requested {
+        return Err(auth::json_error(
+            "DLP restoration requires a non-streaming request",
+            StatusCode::BAD_REQUEST,
+        ));
+    }
+    let trusted_restore = restore_config.is_some_and(|restore| {
+        authenticated_key
+            .as_ref()
+            .is_some_and(|key| restore.trusted_key_ids.contains(&key.id))
+    });
+    let vault_deadline = restore_config
+        .filter(|_| trusted_restore)
+        .map(|restore| tokio::time::Instant::now() + Duration::from_millis(restore.ttl_ms));
+    let mut vault = restore_config.map(miser_dlp::vault::RequestVault::new);
+    let cache_enabled = state.config.cache.enabled && vault.is_none();
     let cache_scope = dlp_enabled.then_some((dlp_policy.as_str(), dlp_generation));
     let dlp_key_id = authenticated_key.as_ref().map(|key| key.id.clone());
     let mut dlp_verdict = DlpVerdict::Clean;
     let input_dlp_ctx = DlpEventContext::input(&request_id, &dlp_policy, dlp_key_id.as_deref());
     if dlp_enabled {
         let mut value = serde_json::to_value(&request).map_err(internal)?;
-        let outcome = dlp_engine
-            .inspect_request(&dlp_policy, &mut value)
-            .map_err(dlp_error_response)?;
+        if vault.is_some() && miser_dlp::vault::contains_placeholder(&value) {
+            return Err(dlp_error_response(DlpError::RestoreFailed));
+        }
+        let outcome = if let Some(vault) = vault.as_mut().filter(|_| trusted_restore) {
+            dlp_engine.inspect_request_with(
+                &dlp_policy,
+                destination,
+                &mut value,
+                Some(&mut |field, rule, value| vault.tokenize(field, rule, value)),
+            )
+        } else {
+            dlp_engine.inspect_request_for(&dlp_policy, destination, &mut value)
+        }
+        .map_err(dlp_error_response)?;
         dlp_verdict = dlp_verdict.merge(DlpVerdict::from_outcome(&outcome));
         record_dlp_outcome_metrics(&state, &dlp_policy, "input", &outcome);
-        if !outcome.is_clean() {
-            state.dlp.emit_findings(
-                &input_dlp_ctx,
-                &outcome,
-                dlp_verdict.as_str(),
-                dlp_engine.mode(),
-            );
-        }
+        state.dlp.emit_findings(
+            &input_dlp_ctx,
+            &outcome,
+            dlp_verdict.as_str(),
+            dlp_engine.policy_mode(&dlp_policy),
+        );
         if outcome.is_blocked() {
             tracing::warn!(
                 request_id = %request_id,
@@ -964,11 +1066,7 @@ async fn completions_inner(
         .flatten();
     let session_floor = session_key.as_ref().and_then(|key| state.session.get(key));
     let mut body = serde_json::to_value(&request).map_err(internal)?;
-    let cache_key = state
-        .config
-        .cache
-        .enabled
-        .then(|| cache::scoped_request_hash(&body, cache_scope));
+    let cache_key = cache_enabled.then(|| cache::scoped_request_hash(&body, cache_scope));
     if let Some((cached_body, cached_status, cached_headers, cached_tier, cached_model)) =
         cache_key.and_then(|key| state.cache.get(key))
     {
@@ -991,7 +1089,7 @@ async fn completions_inner(
             let cache_scan = scan_response_payload(
                 &state,
                 &dlp_engine,
-                &dlp_policy,
+                DlpDestination::Cache,
                 &cached_body,
                 &mut dlp_verdict,
                 &cache_ctx,
@@ -1037,7 +1135,7 @@ async fn completions_inner(
     }
     // Only the final user text may vary. System messages, prior turns,
     // generation options, and the tenant and DLP scope must match exactly.
-    let semantic_request = (state.config.cache.enabled
+    let semantic_request = (cache_enabled
         && state.config.cache.semantic_enabled
         && request.response_format.is_none()
         && request.tools.as_ref().is_none_or(Vec::is_empty)
@@ -1060,7 +1158,11 @@ async fn completions_inner(
                 cached_tier_permitted(authenticated_key.as_ref(), &hit.tier, session_floor)
             })
         {
-            let validated = match state.quality_judge.as_ref() {
+            let validated = match state
+                .quality_judge
+                .as_ref()
+                .filter(|_| destination == DlpDestination::External)
+            {
                 Some(judge) => judge.equivalent(prompt, &hit.prompt_text).await == Some(true),
                 None => {
                     hit.similarity >= state.config.cache.similarity_threshold
@@ -1081,7 +1183,7 @@ async fn completions_inner(
                 let semantic_scan = scan_response_payload(
                     &state,
                     &dlp_engine,
-                    &dlp_policy,
+                    DlpDestination::Cache,
                     &hit.body,
                     &mut dlp_verdict,
                     &semantic_ctx,
@@ -1128,18 +1230,51 @@ async fn completions_inner(
     let semantic_store = semantic_request
         .map(|(prompt, partition, embedding)| (prompt.to_owned(), partition, embedding));
     state.metrics.cache_misses_total.inc();
-    let mut classification =
+    // The provider can be explicitly internal; a classifier with a network
+    // stage is not. Inspect its own outbound copy before any remote scoring.
+    let classifier_config = &state.config.classifier;
+    let classifier_copy = if destination == DlpDestination::Internal
+        && (classifier_config.mode != miser_types::ClassifierMode::Heuristic
+            || classifier_config.cascade.enabled)
+        && dlp_engine.has_rules_for(&dlp_policy, DlpDirection::Input, DlpDestination::External)
+    {
+        let mut value = serde_json::to_value(&request).map_err(internal)?;
+        let outcome = dlp_engine
+            .inspect_request_for(&dlp_policy, DlpDestination::External, &mut value)
+            .map_err(dlp_error_response)?;
+        let verdict = DlpVerdict::from_outcome(&outcome);
+        record_dlp_outcome_metrics(&state, &dlp_policy, "input", &outcome);
+        state.dlp.emit_findings(
+            &input_dlp_ctx,
+            &outcome,
+            verdict.as_str(),
+            dlp_engine.policy_mode(&dlp_policy),
+        );
+        if outcome.is_blocked() {
+            return Ok(dlp_blocked_response());
+        }
+        dlp_verdict = dlp_verdict.merge(verdict);
+        outcome
+            .changed
+            .then(|| serde_json::from_value(value).map_err(internal))
+            .transpose()?
+    } else {
+        None
+    };
+    let mut classification = before_vault_expiry(
+        vault_deadline,
         state
             .classifier
-            .classify(&request)
-            .await
-            .map_err(|error| match error {
-                miser_classifier::ClassifierError::SecurityRefused { .. } => auth::json_error(
-                    "request declined by classifier policy",
-                    StatusCode::FORBIDDEN,
-                ),
-                error => internal(error),
-            })?;
+            .classify(classifier_copy.as_ref().unwrap_or(&request)),
+    )
+    .await?
+    .map_err(|error| match error {
+        miser_classifier::ClassifierError::SecurityRefused { .. } => auth::json_error(
+            "request declined by classifier policy",
+            StatusCode::FORBIDDEN,
+        ),
+        error => internal(error),
+    })?;
     if let Some(session_tier) = session_floor {
         if session_tier > classification.tier {
             classification.tier = session_tier;
@@ -1187,20 +1322,24 @@ async fn completions_inner(
     }
     let estimated_tokens = apply_route(&mut body, &request, &route);
     let key = authenticated_key.as_ref();
-    let (upstream, reservation) = state
-        .forward_completion(body, effective_tier, &route.model, key, estimated_tokens)
-        .await?;
-    let buffer_limit = (dlp_enabled && dlp_engine.has_output_rules(&dlp_policy)).then(|| {
-        // SSE framing and JSON escaping add overhead beyond scanned field bytes.
-        dlp_engine.max_scan_bytes().saturating_mul(8).max(64 * 1024)
-    });
+    let (upstream, reservation) = before_vault_expiry(
+        vault_deadline,
+        state.forward_completion(body, effective_tier, &route.model, key, estimated_tokens),
+    )
+    .await??;
+    let wire_limit = dlp_engine.max_scan_bytes().saturating_mul(8).max(64 * 1024);
+    let buffer_limit = (vault.is_some()
+        || dlp_engine.has_primary_output_for(&dlp_policy, destination))
+    .then_some(wire_limit);
     let selected_route = route.clone();
     if !stream_requested && upstream.status().is_success() {
         let mut settled_status = upstream.status();
         let mut settled_headers = safe_response_headers(upstream.headers());
-        let payload = state
-            .read_completion(upstream, effective_tier, &route.model, buffer_limit)
-            .await?;
+        let payload = before_vault_expiry(
+            vault_deadline,
+            state.read_completion(upstream, effective_tier, &route.model, buffer_limit),
+        )
+        .await??;
         let mut settled_usage = usage_from_json(&payload).unwrap_or((0, estimated_tokens));
         state.settle_budget(key, reservation, token_total(settled_usage));
         let initial_tier = format_tier(effective_tier);
@@ -1215,7 +1354,7 @@ async fn completions_inner(
         let first_scan = scan_response_payload(
             &state,
             &dlp_engine,
-            &dlp_policy,
+            destination,
             &payload,
             &mut dlp_verdict,
             &output_dlp_ctx,
@@ -1245,9 +1384,11 @@ async fn completions_inner(
         let mut selected_route = selected_route;
         let mut effective_tier = effective_tier;
         let mut escalated = false;
-        if state.config.quality.enabled {
+        if state.config.quality.enabled && vault.is_none() {
+            // Internal completion text must not be forwarded to a remote judge.
+            let allow_remote_judge = destination == DlpDestination::External;
             let check = state
-                .score_completion(&request, &classification, &payload)
+                .score_completion(&request, &classification, &payload, allow_remote_judge)
                 .await;
             if !check.passed && state.config.quality.escalate_on_failure {
                 if let Some(escalated_tier) = state.policy.escalated_tier(&request, &classification)
@@ -1295,7 +1436,7 @@ async fn completions_inner(
                                         if let Ok(scan) = scan_response_payload(
                                             &state,
                                             &dlp_engine,
-                                            &dlp_policy,
+                                            destination,
                                             &retried,
                                             &mut retry_verdict,
                                             &output_dlp_ctx,
@@ -1306,6 +1447,7 @@ async fn completions_inner(
                                                         &request,
                                                         &classification,
                                                         &scan.payload,
+                                                        allow_remote_judge,
                                                     )
                                                     .await
                                                     .score
@@ -1361,10 +1503,15 @@ async fn completions_inner(
         // response, i.e. the escalated tier if the quality gate fired, so a
         // later hit is gated against the tier it is really being credited to.
         let served_tier = format_tier(effective_tier);
-        if let Some(cache_key) = cache_key {
+        let cache_payload = if cache_key.is_some() || semantic_store.is_some() {
+            cacheable_dlp_payload(&dlp_engine, &dlp_policy, destination, &payload)
+        } else {
+            None
+        };
+        if let (Some(cache_key), Some(cached)) = (cache_key, cache_payload.as_ref()) {
             state.cache.store(
                 cache_key,
-                payload.clone(),
+                cached.clone(),
                 settled_status,
                 settled_headers.clone(),
                 served_tier.clone(),
@@ -1380,8 +1527,10 @@ async fn completions_inner(
         // a plain, tool-free turn, and the client would act on a `tool_calls`
         // entry for tools it never declared. A response that cannot be served
         // to anything is not worth caching.
-        if let Some((prompt_text, tenant, embedding)) = semantic_store {
-            let cacheable = serde_json::from_slice::<Value>(&payload)
+        if let (Some((prompt_text, tenant, embedding)), Some(cached)) =
+            (semantic_store, cache_payload)
+        {
+            let cacheable = serde_json::from_slice::<Value>(&cached)
                 .ok()
                 .is_some_and(|body| {
                     body["choices"].as_array().is_some_and(|choices| {
@@ -1398,7 +1547,7 @@ async fn completions_inner(
                     embedding,
                     semantic_cache::StoredResponse {
                         prompt_text,
-                        body: payload.clone(),
+                        body: cached,
                         status: settled_status,
                         headers: settled_headers.clone(),
                         tier: served_tier,
@@ -1407,6 +1556,16 @@ async fn completions_inner(
                     },
                 );
             }
+        }
+        if let Some(mut vault) = vault {
+            let mut value: Value = serde_json::from_slice(&payload)
+                .map_err(|_| dlp_error_response(DlpError::RestoreFailed))?;
+            vault
+                .restore_response(&mut value, trusted_restore)
+                .map_err(dlp_error_response)?;
+            // Always serialize the parsed object: discarded duplicate keys in
+            // provider bytes must not be replayed. This payload is never cached.
+            payload = bytes::Bytes::from(serde_json::to_vec(&value).map_err(internal)?);
         }
         let mut response = Response::builder().status(settled_status);
         for (name, value) in &settled_headers {
@@ -1444,19 +1603,29 @@ async fn completions_inner(
             .body(axum::body::Body::from(payload))
             .map_err(internal);
     }
-    // Output DLP on a streaming request must see the whole logical response
-    // before releasing bytes: a secret can be split across arbitrary SSE
-    // delta chunks, and a block cannot retract bytes already on the wire.
-    // Buffer the upstream stream, scan the reassembled fields, then replay
-    // sanitized SSE frames (or return 403 before any headers are sent).
-    if stream_requested && upstream.status().is_success() && buffer_limit.is_some() {
-        let status = upstream.status();
-        let safe_headers = safe_response_headers(upstream.headers());
-        let content_type = safe_headers
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_string();
+    let status = upstream.status();
+    let safe_headers = safe_response_headers(upstream.headers());
+    let content_type = safe_headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let bounded = if stream_requested
+        && status.is_success()
+        && miser_dlp::stream::is_sse_content_type(&content_type)
+    {
+        miser_dlp::stream::BoundedSse::new(
+            Arc::clone(&dlp_engine),
+            &dlp_policy,
+            destination,
+            wire_limit,
+        )
+    } else {
+        None
+    };
+    // Blocking or otherwise unbounded output policies keep the pre-header
+    // verdict guarantee. Only a proven bounded scan can release earlier.
+    if stream_requested && status.is_success() && buffer_limit.is_some() && bounded.is_none() {
         let payload = state
             .read_completion(upstream, effective_tier, &route.model, buffer_limit)
             .await?;
@@ -1484,19 +1653,24 @@ async fn completions_inner(
             Some(&route.model),
             Some(&tier_name),
         );
-        let scan =
-            miser_dlp::stream::scan_output_body(&dlp_engine, &dlp_policy, &content_type, &payload)
-                .map_err(dlp_error_response)?;
+        let scan = miser_dlp::stream::scan_output_body_for(
+            &dlp_engine,
+            &dlp_policy,
+            destination,
+            &content_type,
+            &payload,
+        )
+        .map_err(dlp_error_response)?;
         let output_verdict = DlpVerdict::from_outcome(&scan.outcome);
         dlp_verdict = dlp_verdict.merge(output_verdict);
         record_dlp_outcome_metrics(&state, &dlp_policy, "output", &scan.outcome);
+        state.dlp.emit_findings(
+            &output_ctx,
+            &scan.outcome,
+            output_verdict.as_str(),
+            dlp_engine.policy_mode(&dlp_policy),
+        );
         if !scan.outcome.is_clean() {
-            state.dlp.emit_findings(
-                &output_ctx,
-                &scan.outcome,
-                output_verdict.as_str(),
-                dlp_engine.mode(),
-            );
             tracing::warn!(
                 request_id = %request_id,
                 policy = %dlp_policy,
@@ -1544,18 +1718,55 @@ async fn completions_inner(
             .body(axum::body::Body::from(body))
             .map_err(internal);
     }
-    let status = upstream.status();
-    let safe_headers = safe_response_headers(upstream.headers());
+    let streamed_dlp = bounded.is_some();
     let body = if status.is_success() {
-        let content_type = safe_headers
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_owned();
+        let shadow_only = stream_requested
+            && !streamed_dlp
+            && dlp_engine.has_output_rules_for(&dlp_policy, destination);
+        let scan_context = (streamed_dlp || shadow_only).then(|| {
+            DlpEventContext::output(
+                &request_id,
+                &dlp_policy,
+                dlp_key_id.as_deref(),
+                Some(&selected_route.model),
+                Some(&format_tier(effective_tier)),
+            )
+        });
+        let observer = shadow_only.then(|| {
+            (
+                Arc::clone(&dlp_engine),
+                scan_context.clone().expect("shadow context"),
+            )
+        });
+        let bounded_audit = if streamed_dlp {
+            scan_context.map(|ctx| (Arc::clone(&state), ctx))
+        } else {
+            None
+        };
+        let mode = dlp_engine.policy_mode(&dlp_policy);
         let state = Arc::clone(&state);
         let model = selected_route.model.clone();
         let request_id = request_id.clone();
-        let finalizer = move |body: &[u8], end| {
+        let finalizer = move |body: &[u8], end, truncated| {
+            if matches!(end, StreamEnd::Complete) && !truncated {
+                if let Some((engine, ctx)) = &observer {
+                    if let Ok(scan) = miser_dlp::stream::scan_output_body_for(
+                        engine,
+                        &ctx.policy,
+                        destination,
+                        &content_type,
+                        body,
+                    ) {
+                        record_dlp_outcome_metrics(&state, &ctx.policy, ctx.phase, &scan.outcome);
+                        state.dlp.emit_findings(
+                            ctx,
+                            &scan.outcome,
+                            DlpVerdict::from_outcome(&scan.outcome).as_str(),
+                            mode,
+                        );
+                    }
+                }
+            }
             match end {
                 StreamEnd::Complete => {
                     state.report_upstream_outcome(effective_tier, &model, Some(status))
@@ -1582,7 +1793,29 @@ async fn completions_inner(
                 &request_id,
             );
         };
-        axum::body::Body::from_stream(MeteredStream::new(upstream.bytes_stream(), finalizer))
+        let metered = MeteredStream::new(
+            upstream.bytes_stream(),
+            if shadow_only {
+                wire_limit
+            } else {
+                USAGE_TAIL_BYTES
+            },
+            finalizer,
+        );
+        if let Some(scanner) = bounded {
+            let (audit_state, ctx) = bounded_audit.expect("bounded scan context");
+            axum::body::Body::from_stream(bounded_output_stream(metered, scanner, move |outcome| {
+                record_dlp_outcome_metrics(&audit_state, &ctx.policy, ctx.phase, &outcome);
+                audit_state.dlp.emit_findings(
+                    &ctx,
+                    &outcome,
+                    DlpVerdict::from_outcome(&outcome).as_str(),
+                    mode,
+                );
+            }))
+        } else {
+            axum::body::Body::from_stream(metered)
+        }
     } else {
         // HTTP rejections do not spend generation tokens.
         record_usage(
@@ -1598,6 +1831,13 @@ async fn completions_inner(
             status.as_u16(),
             &request_id,
         );
+        if vault.is_some() {
+            return Ok((
+                status,
+                Json(json!({"error":{"message":"upstream rejected the request"}})),
+            )
+                .into_response());
+        }
         axum::body::Body::from_stream(upstream.bytes_stream())
     };
     let mut response = Response::builder().status(status);
@@ -1626,7 +1866,9 @@ async fn completions_inner(
             "x-miser-confidence",
             HeaderValue::from_str(&classification.confidence.to_string()).unwrap(),
         );
-    if dlp_enabled {
+    if streamed_dlp {
+        response = response.header("x-miser-dlp", "pending");
+    } else if dlp_enabled {
         response = response.header("x-miser-dlp", dlp_verdict.as_str());
     }
     response.body(body).map_err(internal)
@@ -1839,6 +2081,8 @@ fn usage_from_sse(body: &[u8]) -> Option<(u64, u64)> {
 struct MeteredStream<S> {
     inner: S,
     tail: Vec<u8>,
+    limit: usize,
+    truncated: bool,
     finalize: Option<StreamFinalizer>,
 }
 
@@ -1848,7 +2092,7 @@ enum StreamEnd {
     ClientDropped,
 }
 
-type StreamFinalizer = Box<dyn FnOnce(&[u8], StreamEnd) + Send>;
+type StreamFinalizer = Box<dyn FnOnce(&[u8], StreamEnd, bool) + Send>;
 
 /// Bytes of relayed body kept for usage extraction. An SSE frame carrying a
 /// `usage` block is well under a kilobyte, so this is generous while staying
@@ -1856,17 +2100,23 @@ type StreamFinalizer = Box<dyn FnOnce(&[u8], StreamEnd) + Send>;
 const USAGE_TAIL_BYTES: usize = 8 * 1024;
 
 impl<S> MeteredStream<S> {
-    fn new(inner: S, finalize: impl FnOnce(&[u8], StreamEnd) + Send + 'static) -> Self {
+    fn new(
+        inner: S,
+        limit: usize,
+        finalize: impl FnOnce(&[u8], StreamEnd, bool) + Send + 'static,
+    ) -> Self {
         Self {
             inner,
             tail: Vec::new(),
+            limit,
+            truncated: false,
             finalize: Some(Box::new(finalize)),
         }
     }
 
     fn finish(&mut self, end: StreamEnd) {
         if let Some(finalize) = self.finalize.take() {
-            finalize(&self.tail, end);
+            finalize(&self.tail, end, self.truncated);
         }
     }
 }
@@ -1893,10 +2143,10 @@ where
             std::task::Poll::Ready(Some(item)) => {
                 match &item {
                     Ok(bytes) => {
-                        let suffix = &bytes[bytes.len().saturating_sub(USAGE_TAIL_BYTES)..];
-                        let excess =
-                            (this.tail.len() + suffix.len()).saturating_sub(USAGE_TAIL_BYTES);
-                        this.tail.drain(..excess);
+                        let excess = (this.tail.len() + bytes.len()).saturating_sub(this.limit);
+                        this.truncated |= excess != 0;
+                        this.tail.drain(..excess.min(this.tail.len()));
+                        let suffix = &bytes[bytes.len().saturating_sub(this.limit)..];
                         this.tail.extend_from_slice(suffix);
                     }
                     Err(_) => this.finish(StreamEnd::UpstreamError),
@@ -1910,6 +2160,42 @@ where
             std::task::Poll::Pending => std::task::Poll::Pending,
         }
     }
+}
+
+fn bounded_output_stream(
+    input: impl futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
+    scanner: miser_dlp::stream::BoundedSse,
+    audit: impl FnOnce(Outcome) + Send + 'static,
+) -> impl futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> {
+    use futures_util::StreamExt as _;
+    futures_util::stream::unfold(
+        Some((Box::pin(input), scanner, audit)),
+        |state| async move {
+            let (mut input, mut scanner, audit) = state?;
+            loop {
+                match input.next().await {
+                    Some(Ok(chunk)) => match scanner.push(&chunk) {
+                        Ok(body) if body.is_empty() => continue,
+                        Ok(body) => return Some((Ok(body), Some((input, scanner, audit)))),
+                        Err(error) => return Some((Err(std::io::Error::other(error)), None)),
+                    },
+                    Some(Err(_)) => {
+                        return Some((
+                            Err(std::io::Error::other("upstream stream ended unexpectedly")),
+                            None,
+                        ));
+                    }
+                    None => match scanner.finish() {
+                        Ok(scan) => {
+                            audit(scan.outcome);
+                            return (!scan.body.is_empty()).then_some((Ok(scan.body), None));
+                        }
+                        Err(error) => return Some((Err(std::io::Error::other(error)), None)),
+                    },
+                }
+            }
+        },
+    )
 }
 
 /// Parse a reporting window query value ("24h" | "7d" | "30d" | "all")
@@ -1957,6 +2243,204 @@ async fn require_dlp_admin(
     }
 }
 
+fn dlp_change_error(error: DlpChangeError) -> (StatusCode, Json<Value>) {
+    let (message, status) = match error {
+        DlpChangeError::Invalid(message) => (message, StatusCode::BAD_REQUEST),
+        DlpChangeError::KeyPolicyConflict(message) => (message, StatusCode::CONFLICT),
+        DlpChangeError::ApprovalRequired => (
+            "DLP change requires a proposal and separate approval".into(),
+            StatusCode::CONFLICT,
+        ),
+        DlpChangeError::ApprovalDisabled | DlpChangeError::PendingNotFound => {
+            ("DLP proposal not found".into(), StatusCode::NOT_FOUND)
+        }
+        DlpChangeError::Unauthorized => (
+            "DLP role credential required".into(),
+            StatusCode::UNAUTHORIZED,
+        ),
+        DlpChangeError::PendingFull => (
+            "too many pending DLP proposals".into(),
+            StatusCode::TOO_MANY_REQUESTS,
+        ),
+        DlpChangeError::StaleGeneration | DlpChangeError::CandidateMismatch => (
+            "DLP proposal no longer matches; submit a new proposal".into(),
+            StatusCode::CONFLICT,
+        ),
+        DlpChangeError::Integrity => (
+            "DLP generation signature verification failed".into(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    };
+    auth::json_error(&message, status)
+}
+
+fn dlp_role_bearer(headers: &axum::http::HeaderMap) -> &str {
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|header| header.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or_default()
+}
+
+async fn require_dlp_proposer(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    state
+        .dlp
+        .authorize_proposer(dlp_role_bearer(request.headers()))
+        .map_err(dlp_change_error)?;
+    Ok(next.run(request).await)
+}
+
+async fn require_dlp_approver(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    state
+        .dlp
+        .authorize_approver(dlp_role_bearer(request.headers()))
+        .map_err(dlp_change_error)?;
+    Ok(next.run(request).await)
+}
+
+fn propose_response(
+    state: &AppState,
+    proposal: Value,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let id = proposal["proposal_id"].as_str().expect("proposal id");
+    state
+        .audit
+        .append_outcome(
+            dlp_approval::PROPOSER_PRINCIPAL,
+            "propose_dlp",
+            id,
+            "pending",
+        )
+        .map_err(|_| {
+            auth::json_error(
+                "could not record DLP proposal",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            )
+        })?;
+    Ok(Json(proposal))
+}
+
+async fn propose_dlp(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(candidate): Json<DlpConfig>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _bindings = state.dlp_bindings.read().unwrap_or_else(|e| e.into_inner());
+    let proposal = state
+        .dlp
+        .propose_change(
+            dlp_role_bearer(&headers),
+            |config| {
+                *config = candidate;
+                Ok(())
+            },
+            |candidate| key_policy_conflict(&state, candidate),
+        )
+        .map_err(dlp_change_error)?;
+    propose_response(&state, proposal)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposedDlpRollback {
+    generation: Option<u64>,
+}
+
+async fn propose_dlp_rollback(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<ProposedDlpRollback>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _bindings = state.dlp_bindings.read().unwrap_or_else(|e| e.into_inner());
+    let proposal = state
+        .dlp
+        .propose_rollback(dlp_role_bearer(&headers), body.generation, |candidate| {
+            key_policy_conflict(&state, candidate)
+        })
+        .map_err(dlp_change_error)?;
+    propose_response(&state, proposal)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposedDlpApproval {
+    candidate_hash: String,
+}
+
+async fn preview_dlp_proposal(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    let id = Uuid::parse_str(&id).map_err(|_| dlp_change_error(DlpChangeError::PendingNotFound))?;
+    let preview = state
+        .dlp
+        .preview(dlp_role_bearer(&headers), id)
+        .map_err(dlp_change_error)?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(preview),
+    )
+        .into_response())
+}
+
+async fn approve_dlp(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<ProposedDlpApproval>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let id = Uuid::parse_str(&id).map_err(|_| dlp_change_error(DlpChangeError::PendingNotFound))?;
+    if body.candidate_hash.len() != 64
+        || !body.candidate_hash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(auth::json_error(
+            "candidate_hash must be a SHA-256 hex digest",
+            StatusCode::BAD_REQUEST,
+        ));
+    }
+    let _bindings = state
+        .dlp_bindings
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    let actor = dlp_approval::APPROVER_PRINCIPAL;
+    let target = id.to_string();
+    state
+        .audit
+        .append_outcome(actor, "approve_dlp", &target, "requested")
+        .map_err(|_| {
+            auth::json_error(
+                "could not record DLP approval",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            )
+        })?;
+    let mut status = state
+        .dlp
+        .approve(
+            dlp_role_bearer(&headers),
+            id,
+            &body.candidate_hash,
+            |candidate| key_policy_conflict(&state, candidate),
+        )
+        .map_err(dlp_change_error)?;
+    state.metrics.dlp_policy_reloads_total.inc();
+    status["audit_recorded"] = Value::Bool(
+        state
+            .audit
+            .append_outcome(actor, "approve_dlp", &target, "success")
+            .is_ok(),
+    );
+    Ok(Json(status))
+}
+
 fn dlp_change_response(
     state: &AppState,
     headers: &axum::http::HeaderMap,
@@ -1980,7 +2464,9 @@ fn dlp_change_response(
 }
 
 fn key_policy_conflict(state: &AppState, config: &DlpConfig) -> Option<String> {
-    let keys = state.auth.list_keys().ok()?;
+    let Ok(keys) = state.auth.list_keys() else {
+        return Some("could not verify existing API key policy bindings".into());
+    };
     for key in keys {
         if let Some(policy) = key
             .dlp_policy
@@ -2044,10 +2530,10 @@ async fn replace_dlp(
     let status = state
         .dlp
         .update_engine(|current| {
-            *current = config.clone();
+            *current = config;
             Ok(())
         })
-        .map_err(|message| auth::json_error(&message, StatusCode::BAD_REQUEST))?;
+        .map_err(dlp_change_error)?;
     Ok(dlp_change_response(
         &state,
         &headers,
@@ -2069,7 +2555,14 @@ async fn patch_dlp(
         ));
     };
     for key in object.keys() {
-        if !["mode", "default_policy", "max_scan_bytes"].contains(&key.as_str()) {
+        if ![
+            "mode",
+            "default_policy",
+            "max_scan_bytes",
+            "provider_destination",
+        ]
+        .contains(&key.as_str())
+        {
             return Err(auth::json_error(
                 &format!("unknown or unsupported DLP field '{key}'"),
                 StatusCode::BAD_REQUEST,
@@ -2079,6 +2572,8 @@ async fn patch_dlp(
     let mode = required_patch::<DlpMode>(&body, "mode")?;
     let default_policy = required_patch::<String>(&body, "default_policy")?;
     let max_scan_bytes = required_patch::<usize>(&body, "max_scan_bytes")?;
+    let provider_destination = patch_field::<DlpDestination>(&body, "provider_destination")
+        .map_err(|message| auth::json_error(&message, StatusCode::BAD_REQUEST))?;
     let _bindings = state
         .dlp_bindings
         .write()
@@ -2098,9 +2593,12 @@ async fn patch_dlp(
                 }
                 current.max_scan_bytes = max_scan_bytes;
             }
+            if let Some(destination) = provider_destination {
+                current.provider_destination = destination;
+            }
             Ok(())
         })
-        .map_err(|message| auth::json_error(&message, StatusCode::BAD_REQUEST))?;
+        .map_err(dlp_change_error)?;
     Ok(dlp_change_response(
         &state,
         &headers,
@@ -2147,7 +2645,7 @@ async fn put_dlp_policy(
             current.policies.insert(name.clone(), policy_for_update);
             Ok(())
         })
-        .map_err(|message| auth::json_error(&message, StatusCode::BAD_REQUEST))?;
+        .map_err(dlp_change_error)?;
     Ok(dlp_change_response(
         &state,
         &headers,
@@ -2195,7 +2693,7 @@ async fn delete_dlp_policy(
             current.policies.remove(&name);
             Ok(())
         })
-        .map_err(|message| auth::json_error(&message, StatusCode::BAD_REQUEST))?;
+        .map_err(dlp_change_error)?;
     Ok(dlp_change_response(
         &state,
         &headers,
@@ -2239,11 +2737,11 @@ async fn reload_dlp(
         .dlp
         .update_engine(|current| {
             let sentiel = current.sentiel.clone();
-            *current = candidate.clone();
+            *current = candidate;
             current.sentiel = sentiel;
             Ok(())
         })
-        .map_err(|message| auth::json_error(&message, StatusCode::BAD_REQUEST))?;
+        .map_err(dlp_change_error)?;
     Ok(dlp_change_response(
         &state,
         &headers,
@@ -2276,14 +2774,7 @@ async fn rollback_dlp(
         .rollback(generation, |candidate| {
             key_policy_conflict(&state, candidate)
         })
-        .map_err(|error| match error {
-            dlp::RollbackError::Invalid(message) => {
-                auth::json_error(&message, StatusCode::BAD_REQUEST)
-            }
-            dlp::RollbackError::KeyPolicyConflict(message) => {
-                auth::json_error(&message, StatusCode::CONFLICT)
-            }
-        })?;
+        .map_err(dlp_change_error)?;
     Ok(dlp_change_response(
         &state,
         &headers,
@@ -2334,7 +2825,13 @@ async fn simulate_dlp(
     let engine = state.dlp.snapshot();
     let mut sanitized = text.to_string();
     let outcome = engine
-        .inspect_text(policy, direction, "content", &mut sanitized)
+        .inspect_text_for(
+            policy,
+            direction,
+            DlpDestination::AdminSimulate,
+            "content",
+            &mut sanitized,
+        )
         .map_err(dlp_error_response)?;
     let findings: Vec<Value> = outcome
         .findings
@@ -2358,15 +2855,31 @@ async fn simulate_dlp(
     } else {
         Value::String(sanitized)
     };
-    Ok(Json(json!({
+    let mut response = json!({
         "policy": policy,
         "direction": direction_name,
-        "mode": engine.mode().as_str(),
+        "mode": engine.policy_mode(policy).as_str(),
         "action": outcome.action.as_str(),
         "changed": outcome.changed,
         "findings": findings,
         "text": text,
-    })))
+    });
+    if !outcome.shadow.is_empty() {
+        response["shadow"] = json!(
+            outcome
+                .shadow
+                .iter()
+                .map(|shadow| json!({
+                    "policy": shadow.policy,
+                    "enforced": false,
+                    "findings": shadow.findings.iter().map(|finding| json!({
+                        "rule": finding.rule, "field": finding.field, "count": finding.count
+                    })).collect::<Vec<_>>()
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
+    Ok(Json(response))
 }
 
 async fn create_key(
