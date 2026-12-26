@@ -432,7 +432,10 @@ impl DlpEngine {
             if let Some((stripped, index_map)) = strip_zero_width(text) {
                 for (index, rule) in policy.rules.iter().enumerate() {
                     for matched in rule.regex.find_iter(&stripped) {
-                        if !validated_match(rule, matched.as_str()) {
+                        let candidate = matched.as_str();
+                        if !validated_match(rule, candidate)
+                            || is_allowlisted(&policy.allowlist, candidate)
+                        {
                             continue;
                         }
                         let start = index_map[matched.start()];
@@ -480,13 +483,7 @@ impl DlpEngine {
         // Allowlisted matches are suppressed before counting, verdict and
         // redaction: an allowlist entry is a policy decision, not a tag.
         if !policy.allowlist.is_empty() {
-            hits.retain(|hit| {
-                let matched = &text[hit.start..hit.end];
-                !policy
-                    .allowlist
-                    .iter()
-                    .any(|allowed| full_match(allowed, matched))
-            });
+            hits.retain(|hit| !is_allowlisted(&policy.allowlist, &text[hit.start..hit.end]));
         }
 
         let mut counts = vec![0usize; policy.rules.len()];
@@ -651,10 +648,12 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     Some(output)
 }
 
-fn full_match(regex: &Regex, text: &str) -> bool {
-    regex
-        .find(text)
-        .is_some_and(|matched| matched.start() == 0 && matched.end() == text.len())
+fn is_allowlisted(allowlist: &[Regex], text: &str) -> bool {
+    allowlist.iter().any(|regex| {
+        regex
+            .find(text)
+            .is_some_and(|matched| matched.start() == 0 && matched.end() == text.len())
+    })
 }
 
 /// Verhoeff checksum used by the built-in `aadhaar_india` detector. Accepts
@@ -1062,6 +1061,42 @@ mod tests {
             body["messages"][0]["content"],
             "mail support@example.com and [REDACTED:email]"
         );
+    }
+
+    #[test]
+    fn normalized_allowlist_preserves_only_the_approved_full_match() {
+        let mut config = policy(DlpDirection::Both, json!({"email": {"action": "redact"}}));
+        config.policies.get_mut("standard").unwrap().allowlist = vec![r"orbit@2x\.png".into()];
+        let engine = DlpEngine::compile(&config).unwrap();
+        let asset = "orbit\u{2060}@2x.png";
+        for direction in [DlpDirection::Input, DlpDirection::Output] {
+            for (input, expected) in [
+                (asset, asset),
+                ("orbit@2x.png", "orbit@2x.png"),
+                ("orbit\u{2060}@2x.png.example.test", "[REDACTED:email]"),
+                ("desk\u{2060}@example.test", "[REDACTED:email]"),
+            ] {
+                let mut text = input.to_owned();
+                let outcome = engine
+                    .inspect_text("standard", direction, "content", &mut text)
+                    .unwrap();
+                assert_eq!(text, expected);
+                assert_eq!(outcome.is_clean(), input == expected);
+            }
+        }
+        config
+            .policies
+            .get_mut("standard")
+            .unwrap()
+            .allowlist
+            .clear();
+        let engine = DlpEngine::compile(&config).unwrap();
+        let mut text = asset.to_owned();
+        let outcome = engine
+            .inspect_text("standard", DlpDirection::Input, "content", &mut text)
+            .unwrap();
+        assert_eq!(outcome.action, DlpAction::Redact);
+        assert_eq!(text, "[REDACTED:email]");
     }
 
     #[test]
