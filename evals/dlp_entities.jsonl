@@ -1,0 +1,44 @@
+# Synthetic entity examples; expected spans use zero-based UTF-8 byte offsets.
+# Explicit cases have recognizable introductions or address fields; the ambiguous slice also includes
+# contextual positives, bare or lowercased mentions, out-of-scope shapes, and ordinary negative text.
+{"detector": "person_name", "slice": "explicit", "text": "Hello, my name is Velina Ashmere.", "expected": [{"start": 18, "text": "Velina Ashmere"}]}
+{"detector": "person_name", "slice": "explicit", "text": "Recipient: Cyrin Valefox; use the meeting room.", "expected": [{"start": 11, "text": "Cyrin Valefox"}]}
+{"detector": "person_name", "slice": "explicit", "text": "🌿 Contact name: Ételine O’Nacre.", "expected": [{"start": 19, "text": "Ételine O’Nacre"}]}
+{"detector": "person_name", "slice": "explicit", "text": "Dear Thalen Dawnrush,\nwelcome to the workshop.", "expected": [{"start": 5, "text": "Thalen Dawnrush"}]}
+{"detector": "person_name", "slice": "explicit", "text": "Employee: Miranel Aster Hollow.", "expected": [{"start": 10, "text": "Miranel Aster Hollow"}]}
+{"detector": "person_name", "slice": "explicit", "text": "Name: Cyraline Duskbloom. Recipient: Fenwickle Amberfen.", "expected": [{"start": 6, "text": "Cyraline Duskbloom"}, {"start": 37, "text": "Fenwickle Amberfen"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "Please contact Dr. Sorelle Fenwillow.", "expected": [{"start": 19, "text": "Sorelle Fenwillow"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "Notify Rowanell Silverbay, the volunteer.", "expected": [{"start": 7, "text": "Rowanell Silverbay"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "Dr. Tamorin Emberbrook replied this morning.", "expected": [{"start": 4, "text": "Tamorin Emberbrook"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "Velorin Glassmere signed the guest sheet.", "expected": [{"start": 0, "text": "Velorin Glassmere"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "Lunch is with oravel duskfern.", "expected": [{"start": 14, "text": "oravel duskfern"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "Please call Cendrine Mistfall.", "expected": [{"start": 12, "text": "Cendrine Mistfall"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "Elofine Wrenlake", "expected": [{"start": 0, "text": "Elofine Wrenlake"}]}
+{"detector": "person_name", "slice": "ambiguous", "text": "Project Nettle Harbor launches tomorrow.", "expected": []}
+{"detector": "person_name", "slice": "ambiguous", "text": "Title: Copper Meadow Tales", "expected": []}
+{"detector": "person_name", "slice": "ambiguous", "text": "The new meeting space is Cedar Pavilion.", "expected": []}
+{"detector": "person_name", "slice": "ambiguous", "text": "Name: Juniper Basin (project name).", "expected": []}
+{"detector": "person_name", "slice": "ambiguous", "text": "Project name: Lavender Switchback.", "expected": []}
+{"detector": "person_name", "slice": "ambiguous", "text": "Please call Sunbeam Support to route the ticket.", "expected": []}
+{"detector": "person_name", "slice": "ambiguous", "text": "The chart has no selected row.", "expected": []}
+{"detector": "person_name", "slice": "ambiguous", "text": "Build notes mention Vesper Cloud and Crimson Atlas.", "expected": []}
+{"detector": "postal_address", "slice": "explicit", "text": "Shipping address: 31 Glimmerreed Lane, Unit 3B.", "expected": [{"start": 18, "text": "31 Glimmerreed Lane, Unit 3B"}]}
+{"detector": "postal_address", "slice": "explicit", "text": "Deliver it to 82 Mosswhistle Court tomorrow.", "expected": [{"start": 14, "text": "82 Mosswhistle Court"}]}
+{"detector": "postal_address", "slice": "explicit", "text": "📦 Mailing address: 46 Prismfen Avenue.", "expected": [{"start": 22, "text": "46 Prismfen Avenue"}]}
+{"detector": "postal_address", "slice": "explicit", "text": "The billing address is 503 Dapplefern Drive.", "expected": [{"start": 23, "text": "503 Dapplefern Drive"}]}
+{"detector": "postal_address", "slice": "explicit", "text": "She lives at 23 Cloudspire Road.", "expected": [{"start": 13, "text": "23 Cloudspire Road"}]}
+{"detector": "postal_address", "slice": "explicit", "text": "Return address: 6 Cinderbrook Street and mailing address: 7 Lapiswren Road.", "expected": [{"start": 16, "text": "6 Cinderbrook Street"}, {"start": 58, "text": "7 Lapiswren Road"}]}
+{"detector": "postal_address", "slice": "ambiguous", "text": "Meet us at 62 Fablebrook Lane, Orbelden.", "expected": [{"start": 11, "text": "62 Fablebrook Lane"}]}
+{"detector": "postal_address", "slice": "ambiguous", "text": "Put this on the label: 14 Nacrewind Rd, Pelorin, WA 00000.", "expected": [{"start": 23, "text": "14 Nacrewind Rd"}]}
+{"detector": "postal_address", "slice": "ambiguous", "text": "Please bring the parcel to 53 Ternwhistle Terrace, Auriffen; use the side gate.", "expected": [{"start": 27, "text": "53 Ternwhistle Terrace"}]}
+{"detector": "postal_address", "slice": "ambiguous", "text": "62 Bluequill Lane.", "expected": [{"start": 0, "text": "62 Bluequill Lane"}]}
+{"detector": "postal_address", "slice": "ambiguous", "text": "The parcel goes to 6 Hollowmint Avenue.", "expected": [{"start": 19, "text": "6 Hollowmint Avenue"}]}
+{"detector": "postal_address", "slice": "ambiguous", "text": "Pickup: 7 North Lunette Quay.", "expected": [{"start": 8, "text": "7 North Lunette Quay"}]}
+{"detector": "postal_address", "slice": "ambiguous", "text": "Somewhere near 42 Fableglass Road", "expected": [{"start": 15, "text": "42 Fableglass Road"}]}
+{"detector": "postal_address", "slice": "ambiguous", "text": "Board-game route: 13 Starfelt Street, Cinderreach.", "expected": []}
+{"detector": "postal_address", "slice": "ambiguous", "text": "Chapter 12 Nimbus Road is the design note title.", "expected": []}
+{"detector": "postal_address", "slice": "ambiguous", "text": "The menu has 20 Emberglass Way tokens.", "expected": []}
+{"detector": "postal_address", "slice": "ambiguous", "text": "Sequential tile labels: 16 Linenstar Place and 17 Veilfrost Court.", "expected": []}
+{"detector": "postal_address", "slice": "ambiguous", "text": "Version 3 ships with 29 palette presets.", "expected": []}
+{"detector": "postal_address", "slice": "ambiguous", "text": "Lane 55, section 13.", "expected": []}
+{"detector": "postal_address", "slice": "ambiguous", "text": "The model depicts 46 Sunberry Way as a diorama tile.", "expected": []}

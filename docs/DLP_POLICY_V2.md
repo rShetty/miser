@@ -1,6 +1,7 @@
 # DLP policy model v2 (design decision)
 
-Status: design accepted for future implementation; v1 remains the shipped model.
+Status: implemented. Existing v1 policies remain valid and keep their
+request/response verdicts and events unless an operator opts into v2 settings.
 
 ## Problem
 
@@ -34,41 +35,50 @@ action = "block"              # default action for matches on this route
 destinations = ["external"]   # optional; omit means all destinations
 ```
 
-Every policy has one immutable generation ID derived from canonical JSON.
-Policies are evaluated independently and their verdicts are merged by
-precedence (`block > redact > tag > allow`). A field can match multiple
-policies; redaction placeholders carry the policy-qualified rule name only when
-a policy opts in, so existing single-policy output stays compatible.
+Each configuration generation records a SHA-256 hash in admin history.
+`policy_metadata` reports the hash and effective routes of each policy. The
+key's selected policy governs the request; named shadow policies inspect it
+independently without changing its verdict. Within the governing policy,
+matching rules merge by `block > redact > tag > allow`. Set
+`qualify_redactions = true` to include the policy name in its placeholders.
 
 ### Destinations
 
 Destinations are resolved by the gateway before scanning:
 
 - `external` — any remote provider endpoint.
-- `internal` — operator-marked local/self-hosted endpoints.
+- `internal` — a completion provider explicitly marked
+  `[dlp] provider_destination = "internal"`. Only use it for endpoints you
+  trust as internal; the hostname is not used to grant that classification.
 - `cache` — a cache-hit response re-scan.
 - `admin-simulate` — dry-run simulator.
 
-Unknown destinations are treated as `external` (fail-closed).
+Unmarked completion providers and network classifiers are external. An
+external classifier sees a separately inspected copy if the completion
+provider is internal. The remote quality judge is not used on internal
+completion traffic. Cache-bound output is inspected at the cache destination
+before storage, as well as on cache hits.
 
 ### Shadow evaluation
 
-`mode = "monitor"` on a policy records findings, metrics, and (when configured)
-Sentiel events for that policy while the enforcing policy still decides the
-verdict. Shadow findings carry `enforced = false` in events and a distinct
-`miser_dlp_shadow_findings_total` metric. This lets operators tune a policy
-against production traffic before promoting it.
+Set `shadow_policies = ["candidate"]` on the governing policy and configure
+`candidate` with `mode = "monitor"`. Shadow findings carry `enforced = false`
+in Sentiel events and a distinct `miser_dlp_shadow_findings_total` metric.
+They never change the governing policy's verdict. For streams with only
+shadow output rules, inspection is best-effort on the completed body up to
+its size limit; such a policy does not slow down or reject the client stream.
 
 ### Compatibility and migration
 
-1. Load v1 `[dlp]` config into an equivalent v2 policy named `default`, with
-   `mode` copied from `[dlp].mode` and one route per existing policy.
-2. Keep `default_policy` as a compatibility alias for the policy used when a
-   key has no explicit policy.
-3. Admin API returns both the normalized v2 view and the original v1 shape
-   until the next major version.
-4. Validation rejects ambiguous combinations (for example, duplicate route
-   directions with overlapping destinations) rather than silently picking one.
+1. Keep existing policy names, rules, directions, and `default_policy`.
+   The gateway treats each v1 policy as one route and inherits `[dlp].mode`
+   unless that policy sets `mode` explicitly.
+2. Add `[[dlp.policies.<name>.route]]` entries when the same policy needs
+   separate directions or destinations. A rule's explicit `action` still wins
+   over the route's default action.
+3. The admin API retains the original `policies` configuration and adds
+   `policy_metadata` for the effective mode and routes.
+4. Validation rejects overlapping routes and ambiguous shadow references.
 
 ## Non-goals
 

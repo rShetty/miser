@@ -17,7 +17,13 @@ pub fn simulate_config(
     };
     let mut sanitized = text.to_string();
     let outcome = engine
-        .inspect_text(policy, direction_enum, "content", &mut sanitized)
+        .inspect_text_for(
+            policy,
+            direction_enum,
+            miser_types::DlpDestination::AdminSimulate,
+            "content",
+            &mut sanitized,
+        )
         .map_err(|error| anyhow::anyhow!(error))?;
     let findings: Vec<Value> = outcome
         .findings
@@ -44,7 +50,7 @@ pub fn simulate_config(
     Ok(json!({
         "policy": policy,
         "direction": direction,
-        "mode": engine.mode().as_str(),
+        "mode": engine.policy_mode(policy).as_str(),
         "action": outcome.action.as_str(),
         "changed": outcome.changed,
         "findings": findings,
@@ -172,12 +178,18 @@ pub fn run(
         anyhow::anyhow!("invalid gateway config {config_path}: {}", error.message())
     })?;
     if let Some(mode) = mode_override {
-        gateway.dlp.mode = match mode {
+        let mode = match mode {
             "off" => miser_types::DlpMode::Off,
             "monitor" => miser_types::DlpMode::Monitor,
             "enforce" => miser_types::DlpMode::Enforce,
             other => anyhow::bail!("unknown DLP mode '{other}' (expected off, monitor, enforce)"),
         };
+        let selected = gateway
+            .dlp
+            .policies
+            .get_mut(policy)
+            .ok_or_else(|| anyhow::anyhow!("unknown DLP policy '{policy}'"))?;
+        selected.mode = Some(mode);
     }
     let result = simulate_config(&gateway.dlp, policy, direction, text)?;
     println!("{}", serde_json::to_string_pretty(&result)?);

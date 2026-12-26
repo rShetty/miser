@@ -3,6 +3,7 @@ use miser_classifier::create_classifier;
 use miser_types::{ChatCompletionRequest, ClassifierConfig, ClassifierMode, ComplexityTier};
 use serde::Deserialize;
 mod dlp;
+mod dlp_entities;
 mod quality;
 
 use std::{
@@ -57,6 +58,9 @@ struct Args {
     /// Run a labelled DLP detector corpus and report precision/recall per detector.
     #[arg(long)]
     dlp_eval: Option<String>,
+    /// Compare candidate-only and contextual DLP entity detection on a labelled span corpus.
+    #[arg(long, conflicts_with_all = ["dlp", "dlp_eval", "quality"])]
+    dlp_entities_eval: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -105,6 +109,9 @@ struct Case {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    if let Some(path) = args.dlp_entities_eval.as_deref() {
+        return dlp_entities::run(path);
+    }
     if let Some(path) = args.dlp_eval.as_deref() {
         return dlp::run_eval(path);
     }
