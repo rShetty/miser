@@ -77,6 +77,18 @@ raised the initial tier. `x-miser-tier` is the tier that served the response;
 it can be higher after a quality retry even without a tier floor. Cached
 completions do not make a fresh classification and omit the new headers.
 
+## First-turn coding routes
+
+Evaluate “return source code I will verify” separately from “change this
+workspace and run its checks.” Jev can classify the second request as Agentic
+before there are any tool results. Merely naming the tests a caller will run
+is not an execution request. Standard remains the low-confidence floor.
+
+`x-miser-reasoning-effort` is a Jev recommendation (`low`, `medium`, or `high`);
+it does not change provider settings. Compare implementation routes by compiler
+or test success within a fixed budget, not by Hard-tier frequency alone.
+Include cheap, grounded questions as over-routing controls.
+
 ## Interpretation
 
 Accuracy alone does not establish cost savings. Compare quality and cost of routed completions against a fixed strong-model baseline. A classifier is useful only when its reduced model spend outweighs classification cost and quality-recovery retries. Keep a conservative default and provide explicit route overrides for users.

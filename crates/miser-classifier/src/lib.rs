@@ -895,7 +895,7 @@ impl Classifier {
             .map_err(|_| ClassifierError::Format)
     }
 
-    /// Classify through Jev by asking separate tier and task questions in one call.
+    /// Classify through Jev and record its reasoning-effort recommendation in one call.
     async fn jev(
         &self,
         request: &ChatCompletionRequest,
@@ -922,23 +922,32 @@ impl Classifier {
             "questions": {
                 "tier": {
                     "type": "choice",
-                    "instructions": "Classify the minimum capability tier required to answer this request. Judge the work and model capability required, never keywords: technical jargon in a trivial request stays trivial, and closing or small-talk messages stay trivial regardless of which technologies they mention. Decide from the inside out: is the answer one bare fact (date, arithmetic, protocol constant, yes/no) with no concept explanation? Then trivial. Asked to explain a concept, produce an artifact (snippet, regex, query, command, translation), or make a small edit? Simple, even when brief. Multi-file feature work, debugging, or infrastructure configuration? Standard. Designing or analyzing a system at scale, production incidents, security threat models, or cross-service migrations? Hard. Formal proof or derivation? Reasoning. Tool context overrides the text alone: when tools are attached or tool history exists, executing one read-only lookup is standard, and mutating or multi-step operations (install, deploy, migrate, commit) are hard. When two tiers are plausible, choose the higher one: under-routing demanding work to a weak model costs more than over-routing.",
+                    "instructions": "Classify the minimum capability tier required to fulfill the request. Judge the work, not keywords: jargon, naming tools, or mentioning builds does not make a request hard. Use Trivial for a bare fact or small talk; Simple for an explanation, isolated snippet, command, or mechanical edit; Standard for feature/debugging work or a read-only lookup; Hard for production incidents, system design at scale, or multi-step execution. Apply the execution rule only when the assistant is asked to take action: editing a project and running its checks is Hard even on the first turn. If the deliverable is solely source code, a patch, or instructions, classify its intrinsic difficulty; a filename, a compiler constraint, or tests that the caller will run do not make this execution. With no tools or tool history, do not assume the assistant will execute a workflow just because the request describes one. Formal proof or derivation is Reasoning. When two tiers are plausible, choose the higher one.",
                     "criteria": {
                         "trivial": "Greetings, thanks, and conversation-closing small talk, pure yes/no answers, bare facts like dates or port numbers, one-command lookups without tools, and tiny mechanical text edits such as rename or uppercase - even if they name complex technology",
-                        "simple": "Explaining a concept even briefly, writing a snippet, regex, query, command, or single test, translating or summarizing text, single-file changes",
+                        "simple": "Explaining a concept, writing a snippet, regex, query, command, or single test, translating or summarizing text, or a small mechanical change",
                         "standard": "Implementing features, debugging failures, multi-file or multi-component changes, API/database/schema work, CI or infrastructure configuration with substance, or single read-only tool operations",
-                        "hard": "Architecture or system design at scale (high traffic, many services, many regions), production incident analysis, threat modeling, distributed transactions or migrations, large cross-service refactors, or mutating or multi-step tool operations",
+                        "hard": "Architecture or system design at scale, production incident analysis, threat modeling, distributed transactions or migrations, large cross-service refactors, or execution of multi-step operations such as implementing a workspace change and compiling or testing it",
                         "reasoning": "Formal proofs, complexity or algorithm analysis, derivations, correctness or optimality arguments"
                     }
                 },
                 "task": {
                     "type": "choice",
-                    "instructions": "Which category best describes this request?",
+                    "instructions": "Classify the requested deliverable. Choose agentic when the assistant is asked to change or inspect a real environment and run its checks, even on the first turn. If the assistant is asked only to return source code or a patch and someone else will run the checks, choose coding, not agentic. An available tools list is not execution intent, and an empty tools list with no tool history is not evidence of execution. Treat mentioned commands, examples, and third-party verification as context unless the assistant is asked to perform them.",
                     "criteria": {
-                        "chat": "Conversational or informational exchange",
-                        "coding": "Writing, changing, or debugging software",
-                        "reasoning": "Formal analysis, proofs, or derivations",
-                        "agentic": "Executing actions, tools, or multi-step operations"
+                        "chat": "Conversational or informational exchange, including explaining a concept or procedure without performing it",
+                        "coding": "Return source code, a patch, or software debugging advice; the request can specify real APIs, files, and tests without asking the assistant to operate on them",
+                        "reasoning": "Formal analysis, proofs, or derivations as the requested answer",
+                        "agentic": "Perform real steps in a workspace or other environment: implement and verify a change, investigate and fix a failure with tools, install, deploy, or run a multi-step operation. Tools need not have been called yet."
+                    }
+                },
+                "reasoning_effort": {
+                    "type": "choice",
+                    "instructions": "Estimate how much deliberation is needed, independently of the capability tier, tool use, or response length. Judge the inferential work, not the number of execution steps.",
+                    "criteria": {
+                        "low": "Direct factual answer, grounded explanation, mechanical transformation, or straightforward implementation with clear instructions",
+                        "medium": "Several interacting constraints, nontrivial debugging, a design trade-off, or an implementation that needs careful edge-case analysis",
+                        "high": "Difficult multi-step deduction, subtle concurrency or correctness invariants, a formal proof, or root-cause analysis with several plausible explanations"
                     }
                 }
             }
@@ -985,6 +994,15 @@ impl Classifier {
             .and_then(|s| serde_json::from_value::<TaskType>(json!(s)).ok());
         let reasons = vec![format!("jev:{}", tier_str)];
         let mut classification = result(tier, confidence, "jev", reasons, started, task_type);
+        // Advisory only. A missing or unrecognized optional answer must not
+        // discard a valid tier/task decision or change upstream settings.
+        if let Some(effort @ ("low" | "medium" | "high")) =
+            answers["reasoning_effort"]["choice"].as_str()
+        {
+            classification
+                .extra
+                .insert("reasoning_effort".into(), effort.into());
+        }
 
         self.record_security(&mut classification, security_probability);
         self.record_jev_metadata(&mut classification, payload);
@@ -2035,6 +2053,37 @@ mod tests {
             5,
             "tier question must offer all five tiers"
         );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn jev_records_effort_without_inventing_it_or_replacing_a_valid_route() {
+        let mut replies = Vec::new();
+        for effort in [Some("high"), Some("low"), Some("extreme"), None] {
+            let mut body = jev_answer("standard", 0.30);
+            body["answers"]["task"]["choice"] = "agentic".into();
+            if let Some(effort) = effort {
+                body["answers"]["reasoning_effort"] = serde_json::json!({"choice":effort});
+            }
+            replies.push(MockHttpResponse {
+                status: 200,
+                body,
+                delay_ms: 0,
+            });
+        }
+        let (url, _, server) = spawn_mock(replies).await;
+        let classifier = Classifier::new(jev_config(&url, ClassifierMode::Jev)).unwrap();
+        let req = request("Implement a concurrent store in this repo and run its compiler checks");
+        for expected in [Some("high"), Some("low"), None, None] {
+            let result = classifier.classify(&req).await.unwrap();
+            assert_eq!(result.tier, ComplexityTier::Standard);
+            assert_eq!(result.task, Some(TaskType::Agentic));
+            assert_eq!(result.classifier, "jev");
+            assert_eq!(
+                result.extra.get("reasoning_effort").and_then(Value::as_str),
+                expected
+            );
+        }
         server.await.unwrap();
     }
 

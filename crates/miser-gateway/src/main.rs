@@ -2009,6 +2009,13 @@ fn classification_headers(
         let task = serde_json::to_string(&task).unwrap();
         response = response.header("x-miser-task", task.trim_matches('"'));
     }
+    if let Some(effort @ ("low" | "medium" | "high")) = classification
+        .extra
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+    {
+        response = response.header("x-miser-reasoning-effort", effort);
+    }
     if let Some(floor) = tier_floor {
         response = response.header("x-miser-tier-floor", floor);
     }
@@ -4176,7 +4183,8 @@ mod integration_tests {
             post(|| async {
                 Json(json!({"answers": {
                     "tier": {"type":"choice","choice":"trivial","confidence":0.99},
-                    "task": {"type":"choice","choice":"coding"}
+                    "task": {"type":"choice","choice":"coding"},
+                    "reasoning_effort": {"type":"choice","choice":"medium"}
                 }}))
             }),
         );
@@ -4242,12 +4250,21 @@ mod integration_tests {
             );
             assert_eq!(response_header(&headers, "x-miser-classifier"), Some("jev"));
             assert_eq!(response_header(&headers, "x-miser-task"), Some("coding"));
+            assert_eq!(
+                response_header(&headers, "x-miser-reasoning-effort"),
+                Some("medium")
+            );
             assert_eq!(response_header(&headers, "x-miser-tier-floor"), Some(floor));
             assert_eq!(response_header(&headers, "x-miser-tier"), Some(served_tier));
             if quality {
                 assert_eq!(response_header(&headers, "x-miser-escalated"), Some("true"));
             }
-            assert_eq!(upstream.requests().await.len(), if quality { 2 } else { 1 });
+            let requests = upstream.requests().await;
+            assert_eq!(requests.len(), if quality { 2 } else { 1 });
+            for request in requests {
+                assert!(request.get("reasoning_effort").is_none());
+                assert!(request.get("reasoning").is_none());
+            }
         }
         server.abort();
     }
@@ -4590,6 +4607,7 @@ mod integration_tests {
         for header in [
             "x-miser-classified-tier",
             "x-miser-task",
+            "x-miser-reasoning-effort",
             "x-miser-tier-floor",
         ] {
             assert!(!headers.contains_key(header), "cache hit exposed {header}");
