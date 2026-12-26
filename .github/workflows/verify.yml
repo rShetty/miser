@@ -201,6 +201,26 @@ jobs:
           addons/presidio/.venv/bin/python -m unittest discover -s addons/presidio -p 'test_*.py'
           addons/presidio/.venv/bin/python -m unittest discover -s scripts -p 'test_bench_dlp_nlp.py'
 
+  pdf-ocr:
+    name: Local PDF OCR
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v7
+      - name: Install pinned OCR engine and language data
+        run: |
+          uv sync --project addons/pdf-ocr --locked --python 3.13
+          addons/pdf-ocr/fetch-tessdata.sh "$RUNNER_TEMP/miser-tessdata"
+      - name: Exercise OCR through the gateway
+        env:
+          MISER_TEST_PDF_OCR_PYTHON: ${{ github.workspace }}/addons/pdf-ocr/.venv/bin/python
+          MISER_TEST_PDF_OCR_TESSDATA: ${{ runner.temp }}/miser-tessdata
+          OMP_THREAD_LIMIT: "1"
+        run: cargo test --locked -p miser-gateway --features pdf-worker --test dlp_e2e pdf_ocr_
+
   # -------------------------------------------------------------- nightly ----
 
   tlc:

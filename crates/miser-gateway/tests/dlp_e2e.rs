@@ -7,6 +7,10 @@
 //! input and response paths, custom regex rules, per-key policies, streaming
 //! output across SSE chunks, cache hits, async Sentiel metadata, hot policy
 //! updates, and absence of raw values from logs, metrics, errors, and events.
+//!
+//! `pdf_ocr_` also covers attachment OCR over a Unix socket. For the real
+//! worker case, set both `MISER_TEST_PDF_OCR_PYTHON` (the pinned virtualenv's
+//! Python) and `MISER_TEST_PDF_OCR_TESSDATA` (the pinned language data directory).
 
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -300,6 +304,15 @@ impl Harness {
     }
 
     async fn start_with_pdf(approval: bool, nlp_socket: Option<&Path>, pdf: Option<&Path>) -> Self {
+        Self::start_with_workers(approval, nlp_socket, pdf, None).await
+    }
+
+    async fn start_with_workers(
+        approval: bool,
+        nlp_socket: Option<&Path>,
+        pdf: Option<&Path>,
+        pdf_ocr_socket: Option<&Path>,
+    ) -> Self {
         let upstream_state = Arc::new(UpstreamState::default());
         let upstream_app = Router::new()
             .route("/chat/completions", post(upstream_chat))
@@ -419,9 +432,13 @@ queue_capacity = 256
             .env_remove("MISER_DLP_APPROVER_TOKEN")
             .env_remove("MISER_DLP_SIGNING_SEED")
             .env_remove("MISER_DLP_NLP_SOCKET")
-            .env_remove("MISER_DLP_PDF_WORKER");
+            .env_remove("MISER_DLP_PDF_WORKER")
+            .env_remove("MISER_DLP_PDF_OCR_SOCKET");
         if let Some(worker) = pdf {
             command.env("MISER_DLP_PDF_WORKER", worker);
+        }
+        if let Some(socket) = pdf_ocr_socket {
+            command.env("MISER_DLP_PDF_OCR_SOCKET", socket);
         }
         if let Some(socket) = nlp_socket {
             command.env("MISER_DLP_NLP_SOCKET", socket);
@@ -548,14 +565,18 @@ queue_capacity = 256
 
     #[cfg(feature = "pdf-worker")]
     async fn pdf_chat(&self, key: &str, part: &Value) -> reqwest::Response {
+        self.pdf_chat_parts(key, std::slice::from_ref(part)).await
+    }
+
+    #[cfg(feature = "pdf-worker")]
+    async fn pdf_chat_parts(&self, key: &str, parts: &[Value]) -> reqwest::Response {
+        let prompt = json!({"type":"text", "text":"Summarize the attached report."});
+        let content: Vec<_> = std::iter::once(&prompt).chain(parts).collect();
+        let body = json!({"model":"auto", "messages":[{"role":"user", "content":content}]});
         self.client
             .post(format!("{}/v1/chat/completions", self.base))
             .bearer_auth(key)
-            .json(
-                &json!({"model":"auto", "messages":[{"role":"user", "content":[
-                    {"type":"text", "text":"Summarize the attached report."}, part
-                ]}]}),
-            )
+            .json(&body)
             .send()
             .await
             .expect("PDF chat request")
@@ -959,6 +980,473 @@ async fn pdf_attachments_time_out_before_forwarding() {
     assert!((Duration::from_secs(2)..Duration::from_secs(10)).contains(&start.elapsed()));
     assert_eq!(h.upstream_count().await, 0);
     h.shutdown().await;
+}
+
+#[cfg(all(unix, feature = "pdf-worker"))]
+mod pdf_ocr_e2e {
+    use super::*;
+    use std::os::fd::OwnedFd;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{UnixListener, UnixStream};
+    use tokio::time::timeout;
+
+    const PAGE_PIXELS: u32 = 3_000_000;
+    const REQUEST_PIXELS: u32 = 16_000_000;
+    const UNAVAILABLE: &str = "dlp_pdf_ocr_unavailable";
+    const LIMIT: &str = "dlp_pdf_ocr_limit_exceeded";
+    const INCOMPLETE: &str = "dlp_pdf_ocr_incomplete";
+
+    struct SocketPath(PathBuf);
+
+    impl SocketPath {
+        fn new() -> Self {
+            Self(std::env::temp_dir().join(format!("ocr-{}.sock", uuid::Uuid::new_v4().simple())))
+        }
+
+        fn bind(&self) -> UnixListener {
+            UnixListener::bind(&self.0).expect("bind isolated OCR socket")
+        }
+
+        async fn gateway(&self) -> Harness {
+            Harness::start_with_workers(false, None, pdf_worker(), Some(&self.0)).await
+        }
+    }
+
+    impl Drop for SocketPath {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn policy(mode: &str, action: &str) -> Value {
+        json!({"mode":mode,"pdf_attachments":true,"pdf_ocr":true,"rules":{"email":{"action":action}}})
+    }
+
+    async fn enforcing_key(h: &Harness) -> String {
+        h.set_dlp_policy("ocr-required", policy("enforce", "block"))
+            .await;
+        h.create_key(Some("ocr-required")).await
+    }
+
+    async fn blocked(reply: reqwest::Response, status: u16, code: &str) -> String {
+        assert_eq!(reply.status().as_u16(), status, "expected {code}");
+        assert_eq!(header(&reply, "x-miser-dlp"), Some("blocked"));
+        let body = reply.text().await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["error"]["code"],
+            code,
+        );
+        body
+    }
+
+    async fn forwarded(h: &Harness, key: &str, part: &Value, verdict: &str) -> (String, String) {
+        let before = h.upstream_count().await;
+        let reply = h.pdf_chat(key, part).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(header(&reply, "x-miser-dlp"), Some(verdict));
+        let request_id = header(&reply, "x-miser-request-id").unwrap().to_owned();
+        {
+            let requests = h.upstream.requests.lock().await;
+            assert_eq!(requests.len(), before + 1);
+            assert_eq!(requests[before]["messages"][0]["content"][1], *part);
+        }
+        (request_id, reply.text().await.unwrap())
+    }
+
+    async fn read_request(
+        listener: &UnixListener,
+        pdf: &[u8],
+        pages: u32,
+        pixels: u32,
+    ) -> UnixStream {
+        timeout(Duration::from_secs(8), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(stream.read_u32().await.unwrap(), pages);
+            assert_eq!(stream.read_u32().await.unwrap(), pixels);
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            assert!(bytes == pdf, "OCR did not receive the original PDF bytes");
+            stream
+        })
+        .await
+        .expect("gateway sent an OCR request")
+    }
+
+    #[tokio::test]
+    async fn unavailable_and_opt_out() {
+        let absent = Harness::start_with_pdf(false, None, pdf_worker()).await;
+        let socket = SocketPath::new();
+        // The path exists but no process is listening (a stale worker socket).
+        drop(socket.bind());
+        let stale = socket.gateway().await;
+        let clean = pdf_part(&pdf_fixture("Synthetic report", None, None, 1, false), true);
+        for h in [absent, stale] {
+            let key = enforcing_key(&h).await;
+            blocked(h.pdf_chat(&key, &clean).await, 503, UNAVAILABLE).await;
+            assert_eq!(h.upstream_count().await, 0);
+
+            h.set_dlp_policy("ocr-observe", policy("monitor", "block"))
+                .await;
+            let monitor = h.create_key(Some("ocr-observe")).await;
+            forwarded(&h, &monitor, &clean, "tagged").await;
+            h.wait_for_sentiel(|events| {
+                events.iter().any(|(_, e)| {
+                    e["data"]["policy"] == "ocr-observe"
+                        && e["data"]["mode"] == "monitor"
+                        && e["data"]["findings"][0]["rule"] == "pdf_ocr_inspection_failed"
+                })
+            })
+            .await;
+
+            h.set_dlp_policy(
+                "text-only",
+                json!({"mode":"enforce","pdf_attachments":true,"rules":["email"]}),
+            )
+            .await;
+            let text = h.create_key(Some("text-only")).await;
+            forwarded(&h, &text, &clean, "clean").await;
+            let pdf_email = pdf_part(&pdf_fixture(&sample_email(), None, None, 1, false), true);
+            h.set_dlp_policy(
+                "ocr-default-mode",
+                json!({"pdf_attachments":true,"pdf_ocr":true,"rules":["email"]}),
+            )
+            .await;
+            let inherits_mode = h.create_key(Some("ocr-default-mode")).await;
+            h.patch_dlp(json!({"mode":"off"})).await;
+            forwarded(&h, &inherits_mode, &pdf_email, "clean").await;
+            h.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_errors_and_request_budgets() {
+        let socket = SocketPath::new();
+        let listener = socket.bind();
+        let h = socket.gateway().await;
+        let key = enforcing_key(&h).await;
+        let pdf = pdf_fixture("Synthetic inventory report", None, None, 1, false);
+        let part = pdf_part(&pdf, false);
+        for (wire, status, code) in [
+            (r#"{"error":"incomplete"}"#, 422, INCOMPLETE),
+            (r#"{"error":"limit"}"#, 413, LIMIT),
+            (r#"{"error":"unavailable"}"#, 503, UNAVAILABLE),
+            (r#"{"pixels":3000000,"pages":[]}"#, 422, INCOMPLETE),
+            (r#"{"pixels":3000000,"pages":["truncated"#, 503, UNAVAILABLE),
+        ] {
+            let server = async {
+                let mut stream = read_request(&listener, &pdf, 1, REQUEST_PIXELS).await;
+                stream.write_all(wire.as_bytes()).await.unwrap();
+            };
+            let (reply, ()) = tokio::join!(h.pdf_chat(&key, &part), server);
+            blocked(reply, status, code).await;
+        }
+
+        let five_pages = pdf_part(
+            &pdf_fixture("Synthetic inventory report", None, None, 5, false),
+            false,
+        );
+        blocked(h.pdf_chat(&key, &five_pages).await, 413, LIMIT).await;
+
+        let four_pages = pdf_fixture("Synthetic inventory report", None, None, 4, false);
+        let parts = [pdf_part(&four_pages, false), part.clone()];
+        let server = async {
+            let pages = ["Inventory"; 4];
+            let reply = json!({"pixels":4 * PAGE_PIXELS,"pages":pages});
+            let mut stream = read_request(&listener, &four_pages, 4, REQUEST_PIXELS).await;
+            stream
+                .write_all(reply.to_string().as_bytes())
+                .await
+                .unwrap();
+        };
+        let (reply, ()) = tokio::join!(h.pdf_chat_parts(&key, &parts), server);
+        blocked(reply, 413, LIMIT).await;
+
+        let parts = [part, pdf_part(&pdf, true)];
+        let server = async {
+            let reply = json!({"pixels":PAGE_PIXELS,"pages":["Fixture inventory"]});
+            let mut first = read_request(&listener, &pdf, 1, REQUEST_PIXELS).await;
+            first.write_all(reply.to_string().as_bytes()).await.unwrap();
+            drop(first);
+            let mut second = read_request(&listener, &pdf, 1, REQUEST_PIXELS - PAGE_PIXELS).await;
+            second.write_all(br#"{"error":"limit"}"#).await.unwrap();
+        };
+        let (reply, ()) = tokio::join!(h.pdf_chat_parts(&key, &parts), server);
+        blocked(reply, 413, LIMIT).await;
+        assert_eq!(h.upstream_count().await, 0);
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn busy_and_timeout_do_not_forward_or_hold_text_slots() {
+        let socket = SocketPath::new();
+        let listener = socket.bind();
+        let h = socket.gateway().await;
+        let key = enforcing_key(&h).await;
+        h.set_dlp_policy(
+            "text-only",
+            json!({"mode":"enforce","pdf_attachments":true,"rules":{"email":{"action":"block"}}}),
+        )
+        .await;
+        let text = h.create_key(Some("text-only")).await;
+        let pdf = pdf_fixture("Synthetic inventory report", None, None, 1, false);
+        let part = pdf_part(&pdf, false);
+        let start = Instant::now();
+        let server = async {
+            // Hold the accepted connection open without any reply. The gateway
+            // has acquired its one OCR slot and sent the complete request.
+            let held = read_request(&listener, &pdf, 1, REQUEST_PIXELS).await;
+            let competing = timeout(Duration::from_secs(3), h.pdf_chat(&key, &part))
+                .await
+                .expect("busy OCR must fail promptly, not wait for the first call");
+            blocked(competing, 503, UNAVAILABLE).await;
+            let pdf_email = pdf_part(&pdf_fixture(&sample_email(), None, None, 1, false), true);
+            blocked(h.pdf_chat(&text, &pdf_email).await, 403, "dlp_blocked").await;
+            assert_eq!(h.upstream_count().await, 0);
+            forwarded(&h, &text, &part, "clean").await;
+            held
+        };
+        // Keep the peer alive until the HTTP request completes; reading the
+        // request already observed the gateway's write half-close, not a timeout.
+        let (reply, held) = tokio::join!(
+            timeout(Duration::from_secs(8), h.pdf_chat(&key, &part)),
+            server,
+        );
+        blocked(
+            reply.expect("stalled OCR hits its deadline"),
+            503,
+            UNAVAILABLE,
+        )
+        .await;
+        drop(held);
+        assert!(
+            start.elapsed() >= Duration::from_secs(4),
+            "OCR failed before its deadline",
+        );
+        assert_eq!(h.upstream_count().await, 1);
+
+        let recovered = async {
+            let mut stream = read_request(&listener, &pdf, 1, REQUEST_PIXELS).await;
+            let reply = json!({"pixels":PAGE_PIXELS,"pages":["Fixture inventory"]});
+            stream
+                .write_all(reply.to_string().as_bytes())
+                .await
+                .unwrap();
+        };
+        tokio::join!(forwarded(&h, &key, &part, "clean"), recovered);
+        h.shutdown().await;
+    }
+
+    async fn generate_fixture(python: &Path, addon: &Path, name: &str) -> Vec<u8> {
+        let output = tokio::process::Command::new(python)
+            .arg("-B")
+            .arg(addon.join("fixtures.py"))
+            .arg(name)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .expect("generate synthetic OCR PDF");
+        assert!(
+            output.status.success(),
+            "fixture generation failed: {}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        output.stdout
+    }
+
+    // As with systemd Accept=yes, each child gets the connection on stdin and
+    // stdout. Keep native code and OCR data outside the test and gateway processes.
+    async fn run_sidecar(
+        listener: UnixListener,
+        python: PathBuf,
+        addon: PathBuf,
+        tessdata: PathBuf,
+        mut stop: tokio::sync::oneshot::Receiver<()>,
+    ) -> String {
+        let mut diagnostics = String::new();
+        loop {
+            let socket = tokio::select! {
+                _ = &mut stop => return diagnostics,
+                accepted = listener.accept() => accepted.unwrap().0,
+            }
+            .into_std()
+            .unwrap();
+            socket.set_nonblocking(false).unwrap();
+            let stdout = OwnedFd::from(socket.try_clone().unwrap());
+            let stdin = OwnedFd::from(socket);
+            let child = tokio::process::Command::new(&python)
+                .arg("-B")
+                .arg(addon.join("worker.py"))
+                .arg(&tessdata)
+                .env("OMP_THREAD_LIMIT", "1")
+                .env("OMP_NUM_THREADS", "1")
+                .stdin(Stdio::from(stdin))
+                .stdout(Stdio::from(stdout))
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("start real PDF OCR worker");
+            let result = timeout(Duration::from_secs(8), child.wait_with_output())
+                .await
+                .expect("OCR worker exited")
+                .expect("OCR worker status");
+            assert!(
+                result.status.success(),
+                "OCR worker failed with {}",
+                result.status,
+            );
+            diagnostics.push_str(&String::from_utf8_lossy(&result.stderr));
+        }
+    }
+
+    #[tokio::test]
+    async fn real_sidecar() {
+        let (python, tessdata) = match (
+            std::env::var_os("MISER_TEST_PDF_OCR_PYTHON"),
+            std::env::var_os("MISER_TEST_PDF_OCR_TESSDATA"),
+        ) {
+            (Some(python), Some(tessdata)) => (PathBuf::from(python), PathBuf::from(tessdata)),
+            (None, None) => {
+                eprintln!(
+                    "Skipping real OCR worker: MISER_TEST_PDF_OCR_PYTHON and MISER_TEST_PDF_OCR_TESSDATA are unset"
+                );
+                return;
+            }
+            _ => panic!("configure both MISER_TEST_PDF_OCR_PYTHON and MISER_TEST_PDF_OCR_TESSDATA"),
+        };
+        let addon = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../addons/pdf-ocr");
+        let image = pdf_part(
+            &generate_fixture(&python, &addon, "image-positive").await,
+            true,
+        );
+        let mixed = pdf_part(
+            &generate_fixture(&python, &addon, "mixed-positive").await,
+            false,
+        );
+        let rotated = pdf_part(
+            &generate_fixture(&python, &addon, "rotated-positive").await,
+            false,
+        );
+        let clean = pdf_part(
+            &generate_fixture(&python, &addon, "image-negative").await,
+            true,
+        );
+        let socket = SocketPath::new();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let sidecar = tokio::spawn(run_sidecar(socket.bind(), python, addon, tessdata, stopped));
+        let h = socket.gateway().await;
+        let enforce = enforcing_key(&h).await;
+        for (name, spec) in [
+            ("ocr-monitor", policy("monitor", "block")),
+            ("ocr-tag", policy("enforce", "tag")),
+            ("ocr-redact", policy("enforce", "redact")),
+            ("ocr-shadow", policy("monitor", "block")),
+            (
+                "text-with-shadow",
+                json!({"mode":"enforce","pdf_attachments":true,"pdf_ocr":false,"rules":{"email":{"action":"block"}},"shadow_policies":["ocr-shadow"]}),
+            ),
+            (
+                "text-alone",
+                json!({"mode":"enforce","pdf_attachments":true,"pdf_ocr":false,"rules":{"email":{"action":"block"}}}),
+            ),
+            ("ocr-off", policy("off", "block")),
+        ] {
+            h.set_dlp_policy(name, spec).await;
+        }
+        let mut responses = String::new();
+        for part in [&image, &mixed, &rotated] {
+            responses
+                .push_str(&blocked(h.pdf_chat(&enforce, part).await, 403, "dlp_blocked").await);
+        }
+        let redact = h.create_key(Some("ocr-redact")).await;
+        responses.push_str(
+            &blocked(
+                h.pdf_chat(&redact, &image).await,
+                403,
+                "dlp_pdf_redaction_unsupported",
+            )
+            .await,
+        );
+        let text_with_shadow = h.create_key(Some("text-with-shadow")).await;
+        responses.push_str(
+            &blocked(
+                h.pdf_chat(&text_with_shadow, &image).await,
+                422,
+                "dlp_pdf_no_text",
+            )
+            .await,
+        );
+        assert_eq!(h.upstream_count().await, 0);
+        responses.push_str(&forwarded(&h, &enforce, &clean, "clean").await.1);
+        let (shadow_request, reply) = forwarded(&h, &text_with_shadow, &mixed, "clean").await;
+        responses.push_str(&reply);
+        for (name, part, verdict) in [
+            ("ocr-monitor", &image, "tagged"),
+            ("ocr-tag", &image, "tagged"),
+            ("text-alone", &mixed, "clean"),
+            ("ocr-off", &image, "clean"),
+        ] {
+            let key = h.create_key(Some(name)).await;
+            responses.push_str(&forwarded(&h, &key, part, verdict).await.1);
+        }
+
+        h.wait_for_sentiel(|events| {
+            let findings = |name: &'static str| {
+                events.iter().map(|(_, e)| &e["data"]).filter(move |e| {
+                    e["policy"] == name
+                        && e["findings"].as_array().is_some_and(|findings| {
+                            findings.iter().any(|f| {
+                                f["rule"] == "email"
+                                    && f["field"] == "messages[0].content[1].file.pdf.page[0].ocr"
+                            })
+                        })
+                })
+            };
+            findings("ocr-required")
+                .filter(|e| e["verdict"] == "blocked")
+                .count()
+                >= 3
+                && findings("ocr-monitor")
+                    .any(|e| e["mode"] == "monitor" && e["verdict"] == "tagged")
+                && findings("ocr-shadow")
+                    .any(|e| e["enforced"] == false && e["request_id"] == shadow_request)
+        })
+        .await;
+        let events: Vec<_> = h
+            .sentiel_events()
+            .await
+            .into_iter()
+            .map(|(_, e)| e)
+            .collect();
+        assert!(
+            !events.iter().any(|e| {
+                e["data"]["policy"] == "text-with-shadow"
+                    && e["data"]["findings"]
+                        .as_array()
+                        .is_some_and(|findings| findings.iter().any(|f| f["rule"] == "email"))
+            }),
+            "OCR-only shadow findings must not be attributed to the text-only primary",
+        );
+        let events = serde_json::to_string(&events).unwrap();
+        let logs = h.shutdown().await;
+        stop.send(()).expect("sidecar still serving");
+        let worker_logs = sidecar.await.expect("join sidecar");
+        for raw in [
+            "willow@example.test",
+            "river@example.test",
+            "robin@example.test",
+            "synthetic_demo_6c78b321",
+            "synthetic_trial_79d27bc4",
+            "synthetic_mail_73f2bc9d",
+            "2341 2341 2346",
+        ] {
+            assert!(
+                [&events, &responses, &logs, &worker_logs]
+                    .iter()
+                    .all(|surface| !surface.contains(raw)),
+                "raw OCR value leaked",
+            );
+        }
+    }
 }
 
 #[tokio::test]

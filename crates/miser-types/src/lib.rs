@@ -874,6 +874,9 @@ pub struct DlpPolicyConfig {
     /// Inspect supported text in inline PDF attachments on applicable input routes.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub pdf_attachments: bool,
+    /// Also recognize visible text on every PDF page, including mixed pages.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pdf_ocr: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restore: Option<DlpRestoreConfig>,
     /// Full-match regexes for approved values, including the text of a match
@@ -894,12 +897,15 @@ fn dlp_pdf_attachments_is_opt_in_on_wire() {
             .get("pdf_attachments")
             .is_none()
     );
-    let enabled: DlpPolicyConfig =
+    let text_only: DlpPolicyConfig =
         serde_json::from_value(serde_json::json!({"pdf_attachments": true})).unwrap();
-    assert_eq!(
-        serde_json::to_value(enabled).unwrap()["pdf_attachments"],
-        true
-    );
+    let serialized = serde_json::to_value(text_only).unwrap();
+    assert_eq!(serialized["pdf_attachments"], true);
+    assert!(serialized.get("pdf_ocr").is_none());
+    let enabled: DlpPolicyConfig =
+        serde_json::from_value(serde_json::json!({"pdf_attachments": true, "pdf_ocr": true}))
+            .unwrap();
+    assert_eq!(serde_json::to_value(enabled).unwrap()["pdf_ocr"], true);
 }
 
 fn deserialize_dlp_rules<'de, D>(

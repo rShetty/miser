@@ -190,7 +190,7 @@ the governing verdict. Enforced inspection fails closed:
 |---|---|
 | Invalid PDF or base64 | `422 dlp_pdf_malformed` |
 | Encryption marker present (no password attempted) | `422 dlp_pdf_encrypted` |
-| Any page has no extractable text | `422 dlp_pdf_no_text` |
+| A page has no extractable text under a text-only policy | `422 dlp_pdf_no_text` |
 | Recognized URL/file reference or unsupported PDF part | `422 dlp_pdf_unsupported` |
 | Size, page, or extraction limit exceeded | `413 dlp_pdf_limit_exceeded` |
 | Worker absent, busy, exited, or timed out | `503 dlp_pdf_unavailable` |
@@ -208,13 +208,48 @@ Linux. The original HTTP request-body limit still applies.
 
 Miser never fetches URLs or resolves uploaded file IDs for PDF inspection.
 Identifiable PDF URLs in supported file/image parts are reported as unsupported;
-URLs and opaque file IDs without a PDF hint are not recognized. The worker does
-not OCR scanned or mixed-content PDFs: a page with some selectable text can
-still contain unscanned visual text. Treat PDFs that require visual coverage
-as unsupported input at the application boundary. A future OCR integration
-should run in a separate local worker, bound rendered pixels, pages, output and
-time per request, and fail closed under enforcement when OCR coverage is
-incomplete. Monitoring can report incomplete coverage without blocking.
+URLs and opaque file IDs without a PDF hint are not recognized. The text
+worker does not recognize visual text: mixed pages with selectable text can
+also contain unscanned images. Use an OCR policy when visual text matters.
+
+#### OCR for scanned and mixed PDFs
+
+Set `pdf_ocr = true` alongside `pdf_attachments = true` on an input policy.
+The opt-in can be on a governing policy or a monitor shadow. The gateway uses
+its normal PDF parser and then sends the PDF to a separate, local OCR process
+on the Unix socket named by `MISER_DLP_PDF_OCR_SOCKET`. See the
+[systemd setup](OPERATIONS.md#optional-pdf-ocr-worker).
+
+OCR renders **every** page at 200 DPI even if it already has selectable text.
+It uses PDFium and English Tesseract with orientation detection. Findings from
+recognized visual text use paths such as
+`messages[0].content[1].file.pdf.page[0].ocr`; the same policy rules and optional
+Presidio analyzer apply. Selectable text, annotations, metadata, and embedded-file
+names still go through the text parser. Allowed PDFs are never rewritten.
+A text-only governing policy retains its original limits and failure behavior
+when an OCR shadow is active, and only the shadow receives OCR findings.
+
+Additional OCR limits: four rendered pages and 16 megapixels across all PDFs
+in one request, four megapixels per page, one OCR batch in flight, and a
+five-second OCR batch deadline. The ordinary PDF input and text budgets still
+apply; OCR shares the extracted-text budget. The worker accepts an all-white
+render as blank, but reports a nonwhite page with no recognized text as
+incomplete. Successful OCR does **not** guarantee every word was recognized,
+particularly for low-quality scans, handwriting, and languages outside the
+English profile.
+
+| OCR failure | Enforce HTTP / code |
+|---|---|
+| Incomplete render or recognition | `422 dlp_pdf_ocr_incomplete` |
+| Page, pixel, or extracted-text cap exceeded | `413 dlp_pdf_ocr_limit_exceeded` |
+| Socket or worker unavailable, busy, or timed out | `503 dlp_pdf_ocr_unavailable` |
+
+In monitor mode these failures produce a metadata-only
+`pdf_ocr_inspection_failed` finding without blocking. No PDF bytes, rendered
+images, or raw OCR text are written to audit events or logs. OCR does not fetch
+URLs or add coverage for standalone images and embedded-file bodies. Start
+with a monitor shadow and review [the measured coverage](BENCHMARKS.md#scanned-and-mixed-pdf-ocr)
+before enabling enforcement.
 
 ### Non-streaming output (`direction = output | both`)
 

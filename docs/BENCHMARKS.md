@@ -135,6 +135,41 @@ tokens when an upstream stream omits usage; these totals are not provider
 billing. Repeat this comparison under the same budget and score passing work
 before drawing a cost or quality conclusion.
 
+## Scanned and mixed PDF OCR
+
+One matched run on a 2-vCPU VPS, with each benchmark process limited to one CPU
+and no network. Eight synthetic one-page English PDFs cover upright image-only,
+mixed selectable/raster, physically rotated, and degraded scans. Each class has
+one positive and one negative for email, API key, and Aadhaar. The built-in DLP
+rules were scored against the source text (12/12 positives; 0/12 false positives)
+and PDFium 161.0.8216.0 + Tesseract 5.5.4 output, with the same pinned language
+assets and fixtures across the two OCR modes.
+
+| Tesseract mode | Email | API key | Aadhaar | False positives | p50 / p95 | Peak process RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| AUTO | 3/4 | 3/4 | 3/4 | 0/12 | 100 / 115 ms | 71.6 MiB |
+| AUTO_OSD | 4/4 | 4/4 | 4/4 | 0/12 | 192 / 200 ms | 130.4 MiB |
+
+AUTO completed OCR but missed every finding on the rotated scan. Orientation
+and script detection recovered those findings and is enabled by default. Timings
+cover one render-and-recognize operation including Tesseract initialization;
+not process startup, gateway requests, Presidio, or full-size document latency.
+The RSS is the peak of each Python benchmark process. This small corpus is a
+smoke benchmark, not an estimate of real-world DLP recall.
+
+```bash
+uv sync --project addons/pdf-ocr --locked --python 3.13
+cargo build --release --locked -p miser-evals
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+addons/pdf-ocr/fetch-tessdata.sh "$work/tessdata"
+OMP_THREAD_LIMIT=1 addons/pdf-ocr/.venv/bin/python -B addons/pdf-ocr/benchmark.py \
+  --miser-evals target/release/miser-evals --tessdata "$work/tessdata"
+```
+
+Add `--no-orientation` for the matched baseline. No production requests,
+credentials, or external model calls are used by this benchmark.
+
 ## VPS classification benchmark (2026-08-09)
 
 Historical results on a 2-vCPU, 7.8 GiB RAM VPS with no GPU. The run used 25

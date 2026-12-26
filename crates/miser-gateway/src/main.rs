@@ -27,7 +27,7 @@ use axum::{
 use clap::Parser;
 use dlp::{DlpChangeError, DlpEventContext, DlpRuntime};
 use miser_classifier::{ClassifierBackend, create_classifier};
-use miser_dlp::{DlpEngine, DlpError, NlpField, NlpFindings, NlpPlan, Outcome};
+use miser_dlp::{DlpEngine, DlpError, NlpField, NlpFindings, NlpPlan, Outcome, PdfScope};
 use miser_policy::PolicyEngine;
 use miser_policy::quality::{QualityScore, deterministic_quality};
 use miser_provider::{Provider, ProviderConfig, safe_response_headers};
@@ -364,14 +364,21 @@ impl AppState {
         body: &Value,
     ) -> Result<DlpVerdict, PdfRequestError> {
         let policy = &context.policy;
-        let plan = engine.pdf_plan(policy, destination);
-        if plan == NlpPlan::Disabled {
+        let text_plan = engine.pdf_plan(policy, destination, PdfScope::All);
+        if text_plan == NlpPlan::Disabled {
             return Ok(DlpVerdict::Clean);
         }
-        let required = plan == NlpPlan::Required;
+        let ocr_plan = engine.pdf_plan(policy, destination, PdfScope::Ocr);
+        let plan = dlp_pdf::PdfWorkPlan {
+            text_required: text_plan == NlpPlan::Required,
+            text_only_required: ocr_plan != NlpPlan::Disabled
+                && engine.pdf_plan(policy, destination, PdfScope::TextOnly) == NlpPlan::Required,
+            ocr_enabled: ocr_plan != NlpPlan::Disabled,
+            ocr_required: ocr_plan == NlpPlan::Required,
+        };
         let mut batch = self
             .dlp_pdf
-            .extract(body, required, engine.max_scan_bytes())
+            .extract(body, plan, engine.max_scan_bytes())
             .await;
         let record = |outcome: &Outcome| {
             let verdict = DlpVerdict::from_outcome(outcome);
@@ -385,45 +392,75 @@ impl AppState {
             verdict
         };
         let mut verdict = DlpVerdict::Clean;
-        for (field, failure) in batch.failures {
-            verdict = verdict.merge(record(&engine.pdf_inspection_failure(
+        for failure in batch.failures {
+            let outcome =
+                engine.pdf_inspection_failure(policy, destination, failure.scope, &failure.field);
+            verdict = verdict.merge(record(&outcome));
+            if outcome.is_blocked() {
+                return Err(PdfRequestError::Extract(failure.error));
+            }
+        }
+        let mut combined: Option<Outcome> = None;
+        let mut requires_redaction = false;
+        for (scope, fields) in [
+            (PdfScope::All, &mut batch.fields),
+            (PdfScope::Ocr, &mut batch.ocr_fields),
+        ] {
+            if fields.is_empty() {
+                continue;
+            }
+            let annotations = self
+                .nlp_annotations(
+                    engine.pdf_nlp_fields(policy, destination, scope, fields),
+                    "input",
+                    None,
+                )
+                .await;
+            let (outcome, redaction_required) = match engine.inspect_pdf_fields(
                 policy,
                 destination,
-                &field,
-            )));
-            if required {
-                return Err(PdfRequestError::Extract(failure));
+                scope,
+                fields,
+                annotations.as_ref(),
+            ) {
+                Ok(result) => result,
+                Err(error) => {
+                    let failure = engine.pdf_inspection_failure(
+                        policy,
+                        destination,
+                        scope,
+                        "messages.*.content.*.file.pdf",
+                    );
+                    verdict = verdict.merge(record(&failure));
+                    if failure.is_blocked() {
+                        return Err(PdfRequestError::Scan(error));
+                    }
+                    continue;
+                }
+            };
+            let explicit_block = outcome.is_blocked() && !redaction_required;
+            if let Some(combined) = &mut combined {
+                if outcome.action.rank() > combined.action.rank() {
+                    combined.action = outcome.action;
+                }
+                combined.findings.extend(outcome.findings);
+                combined.shadow.extend(outcome.shadow);
+            } else {
+                combined = Some(outcome);
             }
-        }
-        if batch.fields.is_empty() {
-            return Ok(verdict);
-        }
-        let annotations = self
-            .nlp_annotations(
-                engine.pdf_nlp_fields(policy, destination, &mut batch.fields),
-                "input",
-                None,
-            )
-            .await;
-        let (outcome, redaction_required) = match engine.inspect_pdf_fields(
-            policy,
-            destination,
-            &mut batch.fields,
-            annotations.as_ref(),
-        ) {
-            Ok(result) => result,
-            Err(error) => {
-                record(&engine.pdf_inspection_failure(
-                    policy,
-                    destination,
-                    "messages.*.content.*.file.pdf",
-                ));
-                return Err(PdfRequestError::Scan(error));
+            if explicit_block {
+                requires_redaction = false;
+                break;
             }
-        };
-        verdict = verdict.merge(record(&outcome));
-        if outcome.is_blocked() {
-            return Err(PdfRequestError::Finding { redaction_required });
+            requires_redaction |= redaction_required;
+        }
+        if let Some(outcome) = combined {
+            verdict = verdict.merge(record(&outcome));
+            if outcome.is_blocked() {
+                return Err(PdfRequestError::Finding {
+                    redaction_required: requires_redaction,
+                });
+            }
         }
         Ok(verdict)
     }

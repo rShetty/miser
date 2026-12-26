@@ -117,6 +117,36 @@ Verify both allowed and blocked traffic, and verify at least one analyzer
 finding with a synthetic request. Use the [DLP rollout and probes](DLP.md#14-operational-runbook)
 for the policy example and expected outcomes. Restrict `/metrics` to operators.
 
+### Optional PDF OCR worker
+
+The standard deploy neither installs the local OCR add-on nor enables OCR in
+any policy. On a Linux systemd host with `uv` and a system CPython 3.12 or 3.13,
+install the worker from the same checkout as the gateway. Use a root-managed
+install directory; the socket-activated worker runs as a separate, unprivileged
+user with no network access or gateway credentials.
+
+From the repository root, as an administrator:
+
+```bash
+install -d -m 0755 /opt/miser-pdf-ocr
+install -m 0644 addons/pdf-ocr/{ocr.py,worker.py,pyproject.toml,uv.lock} /opt/miser-pdf-ocr/
+uv sync --project /opt/miser-pdf-ocr --locked --no-dev --no-managed-python --python /usr/bin/python3
+addons/pdf-ocr/fetch-tessdata.sh /opt/miser-pdf-ocr/tessdata
+install -m 0644 deploy/{miser-pdf-ocr.socket,miser-pdf-ocr@.service} /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now miser-pdf-ocr.socket
+```
+
+Keep `MISER_DLP_PDF_WORKER=/usr/local/bin/miser-pdf-worker` and add
+`MISER_DLP_PDF_OCR_SOCKET=/run/miser-pdf-ocr.sock` in the managed gateway
+service environment. Restart the gateway and check readiness. Neither variable
+changes policy by itself. Start with `pdf_attachments = true`, `pdf_ocr = true`
+on a monitor shadow attached to a dedicated test key. Confirm a clean inline
+scan is forwarded unchanged and synthetic raster text is detected. Then verify
+blocking on that key before considering wider enforcement. To stop OCR without
+changing text inspection, remove `pdf_ocr` from the policy first; stopping the
+worker while an enforced OCR policy is active will reject its PDF traffic.
+
 ## Failure diagnosis
 
 ### Production deployment fails before SSH

@@ -1,0 +1,14 @@
+[Unit]
+Description=Miser PDF OCR socket
+
+[Socket]
+ListenStream=/run/miser-pdf-ocr.sock
+SocketUser=miser
+SocketMode=0600
+Accept=yes
+MaxConnections=1
+Backlog=1
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
