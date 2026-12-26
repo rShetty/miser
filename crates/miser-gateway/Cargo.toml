@@ -1,10 +1,20 @@
 [package]
 name = "miser-gateway"
+default-run = "miser-gateway"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+
+[features]
+# The parser requires a newer compiler than the gateway's base build.
+pdf-worker = ["dep:libc", "dep:lopdf", "dep:roxmltree"]
+
+[[bin]]
+name = "miser-pdf-worker"
+path = "src/bin/miser-pdf-worker.rs"
+required-features = ["pdf-worker"]
 
 [dependencies]
 anyhow.workspace = true
@@ -15,6 +25,7 @@ bytes.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 http.workspace = true
+lopdf = { version = "=0.48.0", default-features = false, optional = true }
 miser-classifier = { path = "../miser-classifier" }
 miser-dlp = { path = "../miser-dlp" }
 miser-policy = { path = "../miser-policy" }
@@ -24,6 +35,7 @@ prometheus.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 ring.workspace = true
+roxmltree = { version = "=0.21.3", default-features = false, optional = true }
 serde.workspace = true
 sha2.workspace = true
 serde_json.workspace = true
@@ -36,7 +48,11 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
 [dev-dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 proptest = "1"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

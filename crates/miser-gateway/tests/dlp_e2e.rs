@@ -10,7 +10,7 @@
 
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -295,7 +295,11 @@ impl Harness {
         Self::start_configured(approval, None).await
     }
 
-    async fn start_configured(approval: bool, nlp_socket: Option<&std::path::Path>) -> Self {
+    async fn start_configured(approval: bool, nlp_socket: Option<&Path>) -> Self {
+        Self::start_with_pdf(approval, nlp_socket, None).await
+    }
+
+    async fn start_with_pdf(approval: bool, nlp_socket: Option<&Path>, pdf: Option<&Path>) -> Self {
         let upstream_state = Arc::new(UpstreamState::default());
         let upstream_app = Router::new()
             .route("/chat/completions", post(upstream_chat))
@@ -414,7 +418,11 @@ queue_capacity = 256
             .env_remove("MISER_DLP_PROPOSER_TOKEN")
             .env_remove("MISER_DLP_APPROVER_TOKEN")
             .env_remove("MISER_DLP_SIGNING_SEED")
-            .env_remove("MISER_DLP_NLP_SOCKET");
+            .env_remove("MISER_DLP_NLP_SOCKET")
+            .env_remove("MISER_DLP_PDF_WORKER");
+        if let Some(worker) = pdf {
+            command.env("MISER_DLP_PDF_WORKER", worker);
+        }
         if let Some(socket) = nlp_socket {
             command.env("MISER_DLP_NLP_SOCKET", socket);
         }
@@ -538,6 +546,29 @@ queue_capacity = 256
             .expect("chat request")
     }
 
+    #[cfg(feature = "pdf-worker")]
+    async fn pdf_chat(&self, key: &str, part: &Value) -> reqwest::Response {
+        self.client
+            .post(format!("{}/v1/chat/completions", self.base))
+            .bearer_auth(key)
+            .json(
+                &json!({"model":"auto", "messages":[{"role":"user", "content":[
+                    {"type":"text", "text":"Summarize the attached report."}, part
+                ]}]}),
+            )
+            .send()
+            .await
+            .expect("PDF chat request")
+    }
+
+    #[cfg(feature = "pdf-worker")]
+    async fn set_dlp_policy(&self, name: &str, policy: Value) {
+        let (status, body) = self
+            .admin_json("PUT", &format!("/admin/dlp/policies/{name}"), policy)
+            .await;
+        assert_eq!(status, StatusCode::OK, "policy update failed: {body}");
+    }
+
     async fn patch_dlp(&self, body: Value) {
         let response = self
             .client
@@ -635,6 +666,299 @@ async fn spawn_server(app: Router, addr: SocketAddr) -> (SocketAddr, tokio::task
 
 fn header<'a>(response: &'a reqwest::Response, name: &str) -> Option<&'a str> {
     response.headers().get(name).and_then(|v| v.to_str().ok())
+}
+
+#[cfg(feature = "pdf-worker")]
+const PDF_WORKER: Option<&str> = Some(env!("CARGO_BIN_EXE_miser-pdf-worker"));
+#[cfg(not(feature = "pdf-worker"))]
+const PDF_WORKER: Option<&str> = None;
+
+fn pdf_worker() -> Option<&'static Path> {
+    PDF_WORKER.map(Path::new)
+}
+
+#[cfg(feature = "pdf-worker")]
+fn pdf_fixture(
+    text: &str,
+    title: Option<&str>,
+    note: Option<&str>,
+    pages: usize,
+    encrypted: bool,
+) -> Vec<u8> {
+    use lopdf::{Document, Object, Stream, dictionary, text_string};
+    let mut pdf = Document::with_version("1.7");
+    let tree = pdf.new_object_id();
+    let font = pdf.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding"
+    });
+    let content = pdf.add_object(Stream::new(
+        dictionary! {},
+        format!("BT /F1 12 Tf ({text}) Tj ET").into_bytes(),
+    ));
+    let mut kids = Vec::new();
+    for _ in 0..pages {
+        let mut page = dictionary! { "Type" => "Page", "Parent" => tree, "Contents" => content };
+        if let Some(note) = note {
+            page.set("Annots", vec![dictionary! {"Type" => "Annot", "Subtype" => "Text", "Contents" => text_string(note),
+                "Rect" => vec![0.into(), 0.into(), 100.into(), 100.into()]}.into()]);
+        }
+        kids.push(Object::Reference(pdf.add_object(page)));
+    }
+    pdf.objects.insert(
+        tree,
+        dictionary! {"Type" => "Pages", "Kids" => kids, "Count" => pages as i64,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Resources" => dictionary! {"Font" => dictionary! {"F1" => font}}}
+        .into(),
+    );
+    let catalog = pdf.add_object(dictionary! {"Type" => "Catalog", "Pages" => tree});
+    pdf.trailer.set("Root", catalog);
+    if let Some(title) = title {
+        let info = pdf.add_object(dictionary! {"Title" => text_string(title)});
+        pdf.trailer.set("Info", info);
+    }
+    if encrypted {
+        // The worker must reject the encryption flag without processing it.
+        pdf.trailer.set("Encrypt", Object::Null);
+    }
+    let mut bytes = Vec::new();
+    pdf.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+#[cfg(feature = "pdf-worker")]
+fn pdf_part(bytes: &[u8], data_url: bool) -> Value {
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    json!({"type":"file","file":{"filename":"fixture.pdf","file_data":if data_url {
+        format!("data:application/pdf;base64,{data}")
+    } else { data }}})
+}
+
+#[cfg(feature = "pdf-worker")]
+#[tokio::test]
+async fn pdf_attachments_enforce_or_observe_without_rewriting() {
+    let h = Harness::start_with_pdf(false, None, pdf_worker()).await;
+    for (name, policy) in [
+        (
+            "pdf-block",
+            json!({"mode":"enforce","pdf_attachments":true,"rules":{"email":{"action":"block"},"api_key":{"action":"block"},"aadhaar_india":{"action":"block"}}}),
+        ),
+        (
+            "pdf-redact",
+            json!({"mode":"enforce","pdf_attachments":true,"rules":{"email":{"action":"redact"}}}),
+        ),
+        (
+            "pdf-monitor",
+            json!({"mode":"monitor","pdf_attachments":true,"rules":{"email":{"action":"block"}}}),
+        ),
+        (
+            "pdf-shadow",
+            json!({"mode":"enforce","shadow_policies":["pdf-monitor"],"rules":["email"]}),
+        ),
+    ] {
+        h.set_dlp_policy(name, policy).await;
+    }
+    let block = h.create_key(Some("pdf-block")).await;
+    let redact = h.create_key(Some("pdf-redact")).await;
+    let monitor = h.create_key(Some("pdf-monitor")).await;
+    let shadow = h.create_key(Some("pdf-shadow")).await;
+    let off = h.create_key(Some("standard")).await;
+    let email = sample_email();
+    let clean = pdf_part(
+        &pdf_fixture("Quarterly summary", None, None, 1, false),
+        true,
+    );
+    let email_pdf = pdf_part(&pdf_fixture(&email, None, None, 1, false), true);
+    let metadata = pdf_part(
+        &pdf_fixture("Quarterly summary", Some(&email), None, 1, false),
+        false,
+    );
+    let annotation = pdf_part(
+        &pdf_fixture("Quarterly summary", None, Some(&email), 1, false),
+        false,
+    );
+    let credential = ["api_key=", "synthetic_pdf_31c679b43d025ee79"].concat();
+    let aadhaar = ["2341", "2341", "2346"].join(" ");
+    for part in [
+        &email_pdf,
+        &metadata,
+        &annotation,
+        &pdf_part(&pdf_fixture(&credential, None, None, 1, false), false),
+        &pdf_part(&pdf_fixture(&aadhaar, None, None, 1, false), false),
+    ] {
+        let reply = h.pdf_chat(&block, part).await;
+        assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+        assert_eq!(header(&reply, "x-miser-dlp"), Some("blocked"));
+        let text = reply.text().await.unwrap();
+        assert!(
+            text.contains("dlp_blocked")
+                && !text.contains(&email)
+                && !text.contains(&credential)
+                && !text.contains(&aadhaar)
+        );
+    }
+    let reply = h.pdf_chat(&redact, &email_pdf).await;
+    assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        reply.json::<Value>().await.unwrap()["error"]["code"],
+        "dlp_pdf_redaction_unsupported"
+    );
+    assert_eq!(h.upstream_count().await, 0);
+    for (key, part, verdict) in [
+        (&block, &clean, "clean"),
+        (&monitor, &email_pdf, "tagged"),
+        (&shadow, &metadata, "clean"),
+        (&off, &email_pdf, "clean"),
+    ] {
+        let reply = h.pdf_chat(key, part).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(header(&reply, "x-miser-dlp"), Some(verdict));
+        assert_eq!(
+            h.upstream.requests.lock().await.last().unwrap()["messages"][0]["content"][1],
+            *part
+        );
+    }
+    h.wait_for_sentiel(|events| {
+        let found = |rule: &str, suffix: &str, policy: &str| {
+            events.iter().any(|(_, e)| {
+                e["data"]["policy"] == policy
+                    && e["data"]["findings"].as_array().is_some_and(|findings| {
+                        findings.iter().any(|f| {
+                            f["rule"] == rule
+                                && f["field"].as_str().is_some_and(|field| {
+                                    field.starts_with("messages[0].content[1].file.pdf.")
+                                        && field.ends_with(suffix)
+                                })
+                        })
+                    })
+            })
+        };
+        found("email", "page[0]", "pdf-block")
+            && found("email", "metadata[0]", "pdf-block")
+            && found("email", "annotation[0]", "pdf-block")
+            && found("email", "metadata[0]", "pdf-monitor")
+            && found("api_key", "page[0]", "pdf-block")
+            && found("aadhaar_india", "page[0]", "pdf-block")
+    })
+    .await;
+    let events = serde_json::to_string(
+        &h.sentiel_events()
+            .await
+            .into_iter()
+            .map(|(_, e)| e)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let logs = h.shutdown().await;
+    for raw in [&email, &credential, &aadhaar] {
+        assert!(!events.contains(raw) && !logs.contains(raw));
+    }
+}
+
+#[cfg(feature = "pdf-worker")]
+#[tokio::test]
+async fn pdf_attachments_fail_closed_on_malformed_unavailable_and_bounded_inputs() {
+    let h = Harness::start_with_pdf(false, None, pdf_worker()).await;
+    let passed = json!({"pdf_attachments":true,"rules":{"email":{"action":"block"}}});
+    h.set_dlp_policy("pdf-required", passed.clone()).await;
+    h.set_dlp_policy(
+        "pdf-observe",
+        json!({"mode":"monitor","pdf_attachments":true,"rules":["email"]}),
+    )
+    .await;
+    let enforce = h.create_key(Some("pdf-required")).await;
+    let observe = h.create_key(Some("pdf-observe")).await;
+    let malformed = pdf_part(b"%PDF-1.7\n%%EOF\n", false);
+    let oversized = pdf_part(&vec![b' '; 512 * 1024 + 1], false);
+    for (part, status, code) in [
+        (&malformed, 422, "dlp_pdf_malformed"),
+        (
+            &pdf_part(&pdf_fixture("Synthetic page", None, None, 1, true), false),
+            422,
+            "dlp_pdf_encrypted",
+        ),
+        (&oversized, 413, "dlp_pdf_limit_exceeded"),
+        (
+            &pdf_part(&pdf_fixture("Synthetic page", None, None, 33, false), false),
+            413,
+            "dlp_pdf_limit_exceeded",
+        ),
+        (
+            &pdf_part(&pdf_fixture("", None, None, 1, false), false),
+            422,
+            "dlp_pdf_no_text",
+        ),
+        (
+            &json!({"type":"file","file":{"filename":"unavailable.pdf","file_data":"https://example.invalid/report.pdf"}}),
+            422,
+            "dlp_pdf_unsupported",
+        ),
+    ] {
+        let reply = h.pdf_chat(&enforce, part).await;
+        assert_eq!(reply.status().as_u16(), status);
+        assert_eq!(header(&reply, "x-miser-dlp"), Some("blocked"));
+        assert_eq!(reply.json::<Value>().await.unwrap()["error"]["code"], code);
+    }
+    assert_eq!(h.upstream_count().await, 0);
+    let allowed = h.pdf_chat(&observe, &malformed).await;
+    assert_eq!(allowed.status(), StatusCode::OK);
+    assert_eq!(header(&allowed, "x-miser-dlp"), Some("tagged"));
+    h.wait_for_sentiel(|events| {
+        events.iter().any(|(_, e)| {
+            e["data"]["policy"] == "pdf-observe"
+                && e["data"]["findings"][0]["rule"] == "pdf_inspection_failed"
+        })
+    })
+    .await;
+    h.shutdown().await;
+
+    let absent = Harness::start().await;
+    absent.set_dlp_policy("pdf-required", passed).await;
+    let key = absent.create_key(Some("pdf-required")).await;
+    let clean = pdf_part(&pdf_fixture("Synthetic page", None, None, 1, false), false);
+    let reply = absent.pdf_chat(&key, &clean).await;
+    assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        reply.json::<Value>().await.unwrap()["error"]["code"],
+        "dlp_pdf_unavailable"
+    );
+    assert_eq!(absent.upstream_count().await, 0);
+    absent.shutdown().await;
+}
+
+#[cfg(all(unix, feature = "pdf-worker"))]
+#[tokio::test]
+async fn pdf_attachments_time_out_before_forwarding() {
+    use std::os::unix::fs::PermissionsExt;
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let fixture =
+        Fixture(std::env::temp_dir().join(format!("pdf-timeout-{}", uuid::Uuid::new_v4())));
+    std::fs::write(&fixture.0, "#!/bin/sh\nexec /bin/sleep 12\n").unwrap();
+    std::fs::set_permissions(&fixture.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let h = Harness::start_with_pdf(false, None, Some(&fixture.0)).await;
+    h.set_dlp_policy(
+        "pdf-required",
+        json!({"mode":"enforce", "pdf_attachments":true, "rules":["email"]}),
+    )
+    .await;
+    let key = h.create_key(Some("pdf-required")).await;
+    let part = pdf_part(&pdf_fixture("Synthetic page", None, None, 1, false), false);
+    let start = Instant::now();
+    let reply = h.pdf_chat(&key, &part).await;
+    assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        reply.json::<Value>().await.unwrap()["error"]["code"],
+        "dlp_pdf_unavailable"
+    );
+    assert!((Duration::from_secs(2)..Duration::from_secs(10)).contains(&start.elapsed()));
+    assert_eq!(h.upstream_count().await, 0);
+    h.shutdown().await;
 }
 
 #[tokio::test]
@@ -1249,7 +1573,30 @@ async fn dlp_nlp_batches_labels_and_keeps_enforcement_fail_closed() {
         axum::serve(listener, analyzer).await.unwrap();
     });
     let _socket_guard = SocketGuard(socket.clone(), handle);
-    let harness = Harness::start_configured(false, Some(&socket)).await;
+    let harness = Harness::start_with_pdf(false, Some(&socket), pdf_worker()).await;
+    #[cfg(feature = "pdf-worker")]
+    let (pdf_key, birth_pdf) = {
+        harness
+            .set_dlp_policy(
+                "pdf-nlp",
+                json!({"mode":"enforce", "direction":"input", "pdf_attachments":true,
+            "nlp_entities":["date_of_birth"], "rules":{"date_of_birth":{"action":"block"}}}),
+            )
+            .await;
+        let key = harness.create_key(Some("pdf-nlp")).await;
+        let part = pdf_part(
+            &pdf_fixture(&format!("Date of birth: {DOB}"), None, None, 1, false),
+            true,
+        );
+        let blocked = harness.pdf_chat(&key, &part).await;
+        assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            blocked.json::<Value>().await.unwrap()["error"]["code"],
+            "dlp_blocked"
+        );
+        assert_eq!(harness.upstream_count().await, 0);
+        (key, part)
+    };
     let policy_path = format!("/admin/dlp/policies/{POLICY}");
     let mut policy = json!({"direction":"both", "experimental_pii":true,
         "nlp_entities":["person_name", "date_of_birth"],
@@ -1286,6 +1633,15 @@ async fn dlp_nlp_batches_labels_and_keeps_enforcement_fail_closed() {
 
     invalid.store(true, Ordering::Relaxed);
     let upstream_count = harness.upstream_count().await;
+    #[cfg(feature = "pdf-worker")]
+    {
+        let failed_pdf = harness.pdf_chat(&pdf_key, &birth_pdf).await;
+        assert_eq!(failed_pdf.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            failed_pdf.json::<Value>().await.unwrap()["error"]["code"],
+            "dlp_nlp_unavailable"
+        );
+    }
     let failed = harness.chat(&key, prompt, false).await;
     assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(

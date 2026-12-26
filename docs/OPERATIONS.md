@@ -104,7 +104,10 @@ forward edits to policy tables. Keep production policy settings in an
 operator-managed startup config or in a validated overlay outside the deploy
 checkout; point the service at the resulting config with a systemd drop-in.
 Keep the sidecar unit and its private `MISER_DLP_NLP_SOCKET` setting in managed
-service configuration. Make the prior policy version recoverable without
+service configuration. For [opt-in PDF inspection](DLP.md#inline-pdf-attachments),
+set `MISER_DLP_PDF_WORKER=/usr/local/bin/miser-pdf-worker` in the gateway's
+managed environment. Deployment installs the worker but does not enable it.
+Make the prior policy version recoverable without
 removing policy names that keys still reference.
 
 After every deploy or restart, check `GET /admin/dlp` for the effective modes

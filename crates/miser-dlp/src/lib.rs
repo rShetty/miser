@@ -133,6 +133,16 @@ impl Outcome {
     }
 }
 
+fn pdf_failure_finding(field: &str) -> Finding {
+    Finding {
+        rule: "pdf_inspection_failed".into(),
+        severity: DlpSeverity::Medium,
+        field: field.into(),
+        count: 1,
+        spans: Vec::new(),
+    }
+}
+
 struct CompiledRule {
     name: String,
     qualified: Option<String>,
@@ -164,10 +174,23 @@ struct PolicyRoutes {
     routes: Vec<CompiledPolicy>,
     shadows: Vec<String>,
     bounded_stream: bool,
+    pdf_attachments: bool,
     restore: Option<DlpRestoreConfig>,
 }
 
 impl PolicyRoutes {
+    fn pick_scoped(
+        &self,
+        direction: DlpDirection,
+        destination: DlpDestination,
+        pdf: bool,
+    ) -> Option<&CompiledPolicy> {
+        if pdf && !self.pdf_attachments {
+            return None;
+        }
+        self.pick(direction, destination)
+    }
+
     fn pick(
         &self,
         direction: DlpDirection,
@@ -408,14 +431,26 @@ fn policy_routes(
             ));
         }
     }
+    let routes: Vec<_> = routes
+        .iter()
+        .map(|route| compile_policy(name, policy, route))
+        .collect::<Result<_, _>>()?;
+    if policy.pdf_attachments
+        && !routes.iter().any(|route| {
+            matches!(route.direction, DlpDirection::Input | DlpDirection::Both)
+                && !route.rules.is_empty()
+        })
+    {
+        return Err(format!(
+            "DLP policy '{name}' requires an input route with rules for pdf_attachments"
+        ));
+    }
     Ok(PolicyRoutes {
         mode,
-        routes: routes
-            .iter()
-            .map(|route| compile_policy(name, policy, route))
-            .collect::<Result<_, _>>()?,
+        routes,
         shadows: policy.shadow_policies.clone(),
         bounded_stream: policy.bounded_stream == Some(true),
+        pdf_attachments: policy.pdf_attachments,
         restore: policy.restore.clone(),
     })
 }
@@ -660,6 +695,28 @@ impl DlpEngine {
         policy_name: &str,
         direction: DlpDirection,
         destination: DlpDestination,
+        redactor: Option<&mut Redactor<'_>>,
+        annotations: Option<&[Vec<NlpSpan>]>,
+        visit_fields: impl FnOnce(&mut dyn FnMut(&str, &mut String)),
+    ) -> Result<Outcome, DlpError> {
+        self.inspect_scoped_fields(
+            policy_name,
+            direction,
+            destination,
+            false,
+            redactor,
+            annotations,
+            visit_fields,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inspect_scoped_fields(
+        &self,
+        policy_name: &str,
+        direction: DlpDirection,
+        destination: DlpDestination,
+        pdf: bool,
         mut redactor: Option<&mut Redactor<'_>>,
         annotations: Option<&[Vec<NlpSpan>]>,
         visit_fields: impl FnOnce(&mut dyn FnMut(&str, &mut String)),
@@ -671,12 +728,12 @@ impl DlpEngine {
             .policies
             .get(policy_name)
             .ok_or_else(|| DlpError::UnknownPolicy(policy_name.to_string()))?;
-        let primary = selected.pick(direction, destination);
+        let primary = selected.pick_scoped(direction, destination, pdf);
         let mut shadows: Vec<_> = selected
             .shadows
             .iter()
             .filter_map(|name| {
-                let route = self.policies[name].pick(direction, destination)?;
+                let route = self.policies[name].pick_scoped(direction, destination, pdf)?;
                 Some((name, route, Outcome::default(), 0usize))
             })
             .collect();
@@ -694,7 +751,7 @@ impl DlpEngine {
                 // replacement, and cannot change the primary verdict or limit.
                 for (_, route, observed, bytes) in &mut shadows {
                     if *bytes <= self.max_scan_bytes {
-                        let _ = self.process_field(
+                        let result = self.process_field(
                             route,
                             DlpMode::Monitor,
                             field,
@@ -703,7 +760,11 @@ impl DlpEngine {
                             bytes,
                             &mut None,
                             spans,
+                            pdf,
                         );
+                        if pdf && result.is_err() {
+                            observed.findings.push(pdf_failure_finding(field));
+                        }
                     }
                 }
                 if let Some(route) = primary {
@@ -717,6 +778,7 @@ impl DlpEngine {
                             &mut scanned,
                             &mut redactor,
                             spans,
+                            pdf,
                         )
                         .err();
                 }
@@ -747,6 +809,7 @@ impl DlpEngine {
         scanned: &mut usize,
         redactor: &mut Option<&mut Redactor<'_>>,
         annotations: &[NlpSpan],
+        pdf: bool,
     ) -> Result<(), DlpError> {
         if text.is_empty() {
             return Ok(());
@@ -903,7 +966,7 @@ impl DlpEngine {
         }
         outcome.action = merge_action(outcome.action, field_action);
 
-        if mode == DlpMode::Enforce && field_action == DlpAction::Redact {
+        if !pdf && mode == DlpMode::Enforce && field_action == DlpAction::Redact {
             let mut spans: Vec<(usize, usize, usize)> = hits
                 .iter()
                 .filter(|hit| policy.rules[hit.rule].action == DlpAction::Redact)
