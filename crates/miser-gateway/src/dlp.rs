@@ -14,12 +14,17 @@ use std::time::Duration;
 
 use miser_dlp::{DlpEngine, Outcome};
 use miser_types::{DlpConfig, DlpMode, DlpSentielConfig, DlpSeverity};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::sync::mpsc;
+use uuid::Uuid;
 
+use crate::dlp_approval::{
+    ApprovalRecord, DlpApprovalConfig, MAX_CANDIDATE_BYTES, PendingChanges, SignedGeneration,
+};
 use crate::metrics::Metrics;
 
 const DLP_HISTORY_LIMIT: usize = 20;
@@ -35,13 +40,20 @@ struct RuntimeState {
     engine: Arc<DlpEngine>,
     config: DlpConfig,
     generation: u64,
+    signature: Option<SignedGeneration>,
     history: VecDeque<HistoryEntry>,
+    approval: Option<ApprovalRuntime>,
 }
 
-#[derive(Clone)]
 struct HistoryEntry {
     generation: u64,
     config: DlpConfig,
+    signature: Option<SignedGeneration>,
+}
+
+struct ApprovalRuntime {
+    config: DlpApprovalConfig,
+    pending: PendingChanges,
 }
 
 /// Context attached to a DLP finding event. Metadata only: findings never
@@ -87,14 +99,36 @@ impl DlpEventContext {
 }
 
 #[derive(Debug)]
-pub enum RollbackError {
+pub enum DlpChangeError {
     Invalid(String),
     KeyPolicyConflict(String),
+    ApprovalRequired,
+    ApprovalDisabled,
+    Unauthorized,
+    PendingFull,
+    PendingNotFound,
+    StaleGeneration,
+    CandidateMismatch,
+    Integrity,
 }
 
 impl DlpRuntime {
+    #[cfg(test)]
     pub fn new(config: DlpConfig, metrics: Arc<Metrics>) -> Result<Self, String> {
+        Self::new_with_approval(config, metrics, None)
+    }
+
+    pub fn new_with_approval(
+        config: DlpConfig,
+        metrics: Arc<Metrics>,
+        approval: Option<DlpApprovalConfig>,
+    ) -> Result<Self, String> {
         let engine = Arc::new(DlpEngine::compile(&config)?);
+        let signature = approval
+            .as_ref()
+            .map(|approval| approval.sign(1, config_hash(&config), None))
+            .transpose()
+            .map_err(|_| "DLP startup generation signature verification failed".to_string())?;
         let events = if config.sentiel.enabled {
             Some(DlpEventSink::new(&config.sentiel, metrics)?)
         } else {
@@ -105,7 +139,12 @@ impl DlpRuntime {
                 engine,
                 config,
                 generation: 1,
+                signature,
                 history: VecDeque::new(),
+                approval: approval.map(|config| ApprovalRuntime {
+                    config,
+                    pending: PendingChanges::default(),
+                }),
             })),
             events,
         })
@@ -132,31 +171,18 @@ impl DlpRuntime {
         self.snapshot().policy_exists(name)
     }
 
-    /// Apply an engine-configuration change atomically. The closure receives a
-    /// clone of the current config and must leave it valid; compilation and
-    /// default-policy checks run before the swap. Sentiel sink settings are
-    /// startup-only and preserved from the running config.
-    pub fn update_engine<F>(&self, update: F) -> Result<Value, String>
-    where
-        F: FnOnce(&mut DlpConfig) -> Result<(), String>,
-    {
+    /// Apply a direct engine-configuration change atomically. Sink settings are
+    /// startup-only; changes to or from enforcement require approval when enabled.
+    pub fn update_engine(
+        &self,
+        update: impl FnOnce(&mut DlpConfig) -> Result<(), String>,
+    ) -> Result<Value, DlpChangeError> {
         let mut state = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let mut candidate = state.config.clone();
-        update(&mut candidate)?;
-        candidate.sentiel = state.config.sentiel.clone();
-        let engine = DlpEngine::compile(&candidate)?;
+        let candidate = state.updated_candidate(update)?;
         if candidate != state.config {
-            let previous = std::mem::replace(&mut state.config, candidate);
-            let previous_generation = state.generation;
-            state.history.push_back(HistoryEntry {
-                generation: previous_generation,
-                config: previous,
-            });
-            while state.history.len() > DLP_HISTORY_LIMIT {
-                state.history.pop_front();
-            }
-            state.generation = state.generation.saturating_add(1);
-            state.engine = Arc::new(engine);
+            state.allow_direct_change(&candidate)?;
+            let engine = DlpEngine::compile(&candidate).map_err(DlpChangeError::Invalid)?;
+            state.publish(candidate, engine, None)?;
         }
         Ok(status_value(&state))
     }
@@ -165,43 +191,93 @@ impl DlpRuntime {
         &self,
         generation: Option<u64>,
         key_policy_conflict: impl FnOnce(&DlpConfig) -> Option<String>,
-    ) -> Result<Value, RollbackError> {
+    ) -> Result<Value, DlpChangeError> {
         let mut state = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let target = match generation {
-            Some(generation) => state
-                .history
-                .iter()
-                .rev()
-                .find(|entry| entry.generation == generation)
-                .cloned()
-                .ok_or_else(|| {
-                    RollbackError::Invalid(format!(
-                        "no DLP configuration at generation {generation}"
-                    ))
-                })?,
-            None => state.history.back().cloned().ok_or_else(|| {
-                RollbackError::Invalid(
-                    "no previous DLP configuration is available to roll back to".to_string(),
-                )
-            })?,
-        };
-        let mut candidate = target.config;
-        if let Some(message) = key_policy_conflict(&candidate) {
-            return Err(RollbackError::KeyPolicyConflict(message));
+        let (candidate, _) = state.rollback_candidate(generation)?;
+        state.allow_direct_change(&candidate)?;
+        check_key_policies(&candidate, key_policy_conflict)?;
+        let engine = DlpEngine::compile(&candidate).map_err(DlpChangeError::Invalid)?;
+        state.publish(candidate, engine, None)?;
+        Ok(status_value(&state))
+    }
+
+    pub fn authorize_proposer(&self, credential: &str) -> Result<(), DlpChangeError> {
+        let state = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        state.authorize(|config| config.is_proposer(credential))
+    }
+
+    pub fn authorize_approver(&self, credential: &str) -> Result<(), DlpChangeError> {
+        let state = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        state.authorize(|config| config.is_approver(credential))
+    }
+
+    pub fn propose_change(
+        &self,
+        credential: &str,
+        update: impl FnOnce(&mut DlpConfig) -> Result<(), String>,
+        key_policy_conflict: impl FnOnce(&DlpConfig) -> Option<String>,
+    ) -> Result<Value, DlpChangeError> {
+        let mut state = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        state.authorize(|config| config.is_proposer(credential))?;
+        let candidate = state.updated_candidate(update)?;
+        if candidate == state.config {
+            return Err(DlpChangeError::Invalid(
+                "no DLP changes to propose".to_string(),
+            ));
         }
-        candidate.sentiel = state.config.sentiel.clone();
-        let engine = DlpEngine::compile(&candidate).map_err(RollbackError::Invalid)?;
-        let previous = std::mem::replace(&mut state.config, candidate);
-        let previous_generation = state.generation;
-        state.history.push_back(HistoryEntry {
-            generation: previous_generation,
-            config: previous,
-        });
-        while state.history.len() > DLP_HISTORY_LIMIT {
-            state.history.pop_front();
+        state.propose(candidate, None, key_policy_conflict)
+    }
+
+    pub fn propose_rollback(
+        &self,
+        credential: &str,
+        generation: Option<u64>,
+        key_policy_conflict: impl FnOnce(&DlpConfig) -> Option<String>,
+    ) -> Result<Value, DlpChangeError> {
+        let mut state = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        state.authorize(|config| config.is_proposer(credential))?;
+        let (candidate, target) = state.rollback_candidate(generation)?;
+        state.propose(candidate, Some(target), key_policy_conflict)
+    }
+
+    pub fn preview(&self, credential: &str, id: Uuid) -> Result<Value, DlpChangeError> {
+        let state = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        state.authorize(|config| config.is_approver(credential))?;
+        let approval = state
+            .approval
+            .as_ref()
+            .ok_or(DlpChangeError::ApprovalDisabled)?;
+        approval.pending.preview(id, state.generation)
+    }
+
+    pub fn approve(
+        &self,
+        credential: &str,
+        id: Uuid,
+        candidate_hash: &str,
+        key_policy_conflict: impl FnOnce(&DlpConfig) -> Option<String>,
+    ) -> Result<Value, DlpChangeError> {
+        let mut state = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let generation = state.generation;
+        let approval = state
+            .approval
+            .as_mut()
+            .ok_or(DlpChangeError::ApprovalDisabled)?;
+        if !approval.config.is_approver(credential) {
+            return Err(DlpChangeError::Unauthorized);
         }
-        state.generation = state.generation.saturating_add(1);
-        state.engine = Arc::new(engine);
+        let (mut candidate, record) = approval.pending.take(id, generation, candidate_hash)?;
+        let actual_hash = config_hash(&candidate);
+        if actual_hash != candidate_hash {
+            return Err(DlpChangeError::Integrity);
+        }
+        candidate
+            .sentiel
+            .token
+            .clone_from(&state.config.sentiel.token);
+        check_key_policies(&candidate, key_policy_conflict)?;
+        let engine = DlpEngine::compile(&candidate).map_err(DlpChangeError::Invalid)?;
+        state.publish(candidate, engine, Some((actual_hash, record)))?;
         Ok(status_value(&state))
     }
 
@@ -214,22 +290,16 @@ impl DlpRuntime {
         let state = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let mut versions = Vec::with_capacity(state.history.len() + 1);
         for entry in &state.history {
-            versions.push(json!({
-                "generation": entry.generation,
-                "config_hash": config_hash(&entry.config),
-                "mode": entry.config.mode.as_str(),
-                "default_policy": entry.config.default_policy,
-                "policies": entry.config.policies.keys().collect::<Vec<_>>(),
-            }));
+            versions.push(state.version_value(
+                entry.generation,
+                &entry.config,
+                entry.signature.as_ref(),
+            ));
         }
-        versions.push(json!({
-            "generation": state.generation,
-            "config_hash": config_hash(&state.config),
-            "mode": state.config.mode.as_str(),
-            "default_policy": state.config.default_policy,
-            "policies": state.config.policies.keys().collect::<Vec<_>>(),
-            "current": true,
-        }));
+        let mut current =
+            state.version_value(state.generation, &state.config, state.signature.as_ref());
+        current["current"] = Value::Bool(true);
+        versions.push(current);
         json!({
             "generation": state.generation,
             "versions": versions,
@@ -245,57 +315,243 @@ impl DlpRuntime {
         verdict: &str,
         mode: DlpMode,
     ) {
-        if outcome.findings.is_empty() {
-            return;
-        }
         let Some(sink) = &self.events else {
             return;
         };
-        let severity = outcome
-            .findings
-            .iter()
-            .map(|finding| finding.severity)
-            .max()
-            .unwrap_or(DlpSeverity::Medium);
-        let findings: Vec<Value> = outcome
-            .findings
-            .iter()
-            .map(|finding| {
-                json!({
-                    "rule": finding.rule,
-                    "severity": finding.severity.as_str(),
-                    "field": finding.field,
-                    "count": finding.count,
-                    "spans": finding
-                        .spans
-                        .iter()
-                        .map(|span| json!({"start": span.start, "len": span.len}))
-                        .collect::<Vec<_>>(),
-                })
+        if !outcome.findings.is_empty() {
+            emit_event(
+                sink,
+                ctx,
+                &outcome.findings,
+                outcome.action,
+                verdict,
+                mode,
+                None,
+            );
+        }
+        for shadow in &outcome.shadow {
+            emit_event(
+                sink,
+                ctx,
+                &shadow.findings,
+                miser_types::DlpAction::Tag,
+                "tagged",
+                DlpMode::Monitor,
+                Some(&shadow.policy),
+            );
+        }
+    }
+}
+
+fn emit_event(
+    sink: &DlpEventSink,
+    ctx: &DlpEventContext,
+    findings: &[miser_dlp::Finding],
+    action: miser_types::DlpAction,
+    verdict: &str,
+    mode: DlpMode,
+    shadow: Option<&str>,
+) {
+    let severity = findings
+        .iter()
+        .map(|finding| finding.severity)
+        .max()
+        .unwrap_or(DlpSeverity::Medium);
+    let findings: Vec<Value> = findings
+        .iter()
+        .map(|finding| {
+            json!({
+                "rule": finding.rule,
+                "severity": finding.severity.as_str(),
+                "field": finding.field,
+                "count": finding.count,
+                "spans": finding
+                    .spans
+                    .iter()
+                    .map(|span| json!({"start": span.start, "len": span.len}))
+                    .collect::<Vec<_>>(),
             })
-            .collect();
-        let event = json!({
-            "source": "miser",
-            "session_id": &ctx.request_id,
-            "principal_id": ctx.key_id.as_deref(),
-            "event_type": "llm_cost",
-            "severity": severity.as_str(),
-            "data": {
-                "kind": "dlp_finding",
-                "request_id": &ctx.request_id,
-                "policy": &ctx.policy,
-                "phase": ctx.phase,
-                "verdict": verdict,
-                "action": outcome.action.as_str(),
-                "mode": mode.as_str(),
-                "findings": findings,
-                "key_id": ctx.key_id.as_deref(),
-                "model": ctx.model.as_deref(),
-                "tier": ctx.tier.as_deref(),
-                "timestamp": unix_now(),
-            }
+        })
+        .collect();
+    let mut event = json!({
+        "source": "miser",
+        "session_id": &ctx.request_id,
+        "principal_id": ctx.key_id.as_deref(),
+        "event_type": "llm_cost",
+        "severity": severity.as_str(),
+        "data": {
+            "kind": "dlp_finding",
+            "request_id": &ctx.request_id,
+            "policy": shadow.unwrap_or(&ctx.policy),
+            "phase": ctx.phase,
+            "verdict": verdict,
+            "action": action.as_str(),
+            "mode": mode.as_str(),
+            "findings": findings,
+            "key_id": ctx.key_id.as_deref(),
+            "model": ctx.model.as_deref(),
+            "tier": ctx.tier.as_deref(),
+            "timestamp": unix_now(),
+        }
+    });
+    if shadow.is_some() {
+        event["data"]["enforced"] = Value::Bool(false);
+    }
+    sink.try_send(event);
+}
+
+impl RuntimeState {
+    fn updated_candidate(
+        &self,
+        update: impl FnOnce(&mut DlpConfig) -> Result<(), String>,
+    ) -> Result<DlpConfig, DlpChangeError> {
+        let mut candidate = self.config.clone();
+        update(&mut candidate).map_err(DlpChangeError::Invalid)?;
+        candidate.sentiel.clone_from(&self.config.sentiel);
+        Ok(candidate)
+    }
+
+    fn allow_direct_change(&self, candidate: &DlpConfig) -> Result<(), DlpChangeError> {
+        if self.approval.is_some() && (can_enforce(&self.config) || can_enforce(candidate)) {
+            return Err(DlpChangeError::ApprovalRequired);
+        }
+        Ok(())
+    }
+
+    fn authorize(
+        &self,
+        authenticate: impl FnOnce(&DlpApprovalConfig) -> bool,
+    ) -> Result<(), DlpChangeError> {
+        let approval = self
+            .approval
+            .as_ref()
+            .ok_or(DlpChangeError::ApprovalDisabled)?;
+        if !authenticate(&approval.config) {
+            return Err(DlpChangeError::Unauthorized);
+        }
+        Ok(())
+    }
+
+    fn rollback_candidate(
+        &self,
+        generation: Option<u64>,
+    ) -> Result<(DlpConfig, u64), DlpChangeError> {
+        let target = match generation {
+            Some(generation) => self
+                .history
+                .iter()
+                .rev()
+                .find(|entry| entry.generation == generation)
+                .ok_or_else(|| {
+                    DlpChangeError::Invalid(format!(
+                        "no DLP configuration at generation {generation}"
+                    ))
+                })?,
+            None => self.history.back().ok_or_else(|| {
+                DlpChangeError::Invalid(
+                    "no previous DLP configuration is available to roll back to".to_string(),
+                )
+            })?,
+        };
+        if let Some(approval) = &self.approval {
+            let signature = target.signature.as_ref().ok_or(DlpChangeError::Integrity)?;
+            approval
+                .config
+                .verify(target.generation, &config_hash(&target.config), signature)?;
+        }
+        let mut candidate = target.config.clone();
+        candidate.sentiel.clone_from(&self.config.sentiel);
+        Ok((candidate, target.generation))
+    }
+
+    fn propose(
+        &mut self,
+        mut candidate: DlpConfig,
+        rollback_generation: Option<u64>,
+        key_policy_conflict: impl FnOnce(&DlpConfig) -> Option<String>,
+    ) -> Result<Value, DlpChangeError> {
+        // The literal sink credential is startup-only and never stored in proposals.
+        candidate.sentiel.token = None;
+        let (hash, len) = canonical_config_hash(&candidate);
+        if len > MAX_CANDIDATE_BYTES {
+            return Err(DlpChangeError::Invalid(format!(
+                "DLP approval candidate exceeds {MAX_CANDIDATE_BYTES} canonical bytes"
+            )));
+        }
+        check_key_policies(&candidate, key_policy_conflict)?;
+        DlpEngine::compile(&candidate).map_err(DlpChangeError::Invalid)?;
+        self.approval
+            .as_mut()
+            .ok_or(DlpChangeError::ApprovalDisabled)?
+            .pending
+            .insert(self.generation, hash, candidate, rollback_generation)
+    }
+
+    fn publish(
+        &mut self,
+        config: DlpConfig,
+        engine: DlpEngine,
+        record: Option<(String, ApprovalRecord)>,
+    ) -> Result<(), DlpChangeError> {
+        let (generation, signature) = if let Some(approval) = &self.approval {
+            let generation = self
+                .generation
+                .checked_add(1)
+                .ok_or(DlpChangeError::Integrity)?;
+            let (hash, record) = match record {
+                Some((hash, record)) => (hash, Some(record)),
+                None => (config_hash(&config), None),
+            };
+            let signature = approval.config.sign(generation, hash, record)?;
+            (generation, Some(signature))
+        } else {
+            (self.generation.saturating_add(1), None)
+        };
+        self.history.push_back(HistoryEntry {
+            generation: std::mem::replace(&mut self.generation, generation),
+            config: std::mem::replace(&mut self.config, config),
+            signature: std::mem::replace(&mut self.signature, signature),
         });
-        sink.try_send(event);
+        if self.history.len() > DLP_HISTORY_LIMIT {
+            self.history.pop_front();
+        }
+        self.engine = Arc::new(engine);
+        Ok(())
+    }
+
+    fn version_value(
+        &self,
+        generation: u64,
+        config: &DlpConfig,
+        signature: Option<&SignedGeneration>,
+    ) -> Value {
+        let mut value = json!({
+            "generation": generation,
+            "config_hash": generation_hash(config, signature),
+            "mode": config.mode.as_str(),
+            "default_policy": config.default_policy,
+            "policies": config.policies.keys().collect::<Vec<_>>(),
+        });
+        decorate_generation(&mut value, config, self.approval.as_ref(), signature);
+        value
+    }
+}
+
+fn can_enforce(config: &DlpConfig) -> bool {
+    config.mode == DlpMode::Enforce
+        || config
+            .policies
+            .values()
+            .any(|policy| policy.enabled != Some(false) && policy.mode == Some(DlpMode::Enforce))
+}
+
+fn check_key_policies(
+    config: &DlpConfig,
+    key_policy_conflict: impl FnOnce(&DlpConfig) -> Option<String>,
+) -> Result<(), DlpChangeError> {
+    match key_policy_conflict(config) {
+        Some(message) => Err(DlpChangeError::KeyPolicyConflict(message)),
+        None => Ok(()),
     }
 }
 
@@ -327,15 +583,14 @@ fn resolve_sentiel_token(config: &DlpSentielConfig) -> Result<Option<String>, St
 }
 
 fn status_value(state: &RuntimeState) -> Value {
-    let masked = mask_config(&state.config);
     let sentiel = &state.config.sentiel;
-    json!({
+    let mut value = json!({
         "generation": state.generation,
-        "config_hash": config_hash(&state.config),
+        "config_hash": generation_hash(&state.config, state.signature.as_ref()),
         "mode": state.config.mode.as_str(),
         "default_policy": state.config.default_policy,
         "max_scan_bytes": state.config.max_scan_bytes,
-        "policies": masked.policies,
+        "policies": state.config.policies,
         "sentiel": {
             "enabled": sentiel.enabled,
             "url": sentiel.url,
@@ -345,28 +600,117 @@ fn status_value(state: &RuntimeState) -> Value {
             "timeout_ms": sentiel.timeout_ms,
             "queue_capacity": sentiel.queue_capacity,
         },
-    })
+    });
+    decorate_generation(
+        &mut value,
+        &state.config,
+        state.approval.as_ref(),
+        state.signature.as_ref(),
+    );
+    value
 }
 
-fn mask_config(config: &DlpConfig) -> DlpConfig {
-    let mut masked = config.clone();
-    if masked.sentiel.token.is_some() {
-        masked.sentiel.token = Some("[redacted]".to_string());
+fn decorate_generation(
+    value: &mut Value,
+    config: &DlpConfig,
+    approval: Option<&ApprovalRuntime>,
+    signature: Option<&SignedGeneration>,
+) {
+    if let Some((approval, signature)) = approval.zip(signature) {
+        value["signing"] = approval.config.signing_metadata(signature);
     }
-    masked
+    let metadata = config
+        .policies
+        .iter()
+        .map(|(name, policy)| {
+            let restore = policy.restore.as_ref().map(|restore| {
+                json!({
+                    "ttl_ms": restore.ttl_ms,
+                    "capacity": restore.capacity,
+                })
+            });
+            let enabled = policy.enabled != Some(false);
+            let mode = if enabled {
+                policy.mode.unwrap_or(config.mode)
+            } else {
+                DlpMode::Off
+            };
+            let routes = if policy.routes.is_empty() {
+                json!([{"direction": policy.direction, "action": policy.on_match}])
+            } else {
+                json!(policy.routes)
+            };
+            (
+                name.clone(),
+                json!({
+                    "policy_hash": hash_json(policy).0,
+                    "mode": mode.as_str(),
+                    "enabled": enabled,
+                    "direction": policy.direction,
+                    "on_match": policy.on_match,
+                    "route": routes,
+                    "shadow_policies": policy.shadow_policies,
+                    "qualify_redactions": policy.qualify_redactions.unwrap_or(false),
+                    "bounded_stream": policy.bounded_stream.unwrap_or(false),
+                    "experimental_pii": policy.experimental_pii.unwrap_or(false),
+                    "restore": restore,
+                }),
+            )
+        })
+        .collect::<Map<String, Value>>();
+    value["provider_destination"] = json!(config.provider_destination.unwrap_or_default());
+    value["policy_metadata"] = Value::Object(metadata);
+}
+
+fn generation_hash<'a>(
+    config: &DlpConfig,
+    signature: Option<&'a SignedGeneration>,
+) -> std::borrow::Cow<'a, str> {
+    match signature {
+        Some(signature) => std::borrow::Cow::Borrowed(&signature.config_hash),
+        None => std::borrow::Cow::Owned(config_hash(config)),
+    }
 }
 
 fn config_hash(config: &DlpConfig) -> String {
-    let mut masked = mask_config(config);
-    masked.sentiel.token = None;
-    let canonical = serde_json::to_string(&masked).unwrap_or_default();
-    let digest = Sha256::digest(canonical.as_bytes());
+    canonical_config_hash(config).0
+}
+
+fn canonical_config_hash(config: &DlpConfig) -> (String, usize) {
+    if config.sentiel.token.is_none() {
+        return hash_json(config);
+    }
+    let mut public = config.clone();
+    public.sentiel.token = None;
+    hash_json(&public)
+}
+
+fn hash_json(value: &impl Serialize) -> (String, usize) {
+    #[derive(Default)]
+    struct JsonHash {
+        digest: Sha256,
+        len: usize,
+    }
+    impl io::Write for JsonHash {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.digest.update(bytes);
+            self.len += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut canonical = JsonHash::default();
+    serde_json::to_writer(&mut canonical, value).expect("DLP configuration serializes to JSON");
+    let digest = canonical.digest.finalize();
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {
         use std::fmt::Write as _;
         let _ = write!(&mut hex, "{byte:02x}");
     }
-    hex
+    (hex, canonical.len)
 }
 
 fn unix_now() -> u64 {
@@ -620,6 +964,213 @@ mod tests {
         assert!(versions["versions"].as_array().unwrap().len() >= 3);
     }
 
+    fn approval_runtime(config: DlpConfig) -> DlpRuntime {
+        use crate::dlp_approval::tests::{APPROVER, PROPOSER, SEED};
+
+        let approval = DlpApprovalConfig::new(PROPOSER, APPROVER, &SEED, "fixture-admin").unwrap();
+        DlpRuntime::new_with_approval(config, metrics(), Some(approval)).unwrap()
+    }
+
+    fn proposal_id(proposal: &Value) -> Uuid {
+        proposal["proposal_id"].as_str().unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn commit_attests_the_candidate_and_rejects_replay_and_stale_proposals() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use ring::signature::{ED25519, UnparsedPublicKey};
+
+        use crate::dlp_approval::tests::{APPROVER, PROPOSER};
+        use crate::dlp_approval::{APPROVER_PRINCIPAL, PROPOSER_PRINCIPAL};
+
+        let runtime = approval_runtime(config());
+        let monitor = |candidate: &mut DlpConfig| {
+            candidate.mode = DlpMode::Monitor;
+            Ok(())
+        };
+        assert!(matches!(
+            runtime.update_engine(monitor),
+            Err(DlpChangeError::ApprovalRequired)
+        ));
+        assert!(matches!(
+            runtime.propose_change(APPROVER, monitor, |_| None),
+            Err(DlpChangeError::Unauthorized)
+        ));
+        let proposal = runtime.propose_change(PROPOSER, monitor, |_| None).unwrap();
+        let stale = runtime
+            .propose_change(
+                PROPOSER,
+                |candidate| {
+                    candidate.max_scan_bytes /= 2;
+                    Ok(())
+                },
+                |_| None,
+            )
+            .unwrap();
+        let id = proposal_id(&proposal);
+        let hash = proposal["candidate_hash"].as_str().unwrap();
+        assert!(matches!(
+            runtime.approve(PROPOSER, id, hash, |_| None),
+            Err(DlpChangeError::Unauthorized)
+        ));
+        assert_eq!(runtime.snapshot_with_generation().1, 1);
+        let status = runtime.approve(APPROVER, id, hash, |_| None).unwrap();
+        assert_eq!(status["mode"], "monitor");
+        assert_eq!(status["generation"], 2);
+        assert_eq!(status["config_hash"], hash);
+        let signing = &status["signing"];
+        let payload = signing["payload"].as_str().unwrap();
+        let public_key = STANDARD
+            .decode(signing["public_key"].as_str().unwrap())
+            .unwrap();
+        let signature = STANDARD
+            .decode(signing["signature"].as_str().unwrap())
+            .unwrap();
+        UnparsedPublicKey::new(&ED25519, public_key)
+            .verify(payload.as_bytes(), &signature)
+            .unwrap();
+        let signed: Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(signed["generation"], 2);
+        assert_eq!(signed["config_hash"], hash);
+        assert_eq!(signed["approval"]["proposal_id"], id.to_string());
+        assert_eq!(signed["approval"]["proposer"], PROPOSER_PRINCIPAL);
+        assert_eq!(signed["approval"]["approver"], APPROVER_PRINCIPAL);
+        for secret in [PROPOSER, APPROVER, "super-secret"] {
+            assert!(!status.to_string().contains(secret));
+        }
+        assert!(matches!(
+            runtime.approve(APPROVER, id, hash, |_| None),
+            Err(DlpChangeError::PendingNotFound)
+        ));
+        assert!(matches!(
+            runtime.approve(
+                APPROVER,
+                proposal_id(&stale),
+                stale["candidate_hash"].as_str().unwrap(),
+                |_| None,
+            ),
+            Err(DlpChangeError::StaleGeneration)
+        ));
+        assert_eq!(runtime.snapshot_with_generation().1, 2);
+    }
+
+    #[test]
+    fn approval_requires_the_exact_candidate_hash_and_consumes_a_mismatch() {
+        use crate::dlp_approval::tests::{APPROVER, PROPOSER};
+
+        let runtime = approval_runtime(config());
+        let proposal = runtime
+            .propose_change(
+                PROPOSER,
+                |candidate| {
+                    candidate.mode = DlpMode::Monitor;
+                    Ok(())
+                },
+                |_| None,
+            )
+            .unwrap();
+        let id = proposal_id(&proposal);
+        let current = runtime.status_value();
+        assert!(matches!(
+            runtime.approve(
+                APPROVER,
+                id,
+                current["config_hash"].as_str().unwrap(),
+                |_| None
+            ),
+            Err(DlpChangeError::CandidateMismatch)
+        ));
+        assert!(matches!(
+            runtime.approve(
+                APPROVER,
+                id,
+                proposal["candidate_hash"].as_str().unwrap(),
+                |_| None
+            ),
+            Err(DlpChangeError::PendingNotFound)
+        ));
+        assert_eq!(runtime.snapshot_with_generation().1, 1);
+    }
+
+    #[test]
+    fn rollback_needs_new_approval_and_rejects_tampered_history() {
+        use crate::dlp_approval::tests::{APPROVER, PROPOSER};
+
+        let mut monitor = config();
+        monitor.mode = DlpMode::Monitor;
+        let runtime = approval_runtime(monitor);
+        let enforce = |candidate: &mut DlpConfig| {
+            candidate.policies.get_mut("standard").unwrap().mode = Some(DlpMode::Enforce);
+            Ok(())
+        };
+        assert!(matches!(
+            runtime.update_engine(enforce),
+            Err(DlpChangeError::ApprovalRequired)
+        ));
+        let proposal = runtime.propose_change(PROPOSER, enforce, |_| None).unwrap();
+        let status = runtime
+            .approve(
+                APPROVER,
+                proposal_id(&proposal),
+                proposal["candidate_hash"].as_str().unwrap(),
+                |_| None,
+            )
+            .unwrap();
+        assert_eq!(status["policy_metadata"]["standard"]["mode"], "enforce");
+        assert!(matches!(
+            runtime.rollback(Some(1), |_| None),
+            Err(DlpChangeError::ApprovalRequired)
+        ));
+        let rollback = runtime
+            .propose_rollback(PROPOSER, Some(1), |_| None)
+            .unwrap();
+        assert_eq!(rollback["base_generation"], 2);
+        assert_eq!(rollback["rollback_generation"], 1);
+        assert!(matches!(
+            runtime.approve(
+                APPROVER,
+                proposal_id(&rollback),
+                rollback["candidate_hash"].as_str().unwrap(),
+                |_| Some("fixture key still requires the policy".to_string()),
+            ),
+            Err(DlpChangeError::KeyPolicyConflict(_))
+        ));
+        let rollback = runtime
+            .propose_rollback(PROPOSER, Some(1), |_| None)
+            .unwrap();
+        let rolled = runtime
+            .approve(
+                APPROVER,
+                proposal_id(&rollback),
+                rollback["candidate_hash"].as_str().unwrap(),
+                |_| None,
+            )
+            .unwrap();
+        assert_eq!(rolled["generation"], 3);
+        assert_eq!(
+            rolled["policy_metadata"]["standard"]["route"][0]["direction"],
+            "both"
+        );
+        let versions = runtime.versions_value();
+        assert_eq!(
+            versions["versions"][1]["policy_metadata"]["standard"]["mode"],
+            "enforce"
+        );
+        assert_ne!(
+            versions["versions"][0]["signing"]["signature"],
+            rolled["signing"]["signature"]
+        );
+        {
+            let mut state = runtime.inner.write().unwrap();
+            state.history.back_mut().unwrap().config.max_scan_bytes /= 2;
+        }
+        assert!(matches!(
+            runtime.propose_rollback(PROPOSER, Some(2), |_| None),
+            Err(DlpChangeError::Integrity)
+        ));
+        assert_eq!(runtime.snapshot_with_generation().1, 3);
+    }
+
     #[test]
     fn token_file_is_preferred_over_literal_token_and_missing_file_fails_startup() {
         let path =
@@ -753,9 +1304,11 @@ mod tests {
         let status = runtime.status_value();
         assert_eq!(status["sentiel"]["token_configured"], true);
         assert!(!status.to_string().contains("super-secret"));
+        assert!(status.get("signing").is_none());
+        assert_eq!(status["policy_metadata"]["standard"]["mode"], "enforce");
         assert_eq!(
-            mask_config(&runtime.config()).sentiel.token.as_deref(),
-            Some("[redacted]")
+            status["policy_metadata"]["standard"]["route"][0]["direction"],
+            "both"
         );
     }
 }

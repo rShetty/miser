@@ -1,19 +1,24 @@
 //! SSE-aware output scanning for streaming chat completions.
 //!
-//! Miser buffers an output-scanned stream until the upstream finishes, so a
-//! secret split across two SSE delta chunks is still seen as one logical
+//! By default, Miser buffers an output-scanned stream until the upstream
+//! finishes, so a secret split across two SSE delta chunks is seen as one logical
 //! field. Matching is done on the reassembled text, then sanitized chunks are
 //! rebuilt: the full sanitized text is placed in the first chunk carrying that
 //! field and later fragments for the field are emptied. Clients concatenating
 //! deltas therefore observe exactly the sanitized text, and a blocked stream
-//! returns no body bytes at all.
+//! returns no body bytes at all. Explicitly opted-in literal policies can
+//! instead use [`BoundedSse`] to release independently decided prefixes.
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
-use miser_types::{DlpDirection, DlpMode};
+use miser_types::{DlpDestination, DlpDirection};
 use serde_json::Value;
 
 use super::{DlpEngine, DlpError, Outcome};
+
+#[path = "bounded.rs"]
+mod bounded;
+pub use bounded::BoundedSse;
 
 /// Result of scanning an upstream response body with an output-capable DLP
 /// policy.
@@ -40,17 +45,20 @@ pub fn scan_output_body(
     content_type: &str,
     body: &[u8],
 ) -> Result<StreamScan, DlpError> {
-    if !engine.is_enabled() {
-        return Ok(StreamScan {
-            body: body.to_vec(),
-            outcome: Outcome::default(),
-            blocked: false,
-        });
-    }
+    scan_output_body_for(engine, policy, DlpDestination::External, content_type, body)
+}
+
+pub fn scan_output_body_for(
+    engine: &DlpEngine,
+    policy: &str,
+    destination: DlpDestination,
+    content_type: &str,
+    body: &[u8],
+) -> Result<StreamScan, DlpError> {
     if is_sse_content_type(content_type) {
-        scan_sse_body(engine, policy, body)
+        scan_sse_body_for(engine, policy, destination, body)
     } else {
-        scan_json_body(engine, policy, body)
+        scan_json_body_for(engine, policy, destination, body)
     }
 }
 
@@ -62,6 +70,15 @@ pub fn scan_json_body(
     policy: &str,
     body: &[u8],
 ) -> Result<StreamScan, DlpError> {
+    scan_json_body_for(engine, policy, DlpDestination::External, body)
+}
+
+pub fn scan_json_body_for(
+    engine: &DlpEngine,
+    policy: &str,
+    destination: DlpDestination,
+    body: &[u8],
+) -> Result<StreamScan, DlpError> {
     if !engine.is_enabled() {
         return Ok(StreamScan {
             body: body.to_vec(),
@@ -70,10 +87,10 @@ pub fn scan_json_body(
         });
     }
     let mut value: Value = serde_json::from_slice(body).map_err(|_| DlpError::MalformedStream)?;
-    if engine.mode() == DlpMode::Enforce && engine.has_output_rules(policy) && !value.is_object() {
+    if enforce_output(engine, policy, destination) && !value.is_object() {
         return Err(DlpError::MalformedStream);
     }
-    let outcome = engine.inspect_response(policy, &mut value)?;
+    let outcome = engine.inspect_response_for(policy, destination, &mut value)?;
     if outcome.is_blocked() {
         return Ok(StreamScan {
             body: Vec::new(),
@@ -101,16 +118,43 @@ struct Frame {
     modified: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum GroupKey {
-    DeltaField { choice: u64, field: String },
+    DeltaField { choice: u64, field: &'static str },
     ToolArguments { choice: u64, tool_index: u64 },
 }
 
-#[derive(Debug, Clone)]
+impl GroupKey {
+    fn field(self) -> String {
+        match self {
+            Self::DeltaField { choice, field } => format!("choices[{choice}].delta.{field}"),
+            Self::ToolArguments { choice, tool_index } => {
+                format!("choices[{choice}].delta.tool_calls[{tool_index}].function.arguments")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 enum SegmentLoc {
-    DeltaField(String),
+    DeltaField(&'static str),
     ToolArguments { tool_pos: usize },
+}
+
+impl SegmentLoc {
+    fn text_mut(self, value: &mut Value, choice: usize) -> &mut String {
+        let delta = &mut value["choices"][choice]["delta"];
+        let slot = match self {
+            Self::DeltaField(field) => &mut delta[field],
+            Self::ToolArguments { tool_pos } => {
+                &mut delta["tool_calls"][tool_pos]["function"]["arguments"]
+            }
+        };
+        let Value::String(text) = slot else {
+            unreachable!("segments are recorded only for existing string fields");
+        };
+        text
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -120,26 +164,38 @@ struct Segment {
     loc: SegmentLoc,
 }
 
+#[derive(Default)]
 struct Group {
-    field: String,
     text: String,
     segments: Vec<Segment>,
 }
 
+fn enforce_output(engine: &DlpEngine, policy: &str, destination: DlpDestination) -> bool {
+    engine.enforces_output_for(policy, destination)
+}
+
+fn wire_lines(mut rest: &str) -> impl Iterator<Item = (&str, &str)> {
+    std::iter::from_fn(move || {
+        let end = rest.find(['\r', '\n'])?;
+        let (line, ending) = rest.split_at(end);
+        let (ending, next) = ending.split_at(if ending.starts_with("\r\n") { 2 } else { 1 });
+        rest = next;
+        Some((line, ending))
+    })
+}
+
 fn parse_frames(text: &str, enforce: bool) -> Result<Vec<Frame>, DlpError> {
-    let mut rest = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut frames = Vec::new();
     let mut lines = Vec::new();
-    while let Some(end) = rest.find(['\r', '\n']) {
-        let (line, ending) = rest.split_at(end);
-        rest = if let Some(next) = ending.strip_prefix("\r\n") {
-            next
-        } else {
-            &ending[1..]
-        };
+    for (line, _) in wire_lines(text) {
         if line.is_empty() {
             if !lines.is_empty() {
-                frames.push(build_frame(std::mem::take(&mut lines), enforce)?);
+                frames.push(Frame {
+                    value: frame_value(lines.iter().map(String::as_str), enforce)?,
+                    lines: std::mem::take(&mut lines),
+                    modified: false,
+                });
             }
         } else {
             lines.push(line.to_string());
@@ -150,40 +206,101 @@ fn parse_frames(text: &str, enforce: bool) -> Result<Vec<Frame>, DlpError> {
     Ok(frames)
 }
 
-fn build_frame(lines: Vec<String>, enforce: bool) -> Result<Frame, DlpError> {
-    let mut data_lines = Vec::new();
-    for line in &lines {
-        if let Some(value) = line.strip_prefix("data:") {
-            let value = value.strip_prefix(' ').unwrap_or(value);
-            data_lines.push(value.to_string());
-        } else if line == "data" {
-            data_lines.push(String::new());
+fn data_line(line: &str) -> Option<&str> {
+    if line == "data" {
+        Some("")
+    } else {
+        line.strip_prefix("data:")
+            .map(|value| value.strip_prefix(' ').unwrap_or(value))
+    }
+}
+
+fn frame_value<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    enforce: bool,
+) -> Result<Option<Value>, DlpError> {
+    let mut lines = lines.filter_map(data_line);
+    let Some(first) = lines.next() else {
+        return Ok(None);
+    };
+    let payload = if let Some(second) = lines.next() {
+        let mut multiline = first.to_string();
+        for line in std::iter::once(second).chain(lines) {
+            multiline.push('\n');
+            multiline.push_str(line);
         }
-    }
-    if data_lines.is_empty() {
-        return Ok(Frame {
-            lines,
-            value: None,
-            modified: false,
-        });
-    }
-    let payload = data_lines.join("\n");
+        Cow::Owned(multiline)
+    } else {
+        Cow::Borrowed(first)
+    };
     if payload.trim().is_empty() || payload.trim() == "[DONE]" {
-        return Ok(Frame {
-            lines,
-            value: None,
-            modified: false,
-        });
+        return Ok(None);
     }
     let value: Value = serde_json::from_str(&payload).map_err(|_| DlpError::MalformedStream)?;
     if enforce && !value.is_object() {
         return Err(DlpError::MalformedStream);
     }
-    Ok(Frame {
-        lines,
-        value: Some(value),
-        modified: false,
-    })
+    Ok(Some(value))
+}
+
+fn visit_segments(
+    value: &Value,
+    mut visit: impl FnMut(GroupKey, usize, SegmentLoc, &str) -> Result<(), DlpError>,
+) -> Result<(), DlpError> {
+    let Some(choices) = value.get("choices").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    for (choice_pos, choice) in choices.iter().enumerate() {
+        let Some(delta) = choice.get("delta") else {
+            continue;
+        };
+        let choice_index = match choice.get("index") {
+            Some(index) => index.as_u64().ok_or(DlpError::MalformedStream)?,
+            None => choice_pos as u64,
+        };
+        for field in ["content", "reasoning", "reasoning_content", "refusal"] {
+            if let Some(chunk) = delta
+                .get(field)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                visit(
+                    GroupKey::DeltaField {
+                        choice: choice_index,
+                        field,
+                    },
+                    choice_pos,
+                    SegmentLoc::DeltaField(field),
+                    chunk,
+                )?;
+            }
+        }
+        if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            for (tool_pos, call) in calls.iter().enumerate() {
+                let Some(arguments) = call
+                    .pointer("/function/arguments")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let tool_index = match call.get("index") {
+                    Some(index) => index.as_u64().ok_or(DlpError::MalformedStream)?,
+                    None => tool_pos as u64,
+                };
+                visit(
+                    GroupKey::ToolArguments {
+                        choice: choice_index,
+                        tool_index,
+                    },
+                    choice_pos,
+                    SegmentLoc::ToolArguments { tool_pos },
+                    arguments,
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Scan an SSE body. Reassembles each choice's content, reasoning, and tool
@@ -194,6 +311,15 @@ pub fn scan_sse_body(
     policy: &str,
     body: &[u8],
 ) -> Result<StreamScan, DlpError> {
+    scan_sse_body_for(engine, policy, DlpDestination::External, body)
+}
+
+pub fn scan_sse_body_for(
+    engine: &DlpEngine,
+    policy: &str,
+    destination: DlpDestination,
+    body: &[u8],
+) -> Result<StreamScan, DlpError> {
     if !engine.is_enabled() {
         return Ok(StreamScan {
             body: body.to_vec(),
@@ -202,7 +328,7 @@ pub fn scan_sse_body(
         });
     }
     let text = std::str::from_utf8(body).map_err(|_| DlpError::MalformedStream)?;
-    let enforce = engine.mode() == DlpMode::Enforce && engine.has_output_rules(policy);
+    let enforce = enforce_output(engine, policy, destination);
     let mut frames = parse_frames(text, enforce)?;
     let max_bytes = engine.max_scan_bytes();
     let mut scanned = 0usize;
@@ -212,130 +338,44 @@ pub fn scan_sse_body(
         let Some(value) = &frame.value else {
             continue;
         };
-        let Some(choices) = value.get("choices").and_then(Value::as_array) else {
-            continue;
-        };
-        for (choice_pos, choice) in choices.iter().enumerate() {
-            let Some(delta) = choice.get("delta") else {
-                continue;
-            };
-            let choice_index = match choice.get("index") {
-                Some(index) => index.as_u64().ok_or(DlpError::MalformedStream)?,
-                None => choice_pos as u64,
-            };
-            for field in ["content", "reasoning", "reasoning_content", "refusal"] {
-                if let Some(Value::String(chunk)) = delta.get(field) {
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    scanned = scanned.saturating_add(chunk.len());
-                    if scanned > max_bytes {
-                        return Err(DlpError::TooLarge);
-                    }
-                    let key = GroupKey::DeltaField {
-                        choice: choice_index,
-                        field: field.to_string(),
-                    };
-                    let group = groups.entry(key).or_insert_with(|| Group {
-                        field: format!("choices[{choice_index}].delta.{field}"),
-                        text: String::new(),
-                        segments: Vec::new(),
-                    });
-                    group.text.push_str(chunk);
-                    group.segments.push(Segment {
-                        frame: frame_index,
-                        choice: choice_pos,
-                        loc: SegmentLoc::DeltaField(field.to_string()),
-                    });
-                }
+        visit_segments(value, |key, choice, loc, chunk| {
+            scanned = scanned.saturating_add(chunk.len());
+            if scanned > max_bytes {
+                return Err(DlpError::TooLarge);
             }
-            if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
-                for (tool_pos, call) in calls.iter().enumerate() {
-                    let Some(arguments) =
-                        call.pointer("/function/arguments").and_then(Value::as_str)
-                    else {
-                        continue;
-                    };
-                    if arguments.is_empty() {
-                        continue;
-                    }
-                    scanned = scanned.saturating_add(arguments.len());
-                    if scanned > max_bytes {
-                        return Err(DlpError::TooLarge);
-                    }
-                    let tool_index = match call.get("index") {
-                        Some(index) => index.as_u64().ok_or(DlpError::MalformedStream)?,
-                        None => tool_pos as u64,
-                    };
-                    let key = GroupKey::ToolArguments {
-                        choice: choice_index,
-                        tool_index,
-                    };
-                    let group = groups.entry(key).or_insert_with(|| Group {
-                        field: format!(
-                            "choices[{choice_index}].delta.tool_calls[{tool_index}].function.arguments"
-                        ),
-                        text: String::new(),
-                        segments: Vec::new(),
-                    });
-                    group.text.push_str(arguments);
-                    group.segments.push(Segment {
-                        frame: frame_index,
-                        choice: choice_pos,
-                        loc: SegmentLoc::ToolArguments { tool_pos },
-                    });
-                }
-            }
-        }
+            let group = groups.entry(key).or_default();
+            group.text.push_str(chunk);
+            group.segments.push(Segment {
+                frame: frame_index,
+                choice,
+                loc,
+            });
+            Ok(())
+        })?;
     }
 
     let mut outcome = Outcome::default();
-    for group in groups.values() {
-        let field = group.field.clone();
-        let mut text = group.text.clone();
-        let part = engine.inspect_text(policy, DlpDirection::Output, &field, &mut text)?;
+    for (key, mut group) in groups {
+        let part = engine.inspect_text_for(
+            policy,
+            DlpDirection::Output,
+            destination,
+            &key.field(),
+            &mut group.text,
+        )?;
+        let changed = part.changed;
         merge_outcome(&mut outcome, part);
-        if !text_changed(&group.text, &text) {
+        if !changed {
             continue;
         }
-        for (segment_index, segment) in group.segments.iter().enumerate() {
-            let replacement = if segment_index == 0 {
-                text.clone()
-            } else {
-                String::new()
-            };
+        for segment in group.segments {
             let frame = &mut frames[segment.frame];
-            if let Some(value) = frame.value.as_mut() {
-                match &segment.loc {
-                    SegmentLoc::DeltaField(field) => {
-                        if let Some(delta) = value
-                            .get_mut("choices")
-                            .and_then(Value::as_array_mut)
-                            .and_then(|choices| choices.get_mut(segment.choice))
-                            .and_then(|choice| choice.get_mut("delta"))
-                            .and_then(Value::as_object_mut)
-                        {
-                            delta.insert(field.clone(), Value::String(replacement));
-                        }
-                    }
-                    SegmentLoc::ToolArguments { tool_pos } => {
-                        if let Some(call) = value
-                            .get_mut("choices")
-                            .and_then(Value::as_array_mut)
-                            .and_then(|choices| choices.get_mut(segment.choice))
-                            .and_then(|choice| choice.get_mut("delta"))
-                            .and_then(|delta| delta.get_mut("tool_calls"))
-                            .and_then(Value::as_array_mut)
-                            .and_then(|calls| calls.get_mut(*tool_pos))
-                        {
-                            if let Some(arguments) = call.pointer_mut("/function/arguments") {
-                                *arguments = Value::String(replacement);
-                            }
-                        }
-                    }
-                }
-            }
-            frames[segment.frame].modified = true;
+            let value = frame
+                .value
+                .as_mut()
+                .expect("segments belong to data frames");
+            *segment.loc.text_mut(value, segment.choice) = std::mem::take(&mut group.text);
+            frame.modified = true;
         }
     }
 
@@ -361,7 +401,7 @@ pub fn scan_sse_body(
                 let data = serde_json::to_string(value).map_err(|_| DlpError::MalformedStream)?;
                 let mut wrote_data = false;
                 for line in &frame.lines {
-                    if line.starts_with("data:") || line == "data" {
+                    if data_line(line).is_some() {
                         if !wrote_data {
                             rebuilt.push_str("data: ");
                             rebuilt.push_str(&data);
@@ -394,10 +434,6 @@ pub fn scan_sse_body(
     })
 }
 
-fn text_changed(before: &str, after: &str) -> bool {
-    before != after
-}
-
 fn merge_outcome(total: &mut Outcome, part: Outcome) {
     if part.action.rank() > total.action.rank() {
         total.action = part.action;
@@ -406,6 +442,17 @@ fn merge_outcome(total: &mut Outcome, part: Outcome) {
         total.changed = true;
     }
     total.findings.extend(part.findings);
+    for shadow in part.shadow {
+        if let Some(existing) = total
+            .shadow
+            .iter_mut()
+            .find(|entry| entry.policy == shadow.policy)
+        {
+            existing.findings.extend(shadow.findings);
+        } else {
+            total.shadow.push(shadow);
+        }
+    }
 }
 
 #[cfg(test)]

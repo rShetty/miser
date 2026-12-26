@@ -45,6 +45,8 @@ pub struct Metrics {
     pub dlp_redactions_total: IntCounter,
     /// Findings by rule, policy, direction, and action (bounded by config).
     pub dlp_findings_labeled_total: IntCounterVec,
+    /// Shadow findings by rule, policy and direction; they never enforce.
+    pub dlp_shadow_findings_total: IntCounterVec,
     /// Blocked scans by policy, direction, and action.
     pub dlp_blocked_labeled_total: IntCounterVec,
     /// Redacted scans by policy, direction, and action.
@@ -125,6 +127,13 @@ impl Metrics {
             ),
             &["rule", "policy", "direction", "action"],
         )?;
+        let dlp_shadow_findings_total = IntCounterVec::new(
+            Opts::new(
+                "miser_dlp_shadow_findings_total",
+                "Observed DLP shadow findings.",
+            ),
+            &["rule", "policy", "direction"],
+        )?;
         let dlp_blocked_labeled_total = IntCounterVec::new(
             Opts::new(
                 "miser_dlp_blocked_labeled_total",
@@ -173,6 +182,7 @@ impl Metrics {
         registry.register(Box::new(dlp_blocked_total.clone()))?;
         registry.register(Box::new(dlp_redactions_total.clone()))?;
         registry.register(Box::new(dlp_findings_labeled_total.clone()))?;
+        registry.register(Box::new(dlp_shadow_findings_total.clone()))?;
         registry.register(Box::new(dlp_blocked_labeled_total.clone()))?;
         registry.register(Box::new(dlp_redactions_labeled_total.clone()))?;
         registry.register(Box::new(dlp_events_sent_total.clone()))?;
@@ -197,6 +207,7 @@ impl Metrics {
             dlp_blocked_total,
             dlp_redactions_total,
             dlp_findings_labeled_total,
+            dlp_shadow_findings_total,
             dlp_blocked_labeled_total,
             dlp_redactions_labeled_total,
             dlp_events_sent_total,

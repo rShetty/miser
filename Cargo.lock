@@ -857,7 +857,9 @@ version = "0.1.0"
 dependencies = [
  "miser-types",
  "regex",
+ "serde",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -881,6 +883,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64",
  "bytes",
  "clap",
  "futures-util",
@@ -895,9 +898,11 @@ dependencies = [
  "proptest",
  "rand 0.10.2",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "tokio",
  "toml",
  "tower",
@@ -905,6 +910,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

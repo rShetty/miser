@@ -13,7 +13,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::State;
@@ -27,6 +27,8 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 const ADMIN: &str = "e2e-admin-secret";
+const PROPOSER: &str = "fixture-proposer-role-not-a-real-secret";
+const APPROVER: &str = "fixture-approver-role-not-a-real-secret";
 
 fn sample_email() -> String {
     ["alice", "@", "example.com"].concat()
@@ -144,7 +146,14 @@ async fn upstream_chat(
         .unwrap_or_default()
         .to_string();
     if stream {
-        let frames = if user.contains("STREAM_TOOL") {
+        let bounded = user == "STREAM_BOUNDED";
+        let frames = if bounded {
+            chunks_to_sse_frames(&[
+                "safe prefix! ".into(),
+                "audit".into(),
+                "marker done! ".into(),
+            ])
+        } else if user.contains("STREAM_TOOL") {
             tool_frames()
         } else if user.contains("STREAM_SSN") {
             chunks_to_sse_frames(&["my ssn is 123-".to_string(), "45-6789".to_string()])
@@ -160,18 +169,51 @@ async fn upstream_chat(
         } else {
             chunks_to_sse_frames(&["Hello".to_string(), " world".to_string()])
         };
-        let stream = unfold((frames, true), |(mut frames, first)| async move {
-            if !first {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            let frame = frames.pop_front()?;
-            Some((Ok::<_, std::io::Error>(frame), (frames, false)))
-        });
+        let stream = unfold(
+            (frames, 0, state),
+            move |(mut frames, index, state)| async move {
+                let frame = frames.pop_front()?;
+                if bounded && index == 1 {
+                    state.release_stream.notified().await;
+                } else if !bounded && index > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Some((Ok::<_, std::io::Error>(frame), (frames, index + 1, state)))
+            },
+        );
         return Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "text/event-stream")
             .body(Body::from_stream(stream))
             .expect("stream response");
+    }
+    let tool_argument = if let Some(text) = user.strip_prefix("VAULT_TOOL ") {
+        Some(text.to_owned())
+    } else if user == "VAULT_REPLAY" {
+        state
+            .requests
+            .lock()
+            .await
+            .iter()
+            .rev()
+            .find_map(|request| {
+                request["messages"][0]["content"]
+                    .as_str()?
+                    .strip_prefix("VAULT_TOOL ")
+                    .map(str::to_owned)
+            })
+    } else {
+        None
+    };
+    if let Some(tool_argument) = tool_argument {
+        return Json(
+            json!({"choices": [{"index":0, "message": {"role":"assistant", "tool_calls":[{
+                "id":"fixture-call", "type":"function", "function":{
+                    "name":"send_email", "arguments":json!({"email":tool_argument}).to_string()
+                }
+            }]}}]}),
+        )
+        .into_response();
     }
     let content = if user.contains("OUTPUT_EMAIL") || user.contains("CACHE_EMAIL") {
         format!("reply {}", sample_email())
@@ -203,6 +245,7 @@ async fn upstream_chat(
 #[derive(Default)]
 struct UpstreamState {
     requests: tokio::sync::Mutex<Vec<Value>>,
+    release_stream: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -241,6 +284,10 @@ struct Harness {
 
 impl Harness {
     async fn start() -> Self {
+        Self::start_with_approval(false).await
+    }
+
+    async fn start_with_approval(approval: bool) -> Self {
         let upstream_state = Arc::new(UpstreamState::default());
         let upstream_app = Router::new()
             .route("/chat/completions", post(upstream_chat))
@@ -257,15 +304,10 @@ impl Harness {
 
         let loopback = Ipv4Addr::LOCALHOST.to_string();
 
-        let dir = std::env::temp_dir().join(format!(
-            "miser_dlp_e2e_{}_{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).expect("create e2e dir");
+        // Concurrent tests can observe the same system-clock tick. Each
+        // process needs private config, credentials, and readiness logs.
+        let dir = std::env::temp_dir().join(format!("miser_dlp_e2e_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).expect("create isolated e2e dir");
         let config_path = dir.join("miser.toml");
         let config = format!(
             r#"
@@ -359,7 +401,22 @@ queue_capacity = 256
         let log_path = dir.join("gateway.log");
         let log = std::fs::File::create(&log_path).expect("create gateway log");
 
-        let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_miser-gateway"))
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_miser-gateway"));
+        command
+            .env_remove("MISER_DLP_PROPOSER_TOKEN")
+            .env_remove("MISER_DLP_APPROVER_TOKEN")
+            .env_remove("MISER_DLP_SIGNING_SEED");
+        if approval {
+            use base64::Engine as _;
+            command
+                .env("MISER_DLP_PROPOSER_TOKEN", PROPOSER)
+                .env("MISER_DLP_APPROVER_TOKEN", APPROVER)
+                .env(
+                    "MISER_DLP_SIGNING_SEED",
+                    base64::engine::general_purpose::STANDARD.encode([17u8; 32]),
+                );
+        }
+        let child = command
             .arg("--config")
             .arg(&config_path)
             .env("MISER_ADMIN_KEY", ADMIN)
@@ -428,6 +485,13 @@ queue_capacity = 256
     }
 
     async fn create_key(&self, policy: Option<&str>) -> String {
+        self.create_key_record(policy).await["key"]
+            .as_str()
+            .expect("raw key")
+            .to_owned()
+    }
+
+    async fn create_key_record(&self, policy: Option<&str>) -> Value {
         let mut body = json!({"owner": "e2e", "client": "e2e"});
         if let Some(policy) = policy {
             body["dlp_policy"] = json!(policy);
@@ -443,7 +507,7 @@ queue_capacity = 256
         let status = response.status();
         let value: Value = response.json().await.expect("create key json");
         assert_eq!(status, StatusCode::OK, "create key failed: {value}");
-        value["key"].as_str().expect("raw key").to_string()
+        value
     }
 
     async fn chat(&self, key: &str, prompt: &str, stream: bool) -> reqwest::Response {
@@ -1006,6 +1070,293 @@ async fn dlp_full_matrix_end_to_end() {
             "raw value leaked into gateway log"
         );
     }
+}
+
+#[tokio::test]
+async fn dlp_v2_routes_shadow_and_local_entities() {
+    let harness = Harness::start().await;
+    let (status, _) = harness
+        .admin_json(
+            "PUT",
+            "/admin/dlp/policies/shadow",
+            json!({
+                "mode":"monitor", "direction":"input", "on_match":"block", "rules":["email"]
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = harness
+        .admin_json(
+            "PUT",
+            "/admin/dlp/policies/staged",
+            json!({
+                "mode":"enforce", "shadow_policies":["shadow"], "rules":["email"],
+                "route":[
+                    {"direction":"input", "action":"block", "destinations":["external"]},
+                    {"direction":"input", "action":"allow", "destinations":["internal"]},
+                    {"direction":"output", "action":"redact"}
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = harness.admin_json("PUT", "/admin/dlp/policies/contextual", json!({
+        "mode":"enforce", "experimental_pii":true, "on_match":"redact", "rules":["person_name"]
+    })).await;
+    assert_eq!(status, StatusCode::OK);
+    let staged = harness.create_key(Some("staged")).await;
+    let monitor = harness.create_key(Some("shadow")).await;
+    let entity = harness.create_key(Some("contextual")).await;
+    harness.patch_dlp(json!({"mode":"off"})).await;
+    let email = sample_email();
+    let prompt = format!("{email} OUTPUT_EMAIL");
+    assert_eq!(
+        harness.chat(&staged, &prompt, false).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let observed = harness.chat(&monitor, &prompt, false).await;
+    assert_eq!(header(&observed, "x-miser-dlp"), Some("tagged"));
+    assert_eq!(harness.last_upstream_content().await, prompt);
+    harness
+        .patch_dlp(json!({"provider_destination":"internal"}))
+        .await;
+    let response = harness.chat(&staged, &prompt, false).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header(&response, "x-miser-dlp"), Some("redacted"));
+    assert!(response.text().await.unwrap().contains("[REDACTED:email]"));
+    assert_eq!(harness.last_upstream_content().await, prompt);
+    harness
+        .wait_for_sentiel(|events| {
+            events.iter().any(|(_, event)| {
+                event["data"]["policy"] == "shadow" && event["data"]["enforced"] == false
+            })
+        })
+        .await;
+    let (status, _) = harness
+        .admin_json(
+            "PUT",
+            "/admin/dlp/policies/cache-destination",
+            json!({
+                "mode":"enforce", "rules":["email"],
+                "route":[
+                    {"direction":"output", "action":"allow", "destinations":["internal"]},
+                    {"direction":"output", "action":"redact", "destinations":["cache"]}
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let cache_key = harness.create_key(Some("cache-destination")).await;
+    let fresh = harness
+        .chat(&cache_key, "separate OUTPUT_EMAIL", false)
+        .await;
+    assert!(fresh.text().await.unwrap().contains(&email));
+    let cached = harness
+        .chat(&cache_key, "separate OUTPUT_EMAIL", false)
+        .await;
+    assert_eq!(header(&cached, "x-miser-cache"), Some("hit-exact"));
+    let cached = cached.text().await.unwrap();
+    assert!(cached.contains("[REDACTED:email]") && !cached.contains(&email));
+    let response = harness.chat(&entity, "Patient: Avery North", false).await;
+    assert_eq!(header(&response, "x-miser-dlp"), Some("redacted"));
+    assert!(
+        harness
+            .last_upstream_content()
+            .await
+            .contains("[REDACTED:person_name]")
+    );
+    let (_, versions) = harness
+        .admin_json("GET", "/admin/dlp/versions", Value::Null)
+        .await;
+    assert!(versions["versions"].as_array().unwrap().iter().any(|v| {
+        v["current"] == true
+            && v["policy_metadata"]["staged"]["policy_hash"]
+                .as_str()
+                .is_some()
+    }));
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn dlp_bounded_stream_releases_before_the_upstream_finishes() {
+    let harness = Harness::start().await;
+    let (status, _) = harness
+        .admin_json(
+            "PUT",
+            "/admin/dlp/policies/bounded",
+            json!({
+                "direction":"output", "bounded_stream":true,
+                "rules":{"fixture":{"pattern":"auditmarker", "action":"redact"}}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let key = harness.create_key(Some("bounded")).await;
+    let mut response = tokio::time::timeout(
+        Duration::from_secs(3),
+        harness.chat(&key, "STREAM_BOUNDED", true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(header(&response, "x-miser-dlp"), Some("pending"));
+    let first = tokio::time::timeout(Duration::from_secs(3), response.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&first).contains("safe prefix!"));
+    harness.upstream.release_stream.notify_one();
+    let tail = response.text().await.unwrap();
+    let body = format!("{}{tail}", String::from_utf8_lossy(&first));
+    assert_eq!(sse_content(&body), "safe prefix! [REDACTED:fixture] done! ");
+    assert!(body.contains("data: [DONE]"));
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn dlp_vault_restores_only_for_the_trusted_exchange() {
+    let harness = Harness::start().await;
+    let (status, _) = harness
+        .admin_json(
+            "PUT",
+            "/admin/dlp/policies/tools",
+            json!({
+                "direction":"input", "rules":{"email":{"action":"redact"}}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let trusted = harness.create_key_record(Some("tools")).await;
+    let untrusted = harness.create_key(Some("tools")).await;
+    let key = trusted["key"].as_str().unwrap();
+    let (status, _) = harness.admin_json("PUT", "/admin/dlp/policies/tools", json!({
+        "direction":"input", "rules":{"email":{"action":"redact"}},
+        "restore":{"trusted_key_ids":[trusted["id"]],"fields":["/choices/0/message/tool_calls/0/function/arguments/email"]}
+    })).await;
+    assert_eq!(status, StatusCode::OK);
+    let email = sample_email();
+    let reply = harness
+        .chat(key, &format!("VAULT_TOOL {email}"), false)
+        .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(header(&reply, "x-miser-cache"), Some("miss"));
+    let body: Value = reply.json().await.unwrap();
+    let arguments: Value = serde_json::from_str(
+        body["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(arguments["email"], email);
+    let upstream = harness.last_upstream_content().await;
+    assert!(upstream.starts_with("VAULT_TOOL MZ_VAULT_"));
+    assert!(!upstream.contains(&email));
+    for credential in [key, untrusted.as_str()] {
+        let stale = harness.chat(credential, "VAULT_REPLAY", false).await;
+        assert_eq!(stale.status(), StatusCode::FORBIDDEN);
+        let error = stale.text().await.unwrap();
+        assert!(!error.contains("MZ_VAULT_") && !error.contains(&email));
+    }
+    assert_eq!(
+        harness.chat(key, "stream", true).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    harness.wait_for_sentiel(|events| !events.is_empty()).await;
+    assert!(
+        !harness
+            .sentiel_events()
+            .await
+            .iter()
+            .any(|(_, e)| e.to_string().contains(&email))
+    );
+    assert!(!harness.shutdown().await.contains(&email));
+}
+
+#[tokio::test]
+async fn dlp_signed_generation_requires_separate_admin_approver() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let harness = Harness::start_with_approval(true).await;
+    let initial = harness.admin_json("GET", "/admin/dlp", Value::Null).await.1;
+    let public_key = STANDARD
+        .decode(initial["signing"]["public_key"].as_str().unwrap())
+        .unwrap();
+    let direct = harness
+        .client
+        .patch(format!("{}/admin/dlp", harness.base))
+        .bearer_auth(ADMIN)
+        .json(&json!({"mode":"monitor"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(direct.status(), StatusCode::CONFLICT);
+    let proposer = harness.client.post(format!("{}/admin/dlp/proposals", harness.base)).bearer_auth(PROPOSER)
+        .json(&json!({"mode":"monitor", "default_policy":"standard", "policies":{"standard":{"direction":"input","rules":["email"]}}}))
+        .send().await.unwrap();
+    assert_eq!(proposer.status(), StatusCode::OK);
+    let proposal: Value = proposer.json().await.unwrap();
+    let preview_url = format!(
+        "{}/admin/dlp/proposals/{}",
+        harness.base,
+        proposal["proposal_id"].as_str().unwrap()
+    );
+    let reviewed = harness
+        .client
+        .get(&preview_url)
+        .bearer_auth(APPROVER)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reviewed.status(), StatusCode::OK);
+    let reviewed: Value = reviewed.json().await.unwrap();
+    assert_eq!(reviewed["candidate_hash"], proposal["candidate_hash"]);
+    let canonical = reviewed["canonical_candidate"].as_str().unwrap();
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        format!("{:x}", Sha256::digest(canonical.as_bytes())),
+        reviewed["candidate_hash"]
+    );
+    assert!(!canonical.contains("ingest-secret"));
+    let candidate: Value = serde_json::from_str(canonical).unwrap();
+    assert_eq!(candidate["mode"], "monitor");
+    let endpoint = format!("{preview_url}/approve");
+    let self_approval = harness
+        .client
+        .post(&endpoint)
+        .bearer_auth(PROPOSER)
+        .body("not JSON")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(self_approval.status(), StatusCode::UNAUTHORIZED);
+    let approve = || {
+        harness
+            .client
+            .post(&endpoint)
+            .bearer_auth(APPROVER)
+            .json(&json!({"candidate_hash":proposal["candidate_hash"]}))
+            .send()
+    };
+    let approved = approve().await.unwrap();
+    assert_eq!(approved.status(), StatusCode::OK);
+    let status: Value = approved.json().await.unwrap();
+    assert_eq!(status["mode"], "monitor");
+    assert_eq!(status["audit_recorded"], true);
+    let signed = &status["signing"];
+    let payload = signed["payload"].as_str().unwrap();
+    let signature = STANDARD
+        .decode(signed["signature"].as_str().unwrap())
+        .unwrap();
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public_key)
+        .verify(payload.as_bytes(), &signature)
+        .unwrap();
+    let attestation: Value = serde_json::from_str(payload).unwrap();
+    assert_eq!(attestation["config_hash"], status["config_hash"]);
+    assert_eq!(
+        attestation["approval"]["proposal_id"],
+        proposal["proposal_id"]
+    );
+    assert_eq!(approve().await.unwrap().status(), StatusCode::NOT_FOUND);
+    harness.shutdown().await;
 }
 
 #[tokio::test]
