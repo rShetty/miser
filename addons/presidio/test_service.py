@@ -125,7 +125,9 @@ class ServiceTests(unittest.TestCase):
         with contextlib.redirect_stderr(stderr):
             malformed = b'{"fields":[{"text":"\\ud800","entities":["person_name"]}]}'
             self.assertEqual(self.post(body=malformed), (400, {"error": "invalid request"}))
-            self.assertEqual(self.post([], path="/synthetic-private-value"),
+            # Unknown routes close without reading a body. Probe the route
+            # without racing that close against a separate body write.
+            self.assertEqual(self.post(body=b"", path="/synthetic-private-value"),
                              (404, {"error": "unknown endpoint"}))
             self.assertEqual(self.post([field("Synthetic failure input", "person_name")]),
                              (500, {"error": "analysis failed"}))
