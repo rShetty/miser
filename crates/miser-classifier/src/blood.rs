@@ -136,10 +136,10 @@ impl ClassifierBackend for BloodClassifier {
         tokio::task::spawn_blocking(move || {
             // The blocking task can outlive an aborted classification future.
             let _library = library;
-            let mut out = vec![0u8; OUTPUT_CAPACITY];
-            // SAFETY: the library is still loaded and both buffers are valid for the call.
-            let status = unsafe { func(input.as_ptr(), input.len(), out.as_mut_ptr(), out.len()) };
-            decode_reply(status, &out)
+            with_output_buffer(|out| {
+                // SAFETY: the library is still loaded and both buffers are valid for the call.
+                unsafe { func(input.as_ptr(), input.len(), out.as_mut_ptr(), out.len()) }
+            })
         })
         .await
         .map_err(|e| ClassifierError::Backend(format!("blood join error: {e}")))?
@@ -152,6 +152,14 @@ impl ClassifierBackend for BloodClassifier {
     fn engine_name(&self) -> &'static str {
         "blood"
     }
+}
+
+fn with_output_buffer(
+    call: impl FnOnce(&mut [u8]) -> i64,
+) -> Result<ClassificationResult, ClassifierError> {
+    let mut out = vec![0; OUTPUT_CAPACITY];
+    let status = call(&mut out);
+    decode_reply(status, &out)
 }
 
 fn decode_reply(status: i64, out: &[u8]) -> Result<ClassificationResult, ClassifierError> {
@@ -209,9 +217,33 @@ mod tests {
     }
 
     #[test]
+    fn an_extended_classifier_explanation_survives_the_output_buffer() {
+        let reason =
+            "This edit spans configuration, validation, and integration tests. ".repeat(30);
+        let body = serde_json::json!({
+            "tier": "hard", "confidence": 0.75, "reasons": [reason],
+            "classifier": "local_llm", "latency_ms": 0,
+        })
+        .to_string();
+        let result = with_output_buffer(|out| {
+            let Some(dest) = out.get_mut(..body.len()) else {
+                return -4; // Native ABI: caller's buffer is too small.
+            };
+            dest.copy_from_slice(body.as_bytes());
+            body.len() as i64
+        })
+        .unwrap();
+        assert_eq!(result.reasons, [reason]);
+    }
+
+    #[test]
     fn a_refusal_preserves_the_risk_from_the_zero_padded_buffer() {
         assert!(matches!(
-            decode_reply(-2, b"{\"risk\":0.25}\0\0"),
+            with_output_buffer(|out| {
+                let body = br#"{"risk":0.25}"#;
+                out[..body.len()].copy_from_slice(body);
+                -2
+            }),
             Err(ClassifierError::SecurityRefused { risk }) if risk == 0.25
         ));
     }
