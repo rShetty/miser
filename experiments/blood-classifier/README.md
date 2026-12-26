@@ -97,6 +97,8 @@ that same build so the Rust-to-Blood tests run in every shard. To require the
 real library in a local parity run, run `blood pkg fetch` in this directory
 on a clean checkout, build it with `build.sh`, and set
 `MISER_BLOOD_CLASSIFIER_LIB` to its absolute path before running the test.
+Miser keeps a loaded Blood library until process exit for safe thread
+cleanup. Restart Miser after replacing the native library at the same path.
 
 ```sh
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh

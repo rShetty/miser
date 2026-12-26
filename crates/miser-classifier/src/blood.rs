@@ -5,8 +5,9 @@
 //! `{config, request}`. The same config/result types are used as the Rust
 //! classifier, so the two engines are interchangeable at runtime.
 
+use std::collections::{HashMap, hash_map::Entry};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{LazyLock, Mutex};
 
 use libloading::Library;
 use miser_types::{ChatCompletionRequest, ClassificationResult, ClassifierConfig, ClassifierMode};
@@ -20,9 +21,19 @@ type ClassifyFn = unsafe extern "C" fn(*const u8, usize, *mut u8, usize) -> i64;
 
 pub struct BloodClassifier {
     config: ClassifierConfig,
-    library: Arc<Library>,
     func: ClassifyFn,
 }
+
+struct LoadedBlood {
+    _library: Library,
+    func: Result<ClassifyFn, String>,
+}
+
+// Blood registers thread-exit cleanup in the loaded image. Unloading it
+// while a host thread can still run that cleanup crashes the host (Blood #2472).
+// Static storage does not drop its contents: keep one handle per configured path.
+static BLOOD_LIBRARIES: LazyLock<Mutex<HashMap<PathBuf, LoadedBlood>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn library_filename() -> &'static str {
     if cfg!(target_os = "macos") {
@@ -86,23 +97,8 @@ fn resolve_library(explicit: Option<&str>) -> Result<PathBuf, ClassifierError> {
 
 impl BloodClassifier {
     pub fn new(config: ClassifierConfig) -> Result<Self, ClassifierError> {
-        let path = resolve_library(config.blood_lib.as_deref())?;
-        // SAFETY: loading a shared object runs its initializers. The library
-        // is the locally built Blood classifier; `miser_blood_classify` has
-        // the documented C ABI.
-        let library = unsafe { Library::new(&path) }
-            .map_err(|e| ClassifierError::Backend(format!("load {}: {e}", path.display())))?;
-        let func = unsafe {
-            let symbol = library
-                .get::<ClassifyFn>(EXPORT_NAME)
-                .map_err(|e| ClassifierError::Backend(format!("symbol lookup: {e}")))?;
-            *symbol
-        };
-        Ok(Self {
-            config,
-            library: Arc::new(library),
-            func,
-        })
+        let func = load_library(resolve_library(config.blood_lib.as_deref())?)?;
+        Ok(Self { config, func })
     }
 
     fn mode_name_for(mode: &ClassifierMode) -> &'static str {
@@ -132,12 +128,10 @@ impl ClassifierBackend for BloodClassifier {
             request,
         })?;
         let func = self.func;
-        let library = Arc::clone(&self.library);
         tokio::task::spawn_blocking(move || {
-            // The blocking task can outlive an aborted classification future.
-            let _library = library;
             with_output_buffer(|out| {
-                // SAFETY: the library is still loaded and both buffers are valid for the call.
+                // SAFETY: the library stays loaded for the process lifetime,
+                // and both buffers are valid for the duration of the call.
                 unsafe { func(input.as_ptr(), input.len(), out.as_mut_ptr(), out.len()) }
             })
         })
