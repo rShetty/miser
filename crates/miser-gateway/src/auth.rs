@@ -96,10 +96,8 @@ impl AuthManager {
     ///
     /// Fails if the file exists but cannot be read or parsed. That state means
     /// a previous write was lost or truncated, and silently continuing with an
-    /// empty store would invalidate every issued key -- and, since the gateway
-    /// drops to unauthenticated open access when no admin key is configured,
-    /// would quietly leave the gateway wide open. A missing file is a fresh
-    /// install and is fine.
+    /// empty store would invalidate every issued key. A missing file is a fresh
+    /// install; the admin key allows the operator to provision client keys.
     pub fn new(path: PathBuf) -> Result<Self, AuthError> {
         let store = match fs::read_to_string(&path) {
             Ok(text) => serde_json::from_str(&text).map_err(|_| AuthError::StoreError)?,
@@ -121,6 +119,9 @@ impl AuthManager {
 
     pub fn validate(&self, bearer: &str) -> Result<ApiKey, AuthError> {
         let key = bearer.strip_prefix("miser_").unwrap_or(bearer);
+        if key.is_empty() {
+            return Err(AuthError::InvalidKey);
+        }
         let hash = sha256_hex(key);
         let store = self.store.lock().map_err(|_| AuthError::StoreError)?;
         for api_key in &store.keys {
@@ -283,9 +284,13 @@ impl AuthManager {
         Ok(())
     }
 
-    pub fn is_empty(&self) -> Result<bool, AuthError> {
+    pub(super) fn has_usable_keys(&self) -> Result<bool, AuthError> {
         let store = self.store.lock().map_err(|_| AuthError::StoreError)?;
-        Ok(store.keys.is_empty())
+        let now = unix_now();
+        Ok(store
+            .keys
+            .iter()
+            .any(|key| key.active && key.expires_at.is_none_or(|expiry| now < expiry)))
     }
 
     pub fn list_keys(&self) -> Result<Vec<ApiKey>, AuthError> {

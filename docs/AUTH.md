@@ -6,10 +6,14 @@ API key storage, admin-key operations, and client wiring for Miser.
 
 `POST /v1/chat/completions` accepts a gateway API key or the shared admin
 key. Use the admin key only for administration and operator smoke tests;
-clients should use their own keys. Completions are unauthenticated if **both**
-the admin key and the key store are empty. Admin routes require a non-empty
-configured admin key. `/v1/models`, `/health/*`, and `/metrics` are not gated
-by gateway authentication; restrict network access or use a reverse proxy.
+clients should use their own keys. Completions always require authentication,
+even on loopback. Startup requires either a non-blank admin key or a store with
+an active, unexpired client key. Set `MISER_ADMIN_KEY` on a fresh install to
+create the first client key. If the last client key is revoked and no admin
+key is configured, completions remain locked until an operator provisions
+credentials. Admin routes require an admin key. `/v1/models`, `/health/*`,
+and `/metrics` are not gated by gateway authentication; restrict network access
+or use a reverse proxy.
 
 Keys are stored as SHA-256 hashes. Set `MISER_KEYS_FILE` to select the store;
 the standalone binary defaults to `/etc/miser/keys.json`, while the service

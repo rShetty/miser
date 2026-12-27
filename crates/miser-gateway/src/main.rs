@@ -164,7 +164,7 @@ async fn main() -> anyhow::Result<()> {
         .as_ref()
         .map(serde_json::to_value)
         .transpose()?;
-    let admin_key = std::env::var("MISER_ADMIN_KEY").unwrap_or_else(|_| {
+    let mut admin_key = std::env::var("MISER_ADMIN_KEY").unwrap_or_else(|_| {
         config
             .extra
             .get("admin_key")
@@ -172,8 +172,19 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or("")
             .to_string()
     });
+    if admin_key.trim().is_empty() {
+        admin_key.clear();
+    }
     let auth_path =
         std::env::var("MISER_KEYS_FILE").unwrap_or_else(|_| "/etc/miser/keys.json".to_string());
+    let auth = auth::AuthManager::new(std::path::PathBuf::from(&auth_path)).map_err(|error| {
+        anyhow::anyhow!("failed to load the API key store at {auth_path}: {error}")
+    })?;
+    if admin_key.is_empty() && !auth.has_usable_keys()? {
+        anyhow::bail!(
+            "gateway authentication is required: set MISER_ADMIN_KEY or load an active, unexpired client key with MISER_KEYS_FILE"
+        );
+    }
     let mut classifier_config = config.classifier.clone();
     if classifier_config
         .jev
@@ -239,14 +250,7 @@ async fn main() -> anyhow::Result<()> {
             config.session.max_entries,
             config.session.ttl_seconds,
         )),
-        auth: Arc::new(
-            auth::AuthManager::new(std::path::PathBuf::from(&auth_path)).map_err(|e| {
-                anyhow::anyhow!(
-                    "failed to load the API key store at {auth_path}: {e}. \
-                     Refusing to start rather than booting with no keys."
-                )
-            })?,
-        ),
+        auth: Arc::new(auth),
         quotas: Arc::new(auth::QuotaEnforcer::new()),
         usage: Arc::new(usage::UsageLedger::new(std::path::PathBuf::from(
             std::env::var("MISER_USAGE_FILE")
@@ -1114,53 +1118,39 @@ async fn completions_inner(
     let bearer = auth::extract_bearer(&headers).unwrap_or_default();
     let (authenticated_key, dlp_engine, dlp_generation) = {
         let _bindings = state.dlp_bindings.read().unwrap_or_else(|e| e.into_inner());
-        let mut authenticated_key: Option<auth::ApiKey> = None;
-        if state.admin_key.is_empty() && matches!(state.auth.is_empty(), Ok(true)) {
-            // No auth configured — open access for initial setup
-        } else {
-            match state.auth.validate(&bearer) {
-                Ok(api_key) => authenticated_key = Some(api_key),
-                Err(auth::AuthError::Inactive) => {
-                    return Err(auth::json_error("API key inactive", StatusCode::FORBIDDEN));
-                }
-                Err(auth::AuthError::Expired) => {
-                    return Err(auth::json_error("API key expired", StatusCode::FORBIDDEN));
-                }
-                Err(_) => {
-                    if !auth::admin_auth(&headers, &state.admin_key) {
-                        return Err(auth::json_error(
-                            "invalid API key",
-                            StatusCode::UNAUTHORIZED,
-                        ));
-                    }
-                    // The shared admin key is deliberately usable on the data plane
-                    // so an operator can smoke-test without minting a key. It is
-                    // still real traffic against the operator's upstream account, so
-                    // it is attributed to a synthetic key rather than dropped:
-                    // leaving this `None` made `record_usage` a no-op, and the spend
-                    // was invisible in `/admin/usage/summary`.
-                    //
-                    // No rate limit, no budget and an empty tier allowlist, so the
-                    // quota and gating block below stays a no-op for it -- exactly
-                    // as it was when the key was `None`. Only attribution changes.
-                    authenticated_key = Some(auth::ApiKey {
-                        id: ADMIN_KEY_ATTRIBUTION_ID.to_owned(),
-                        key_hash: String::new(),
-                        owner: "admin-key".to_owned(),
-                        client: "admin-key".to_owned(),
-                        created_at: unix_now(),
-                        active: true,
-                        allowed_tiers: Vec::new(),
-                        rate_limit_rpm: None,
-                        monthly_budget_usd: None,
-                        expires_at: None,
-                        dlp_policy: None,
-                    });
+        let authenticated_key = match state.auth.validate(&bearer) {
+            Ok(api_key) => api_key,
+            Err(auth::AuthError::Inactive) => {
+                return Err(auth::json_error("API key inactive", StatusCode::FORBIDDEN));
+            }
+            Err(auth::AuthError::Expired) => {
+                return Err(auth::json_error("API key expired", StatusCode::FORBIDDEN));
+            }
+            Err(_) if auth::admin_auth(&headers, &state.admin_key) => {
+                // Attribute operator smoke tests to the admin key in usage reports.
+                auth::ApiKey {
+                    id: ADMIN_KEY_ATTRIBUTION_ID.to_owned(),
+                    key_hash: String::new(),
+                    owner: "admin-key".to_owned(),
+                    client: "admin-key".to_owned(),
+                    created_at: unix_now(),
+                    active: true,
+                    allowed_tiers: Vec::new(),
+                    rate_limit_rpm: None,
+                    monthly_budget_usd: None,
+                    expires_at: None,
+                    dlp_policy: None,
                 }
             }
-        }
+            Err(_) => {
+                return Err(auth::json_error(
+                    "invalid API key",
+                    StatusCode::UNAUTHORIZED,
+                ));
+            }
+        };
         let (engine, generation) = state.dlp.snapshot_with_generation();
-        (authenticated_key, engine, generation)
+        (Some(authenticated_key), engine, generation)
     };
     if let Some(key) = &authenticated_key {
         if let Some(rpm) = key.rate_limit_rpm {
@@ -3690,6 +3680,8 @@ mod integration_tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
+    const TEST_COMPLETION_ADMIN: &str = "completion-test-admin";
+
     fn test_state(admin_key: &str) -> AppState {
         test_state_with_upstream(admin_key, "http://127.0.0.1:9".to_string())
     }
@@ -4289,12 +4281,21 @@ mod integration_tests {
             None,
         )
         .await;
-        let app = build_router(test_state_with_upstream("", upstream.base_url.clone()));
+        let app = build_router(test_state_with_upstream(
+            TEST_COMPLETION_ADMIN,
+            upstream.base_url.clone(),
+        ));
         let payload = json!({"model":"auto","messages":[{"role":"user","content":"hello"}]});
 
         let started = Instant::now();
-        let (status, headers, bytes) =
-            send_raw(app, "POST", "/v1/chat/completions", None, Some(payload)).await;
+        let (status, headers, bytes) = send_raw(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            Some(TEST_COMPLETION_ADMIN),
+            Some(payload),
+        )
+        .await;
         let elapsed = started.elapsed();
 
         assert_eq!(
@@ -4371,20 +4372,22 @@ mod integration_tests {
             } else {
                 spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await
             };
-            let state = test_state_with("", upstream.base_url.clone(), |config| {
-                config.classifier.mode = miser_types::ClassifierMode::Jev;
-                config.classifier.jev.enabled = true;
-                config.classifier.jev.base_url = jev_url.clone();
-                config.classifier.jev.model = "jev-test".into();
-                config.classifier.jev.api_key = Some("test-key".into());
-                config.session.enabled = true;
-                config.quality.enabled = quality;
-                config.quality.minimum_score = 0.99;
-                config.quality.escalate_on_failure = quality;
-            });
-            state
-                .session
-                .update("-:user:fixture", ComplexityTier::Simple);
+            let state =
+                test_state_with(TEST_COMPLETION_ADMIN, upstream.base_url.clone(), |config| {
+                    config.classifier.mode = miser_types::ClassifierMode::Jev;
+                    config.classifier.jev.enabled = true;
+                    config.classifier.jev.base_url = jev_url.clone();
+                    config.classifier.jev.model = "jev-test".into();
+                    config.classifier.jev.api_key = Some("test-key".into());
+                    config.session.enabled = true;
+                    config.quality.enabled = quality;
+                    config.quality.minimum_score = 0.99;
+                    config.quality.escalate_on_failure = quality;
+                });
+            state.session.update(
+                &format!("{ADMIN_KEY_ATTRIBUTION_ID}:user:fixture"),
+                ComplexityTier::Simple,
+            );
             let mut request = json!({
                 "model":"auto", "user":"fixture", "stream":stream,
                 "messages":[{"role":"user","content":"hi"}]
@@ -4396,7 +4399,7 @@ mod integration_tests {
                 build_router(state),
                 "POST",
                 "/v1/chat/completions",
-                None,
+                Some(TEST_COMPLETION_ADMIN),
                 Some(request),
             )
             .await;
@@ -4445,7 +4448,7 @@ mod integration_tests {
             None,
         )
         .await;
-        let mut state = test_state_with_upstream("", upstream.base_url.clone());
+        let mut state = test_state_with_upstream(TEST_COMPLETION_ADMIN, upstream.base_url.clone());
         state.config.cache.semantic_enabled = true;
         let app = build_router(state);
 
@@ -4458,7 +4461,7 @@ mod integration_tests {
             app.clone(),
             "POST",
             "/v1/chat/completions",
-            None,
+            Some(TEST_COMPLETION_ADMIN),
             Some(tool_less),
         )
         .await;
@@ -4480,8 +4483,14 @@ mod integration_tests {
                 }
             }]
         });
-        let (status, headers, body) =
-            send_raw(app, "POST", "/v1/chat/completions", None, Some(with_tool)).await;
+        let (status, headers, body) = send_raw(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            Some(TEST_COMPLETION_ADMIN),
+            Some(with_tool),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 
         assert_eq!(
@@ -4730,7 +4739,7 @@ mod integration_tests {
             None,
         )
         .await;
-        let mut state = test_state_with_upstream("", upstream.base_url.clone());
+        let mut state = test_state_with_upstream(TEST_COMPLETION_ADMIN, upstream.base_url.clone());
         state.config.cache.semantic_enabled = true;
         let app = build_router(state);
 
@@ -4742,7 +4751,7 @@ mod integration_tests {
             app.clone(),
             "POST",
             "/v1/chat/completions",
-            None,
+            Some(TEST_COMPLETION_ADMIN),
             Some(original),
         )
         .await;
@@ -4752,8 +4761,14 @@ mod integration_tests {
             "model": "auto",
             "messages": [{"role": "user", "content": "what  is  the  weather  in  paris"}]
         });
-        let (status, headers, body) =
-            send_raw(app, "POST", "/v1/chat/completions", None, Some(rewritten)).await;
+        let (status, headers, body) = send_raw(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            Some(TEST_COMPLETION_ADMIN),
+            Some(rewritten),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 
         assert_eq!(
@@ -4795,7 +4810,7 @@ mod integration_tests {
             None,
         )
         .await;
-        let mut state = test_state_with_upstream("", upstream.base_url.clone());
+        let mut state = test_state_with_upstream(TEST_COMPLETION_ADMIN, upstream.base_url.clone());
         // Keep the quality gate off so nothing can escalate for real: this
         // test is only about the floor path.
         state.config.quality.enabled = false;
@@ -4812,7 +4827,7 @@ mod integration_tests {
             app.clone(),
             "POST",
             "/v1/chat/completions",
-            None,
+            Some(TEST_COMPLETION_ADMIN),
             Some(payload),
         )
         .await;
@@ -5243,19 +5258,23 @@ mod integration_tests {
     async fn escalation_applies_retry_defaults_without_overriding_client_settings() {
         let upstream =
             spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
-        let app = build_router(test_state_with("", upstream.base_url.clone(), |config| {
-            for (tier, tokens, temperature) in [
-                (ComplexityTier::Trivial, 16, 0.1),
-                (ComplexityTier::Simple, 64, 0.5),
-            ] {
-                let route = config.tiers.get_mut(&tier).unwrap();
-                route.max_tokens = Some(tokens);
-                route.temperature = Some(temperature);
-            }
-            config.quality.enabled = true;
-            config.quality.minimum_score = 0.99;
-            config.quality.escalate_on_failure = true;
-        }));
+        let app = build_router(test_state_with(
+            TEST_COMPLETION_ADMIN,
+            upstream.base_url.clone(),
+            |config| {
+                for (tier, tokens, temperature) in [
+                    (ComplexityTier::Trivial, 16, 0.1),
+                    (ComplexityTier::Simple, 64, 0.5),
+                ] {
+                    let route = config.tiers.get_mut(&tier).unwrap();
+                    route.max_tokens = Some(tokens);
+                    route.temperature = Some(temperature);
+                }
+                config.quality.enabled = true;
+                config.quality.minimum_score = 0.99;
+                config.quality.escalate_on_failure = true;
+            },
+        ));
         for overrides in [false, true] {
             let mut payload = user_prompt("hi");
             if overrides {
@@ -5266,7 +5285,7 @@ mod integration_tests {
                 app.clone(),
                 "POST",
                 "/v1/chat/completions",
-                None,
+                Some(TEST_COMPLETION_ADMIN),
                 Some(payload),
             )
             .await;
@@ -5289,15 +5308,21 @@ mod integration_tests {
         let upstream =
             spawn_mock_upstream_tagged(Duration::ZERO, StatusCode::OK, "application/json", None)
                 .await;
-        let mut state = test_state_with_upstream("", upstream.base_url.clone());
+        let mut state = test_state_with_upstream(TEST_COMPLETION_ADMIN, upstream.base_url.clone());
         state.config.quality.enabled = true;
         state.config.quality.minimum_score = 0.99;
         state.config.quality.escalate_on_failure = true;
         let app = build_router(state);
 
         let payload = json!({"model":"auto","messages":[{"role":"user","content":"hi"}]});
-        let (status, headers, body) =
-            send_raw(app, "POST", "/v1/chat/completions", None, Some(payload)).await;
+        let (status, headers, body) = send_raw(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            Some(TEST_COMPLETION_ADMIN),
+            Some(payload),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         assert_eq!(
             headers
@@ -5346,7 +5371,7 @@ mod integration_tests {
             let base_url = format!("http://{}", listener.local_addr().unwrap());
             let server =
                 tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
-            let mut state = test_state_with("", base_url, |config| {
+            let mut state = test_state_with(TEST_COMPLETION_ADMIN, base_url, |config| {
                 config.dlp = dlp_config(
                     "enforce",
                     "output",
@@ -5365,7 +5390,7 @@ mod integration_tests {
                 build_router(state),
                 "POST",
                 "/v1/chat/completions",
-                None,
+                Some(TEST_COMPLETION_ADMIN),
                 Some(user_prompt("hi")),
             )
             .await;
@@ -5419,16 +5444,17 @@ mod integration_tests {
                 };
                 std::fs::write(&snapshot_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
             }
-            let mut state = test_state_with("", upstream.base_url.clone(), |config| {
-                config.tiers.get_mut(&ComplexityTier::Simple).unwrap().model =
-                    configured_next.into();
-                config.routing.mode = if catalog_next.is_some() {
-                    RoutingMode::Catalog
-                } else {
-                    RoutingMode::Fixed
-                };
-                config.routing.cache_path = Some(snapshot_path.display().to_string());
-            });
+            let mut state =
+                test_state_with(TEST_COMPLETION_ADMIN, upstream.base_url.clone(), |config| {
+                    config.tiers.get_mut(&ComplexityTier::Simple).unwrap().model =
+                        configured_next.into();
+                    config.routing.mode = if catalog_next.is_some() {
+                        RoutingMode::Catalog
+                    } else {
+                        RoutingMode::Fixed
+                    };
+                    config.routing.cache_path = Some(snapshot_path.display().to_string());
+                });
             if catalog_next.is_some() {
                 std::fs::remove_file(snapshot_path).unwrap();
             }
@@ -5439,7 +5465,7 @@ mod integration_tests {
                 build_router(state),
                 "POST",
                 "/v1/chat/completions",
-                None,
+                Some(TEST_COMPLETION_ADMIN),
                 Some(json!({"model":"auto","messages":[{"role":"user","content":"hi"}]})),
             )
             .await;
@@ -6175,7 +6201,7 @@ mod integration_tests {
     async fn tool_history_is_not_served_from_the_semantic_cache() {
         let upstream =
             spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
-        let mut state = test_state_with_upstream("", upstream.base_url.clone());
+        let mut state = test_state_with_upstream(TEST_COMPLETION_ADMIN, upstream.base_url.clone());
         state.config.cache.semantic_enabled = true;
         let app = build_router(state);
 
@@ -6188,7 +6214,7 @@ mod integration_tests {
             app.clone(),
             "POST",
             "/v1/chat/completions",
-            None,
+            Some(TEST_COMPLETION_ADMIN),
             Some(plain),
         )
         .await;
@@ -6216,8 +6242,14 @@ mod integration_tests {
                 {"role": "tool", "tool_call_id": "call_1", "content": ""}
             ]
         });
-        let (status, headers, body) =
-            send_raw(app, "POST", "/v1/chat/completions", None, Some(resumed)).await;
+        let (status, headers, body) = send_raw(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            Some(TEST_COMPLETION_ADMIN),
+            Some(resumed),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         assert_eq!(
             headers.get("x-miser-cache").and_then(|v| v.to_str().ok()),
@@ -6282,7 +6314,7 @@ mod integration_tests {
             }
         });
 
-        let mut state = test_state_with_upstream("", format!("http://{addr}"));
+        let mut state = test_state_with_upstream(TEST_COMPLETION_ADMIN, format!("http://{addr}"));
         state.config.cache.semantic_enabled = true;
         let app = build_router(state);
 
@@ -6300,7 +6332,7 @@ mod integration_tests {
             app.clone(),
             "POST",
             "/v1/chat/completions",
-            None,
+            Some(TEST_COMPLETION_ADMIN),
             Some(asking),
         )
         .await;
@@ -6319,8 +6351,14 @@ mod integration_tests {
             "model": "auto",
             "messages": [{"role": "user", "content": "what is the weather in Paris"}]
         });
-        let (status, headers, body) =
-            send_raw(app, "POST", "/v1/chat/completions", None, Some(plain)).await;
+        let (status, headers, body) = send_raw(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            Some(TEST_COMPLETION_ADMIN),
+            Some(plain),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         assert_ne!(
             headers.get("x-miser-cache").and_then(|v| v.to_str().ok()),
@@ -6345,7 +6383,7 @@ mod integration_tests {
             None,
         )
         .await;
-        let mut state = test_state_with_upstream("", upstream.base_url.clone());
+        let mut state = test_state_with_upstream(TEST_COMPLETION_ADMIN, upstream.base_url.clone());
         state
             .config
             .extra
@@ -6354,8 +6392,14 @@ mod integration_tests {
         let payload = json!({"model":"auto","messages":[{"role":"user","content":"hello"}]});
 
         let started = Instant::now();
-        let (status, _, bytes) =
-            send_raw(app, "POST", "/v1/chat/completions", None, Some(payload)).await;
+        let (status, _, bytes) = send_raw(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            Some(TEST_COMPLETION_ADMIN),
+            Some(payload),
+        )
+        .await;
         let elapsed = started.elapsed();
 
         assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
@@ -6383,12 +6427,21 @@ mod integration_tests {
             Some(sse.into()),
         )
         .await;
-        let app = build_router(test_state_with_upstream("", upstream.base_url.clone()));
+        let app = build_router(test_state_with_upstream(
+            TEST_COMPLETION_ADMIN,
+            upstream.base_url.clone(),
+        ));
         let payload =
             json!({"model":"auto","stream":true,"messages":[{"role":"user","content":"hello"}]});
 
-        let (status, headers, bytes) =
-            send_raw(app, "POST", "/v1/chat/completions", None, Some(payload)).await;
+        let (status, headers, bytes) = send_raw(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            Some(TEST_COMPLETION_ADMIN),
+            Some(payload),
+        )
+        .await;
 
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
@@ -6420,14 +6473,17 @@ mod integration_tests {
     async fn identical_request_is_served_from_exact_cache() {
         let upstream =
             spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
-        let app = build_router(test_state_with_upstream("", upstream.base_url.clone()));
+        let app = build_router(test_state_with_upstream(
+            TEST_COMPLETION_ADMIN,
+            upstream.base_url.clone(),
+        ));
         let payload = json!({"model":"auto","messages":[{"role":"user","content":"hi"}]});
 
         let (first_status, first_headers, first_bytes) = send_raw(
             app.clone(),
             "POST",
             "/v1/chat/completions",
-            None,
+            Some(TEST_COMPLETION_ADMIN),
             Some(payload.clone()),
         )
         .await;
@@ -6439,8 +6495,14 @@ mod integration_tests {
             Some("miss")
         );
 
-        let (second_status, second_headers, second_bytes) =
-            send_raw(app, "POST", "/v1/chat/completions", None, Some(payload)).await;
+        let (second_status, second_headers, second_bytes) = send_raw(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            Some(TEST_COMPLETION_ADMIN),
+            Some(payload),
+        )
+        .await;
         assert_eq!(second_status, StatusCode::OK);
         assert_eq!(
             second_headers
@@ -6466,7 +6528,7 @@ mod integration_tests {
     async fn session_continuity_keeps_conversation_on_higher_tier() {
         let upstream =
             spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
-        let mut state = test_state_with_upstream("", upstream.base_url.clone());
+        let mut state = test_state_with_upstream(TEST_COMPLETION_ADMIN, upstream.base_url.clone());
         state.config.session.enabled = true;
         let app = build_router(state);
 
@@ -6481,7 +6543,7 @@ mod integration_tests {
             app.clone(),
             "POST",
             "/v1/chat/completions",
-            None,
+            Some(TEST_COMPLETION_ADMIN),
             Some(tool_request),
         )
         .await;
@@ -6500,8 +6562,14 @@ mod integration_tests {
             "user":"cont-1",
             "messages":[{"role":"user","content":"hi"}]
         });
-        let (status, headers, _) =
-            send_raw(app, "POST", "/v1/chat/completions", None, Some(follow_up)).await;
+        let (status, headers, _) = send_raw(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            Some(TEST_COMPLETION_ADMIN),
+            Some(follow_up),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             headers.get("x-miser-model").and_then(|v| v.to_str().ok()),
@@ -6567,11 +6635,20 @@ mod integration_tests {
             Some(r#"{"error":{"message":"upstream exploded"}}"#.into()),
         )
         .await;
-        let app = build_router(test_state_with_upstream("", upstream.base_url.clone()));
+        let app = build_router(test_state_with_upstream(
+            TEST_COMPLETION_ADMIN,
+            upstream.base_url.clone(),
+        ));
         let payload = json!({"model":"auto","messages":[{"role":"user","content":"hi"}]});
 
-        let (status, headers, bytes) =
-            send_raw(app, "POST", "/v1/chat/completions", None, Some(payload)).await;
+        let (status, headers, bytes) = send_raw(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            Some(TEST_COMPLETION_ADMIN),
+            Some(payload),
+        )
+        .await;
 
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         let body: Value =
@@ -6752,6 +6829,48 @@ mod integration_tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(body["key"].as_str().unwrap().starts_with("miser_"));
+    }
+
+    #[tokio::test]
+    async fn completions_require_auth_after_last_client_key_is_deleted() {
+        let upstream =
+            spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
+        let state = test_state_with_upstream("", upstream.base_url.clone());
+        let (id, bearer) = state
+            .auth
+            .create_key_full("tester", "-", vec![], None, None, None)
+            .unwrap();
+        let keys = Arc::clone(&state.auth);
+        let app = build_router(state);
+        let payload = json!({"model":"auto","messages":[{"role":"user","content":"hello"}]});
+        assert_eq!(
+            send(
+                app.clone(),
+                "POST",
+                "/v1/chat/completions",
+                Some(&bearer),
+                Some(payload.clone())
+            )
+            .await
+            .0,
+            StatusCode::OK,
+        );
+        keys.delete_key(&id).unwrap();
+        for token in [None, Some(bearer.as_str())] {
+            assert_eq!(
+                send(
+                    app.clone(),
+                    "POST",
+                    "/v1/chat/completions",
+                    token,
+                    Some(payload.clone())
+                )
+                .await
+                .0,
+                StatusCode::UNAUTHORIZED,
+            );
+        }
+        assert_eq!(upstream.requests().await.len(), 1);
     }
 
     #[tokio::test]
@@ -7720,7 +7839,7 @@ mod integration_tests {
     async fn disabling_cache_disables_exact_hits_too() {
         let upstream =
             spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
-        let state = test_state_with("", upstream.base_url.clone(), |config| {
+        let state = test_state_with(TEST_COMPLETION_ADMIN, upstream.base_url.clone(), |config| {
             config.cache.enabled = false
         });
         let app = build_router(state);
@@ -7729,7 +7848,7 @@ mod integration_tests {
                 app.clone(),
                 "POST",
                 "/v1/chat/completions",
-                None,
+                Some(TEST_COMPLETION_ADMIN),
                 Some(user_prompt("hello")),
             )
             .await;
@@ -7810,16 +7929,20 @@ mod integration_tests {
             ),
         )
         .await;
-        let app = build_router(test_state_with("", upstream.base_url.clone(), |config| {
-            config.dlp = dlp_config(
-                "enforce",
-                "output",
-                json!({"output": {
-                    "direction":"output", "rules":{"email":{"action":"block"}}
-                }}),
-            );
-            config.dlp.max_scan_bytes = 64;
-        }));
+        let app = build_router(test_state_with(
+            TEST_COMPLETION_ADMIN,
+            upstream.base_url.clone(),
+            |config| {
+                config.dlp = dlp_config(
+                    "enforce",
+                    "output",
+                    json!({"output": {
+                        "direction":"output", "rules":{"email":{"action":"block"}}
+                    }}),
+                );
+                config.dlp.max_scan_bytes = 64;
+            },
+        ));
         for stream in [false, true] {
             let mut request = user_prompt("hi");
             request["stream"] = json!(stream);
@@ -7827,7 +7950,7 @@ mod integration_tests {
                 app.clone(),
                 "POST",
                 "/v1/chat/completions",
-                None,
+                Some(TEST_COMPLETION_ADMIN),
                 Some(request),
             )
             .await;
@@ -8061,23 +8184,24 @@ mod integration_tests {
                 Some(payload.into()),
             )
             .await;
-            let state = test_state_with("", upstream.base_url.clone(), |config| {
-                config.dlp = dlp_config(
-                    mode,
-                    "standard",
-                    json!({
-                        "standard": {
-                            "direction": direction,
-                            "rules": {"email": {"action": "redact"}}
-                        }
-                    }),
-                );
-            });
+            let state =
+                test_state_with(TEST_COMPLETION_ADMIN, upstream.base_url.clone(), |config| {
+                    config.dlp = dlp_config(
+                        mode,
+                        "standard",
+                        json!({
+                            "standard": {
+                                "direction": direction,
+                                "rules": {"email": {"action": "redact"}}
+                            }
+                        }),
+                    );
+                });
             let (status, _, body) = send_raw(
                 build_router(state),
                 "POST",
                 "/v1/chat/completions",
-                None,
+                Some(TEST_COMPLETION_ADMIN),
                 Some(user_prompt("hello")),
             )
             .await;
