@@ -1,17 +1,42 @@
 {"detector": "email", "text": "contact ada@example.com", "expected": true}
 {"detector": "email", "text": "ada at example dot com", "expected": false}
 {"detector": "ssn", "text": "ssn 123-45-6789", "expected": true}
+{"detector": "ssn", "text": "synthetic SSN 001-01-0001", "expected": true}
+{"detector": "ssn", "text": "synthetic SSN 665-99-9999", "expected": true}
+{"detector": "ssn", "text": "synthetic SSN 667-01-0001", "expected": true}
+{"detector": "ssn", "text": "synthetic SSN 899-99-9999", "expected": true}
 {"detector": "ssn", "text": "ssn 123-456-789", "expected": false}
+{"detector": "ssn", "text": "test ID 000-12-3456", "expected": false}
+{"detector": "ssn", "text": "test ID 666-12-3456", "expected": false}
+{"detector": "ssn", "text": "test ID 900-12-3456", "expected": false}
+{"detector": "ssn", "text": "test ID 123-00-6789", "expected": false}
+{"detector": "ssn", "text": "test ID 123-45-0000", "expected": false}
 {"detector": "credit_card", "text": "card 4111 1111 1111 1111", "expected": true}
 {"detector": "credit_card", "text": "card 4111 1111 1111 1112", "expected": false}
 {"detector": "phone", "text": "call (555) 123-4567", "expected": true}
+{"detector": "phone", "text": "call +91 98765 43210", "expected": true}
+{"detector": "phone", "text": "WhatsApp +91-9876543210", "expected": true}
+{"detector": "phone", "text": "call 09876543210", "expected": true}
+{"detector": "phone", "text": "mobile +916543210987", "expected": true}
+{"detector": "phone", "text": "mobile 76543 21098", "expected": true}
+{"detector": "phone", "text": "mobile 87654-32109", "expected": true}
 {"detector": "phone", "text": "order 5551234567", "expected": false}
+{"detector": "phone", "text": "order 9876543210", "expected": false}
+{"detector": "phone", "text": "tracking 9876543210123456", "expected": false}
+{"detector": "phone", "text": "ISBN 978-0-306-40615-7", "expected": false}
+{"detector": "phone", "text": "pincode 560001", "expected": false}
+{"detector": "phone", "text": "synthetic reference +91 58765 43210", "expected": false}
+{"detector": "phone", "text": "synthetic reference 098765432109", "expected": false}
 {"detector": "api_key", "text": "api_key=ABCDEFGHIJKLMNOPQRSTUVWXYZ123456", "expected": true}
 {"detector": "api_key", "text": "api_key=shorttoken", "expected": false}
 {"detector": "aws_key", "text": "AKIAABCDEFGHIJKLMNOP", "expected": true}
 {"detector": "aws_key", "text": "AKIA123", "expected": false}
 {"detector": "github_token", "text": "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", "expected": true}
+{"detector": "github_token", "text": "Synthetic example: github_pat_ABCDEFGHIJKLMNOPQRSTUV_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456", "expected": true}
 {"detector": "github_token", "text": "ghp_short", "expected": false}
+{"detector": "github_token", "text": "Fine-grained tokens start with github_pat_...", "expected": false}
+{"detector": "github_token", "text": "Set GH_TOKEN to github_pat_your_token_goes_here", "expected": false}
+{"detector": "github_token", "text": "Invalid sample: github_pat_ABCDEFGHIJKLMNOPQRSTUV_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012345", "expected": false}
 {"detector": "slack_token", "text": "xoxb-1234567890-ABCDEF", "expected": true}
 {"detector": "slack_token", "text": "xoxb-abc", "expected": false}
 {"detector": "private_key", "text": "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAexamplebodyline\n-----END RSA PRIVATE KEY-----", "expected": true}
@@ -20,10 +45,25 @@
 {"detector": "jwt", "text": "eyJabc.def.ghi", "expected": false}
 {"detector": "entropy_secret", "text": "key Zx9Qm2Lp7Rt4Vw8Yb3Nc6Kf1Hj5Sd0Ga", "expected": true}
 {"detector": "entropy_secret", "text": "identifier some_very_long_lowercase_identifier_name", "expected": false}
-{"detector": "pan_india", "text": "pan ABCDE1234F", "expected": true}
-{"detector": "pan_india", "text": "pan abcde1234f", "expected": false}
+{"detector": "pan_india", "text": "pan ABCPE1234F", "expected": true}
+{"detector": "pan_india", "text": "pan abcpe1234f", "expected": true}
+{"detector": "pan_india", "text": "company PAN abCcE1234f", "expected": true}
+{"detector": "pan_india", "text": "catalogue code abcde1234f", "expected": false}
+{"detector": "pan_india", "text": "catalogue code ABCZE1234F", "expected": false}
 {"detector": "aadhaar_india", "text": "aadhaar 2341 2341 2346", "expected": true}
+{"detector": "aadhaar_india", "text": "Order checked. आधार नंबर: 2341-2341-2346", "expected": true}
+{"detector": "aadhaar_india", "text": "Verification UIDAI no. 234123412346", "expected": true}
+{"detector": "aadhaar_india", "text": "234123412346", "expected": true}
 {"detector": "aadhaar_india", "text": "aadhaar 2341 2341 2340", "expected": false}
+{"detector": "aadhaar_india", "text": "Aadhaar 9999 9999 9999", "expected": false}
+{"detector": "aadhaar_india", "text": "UTR 770099874600", "expected": false}
+{"detector": "aadhaar_india", "text": "Booking id 367614585699", "expected": false}
+{"detector": "aadhaar_india", "text": "AWB 834504349625", "expected": false}
+{"detector": "aadhaar_india", "text": "roll number 804080283086", "expected": false}
+{"detector": "aadhaar_india", "text": "KYC complete; order #234123412346", "expected": false}
+{"detector": "aadhaar_india", "text": "{\"txn_ref\": \"234123412346\"}", "expected": false}
+{"detector": "aadhaar_india", "text": "2341-2341-2346 (tracking number)", "expected": false}
+{"detector": "aadhaar_india", "text": "invoice no. 2341 2341 2346", "expected": false}
 {"detector": "ifsc_india", "text": "ifsc HDFC0001234", "expected": true}
 {"detector": "ifsc_india", "text": "ifsc HDFC1001234", "expected": false}
 {"detector": "upi_india", "text": "upi payee@okhdfcbank", "expected": true}

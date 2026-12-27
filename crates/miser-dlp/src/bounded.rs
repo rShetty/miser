@@ -163,8 +163,8 @@ impl BoundedSse {
                 pending += 1;
                 let group = self
                     .groups
-                    .entry(key)
-                    .or_insert_with(|| PendingGroup::new(key, self.literals.len()));
+                    .entry(key.clone())
+                    .or_insert_with(|| PendingGroup::new(&key, self.literals.len()));
                 let was_ready = group.safe_end != 0;
                 group.append(Segment { frame, choice, loc }, text, &self.literals);
                 if !was_ready && group.safe_end != 0 {
@@ -301,7 +301,7 @@ struct PendingGroup {
 }
 
 impl PendingGroup {
-    fn new(key: GroupKey, literal_count: usize) -> Self {
+    fn new(key: &GroupKey, literal_count: usize) -> Self {
         Self {
             field: key.field(),
             text: String::new(),
@@ -434,7 +434,10 @@ mod tests {
     use miser_types::DlpConfig;
     use serde_json::json;
 
-    use super::super::{parse_frames, scan_sse_body};
+    use super::super::{
+        parse_frames, scan_sse_body,
+        tests::{dispatched_values, structured_frames},
+    };
     use super::*;
 
     fn engine(policy: Value, max_scan_bytes: usize) -> Arc<DlpEngine> {
@@ -540,6 +543,56 @@ mod tests {
             scan_sse_body(&engine, "review", format!("{a}{comment}{b}").as_bytes()).unwrap();
         assert_eq!(fields(body.as_bytes()), fields(&buffered.body));
         assert_eq!(scanner.finish().unwrap().outcome, buffered.outcome);
+    }
+
+    #[test]
+    fn bounded_structured_deltas_redact_and_preserve_monitor_bytes() {
+        let [first, last] = structured_frames("mar", "ker! ").map(event);
+        let body = format!("{first}{last}");
+        let engine = fixture(4096);
+        let mut stream = scanner(&engine, 4096);
+        assert!(stream.push(first.as_bytes()).unwrap().is_empty());
+        let mut wire = stream.push(last.as_bytes()).unwrap();
+        let scan = stream.finish().unwrap();
+        wire.extend(scan.body);
+        assert_eq!(
+            dispatched_values(&wire),
+            structured_frames("[REDACTED:fixture]! ", "")
+        );
+        assert_eq!(
+            scan.outcome,
+            scan_sse_body(&engine, "review", body.as_bytes())
+                .unwrap()
+                .outcome
+        );
+
+        let config = serde_json::from_value(json!({
+            "mode": "monitor",
+            "default_policy": "review",
+            "policies": {"review": policy(json!({"fixture": {"pattern": "marker"}}))}
+        }))
+        .unwrap();
+        let engine = Arc::new(DlpEngine::compile(&config).unwrap());
+        let mut stream = scanner(&engine, 4096);
+        assert!(stream.push(first.as_bytes()).unwrap().is_empty());
+        let mut wire = stream.push(last.as_bytes()).unwrap();
+        let scan = stream.finish().unwrap();
+        wire.extend(scan.body);
+        assert_eq!(scan.outcome.action, miser_types::DlpAction::Tag);
+        assert_eq!(wire, body.as_bytes());
+    }
+
+    #[test]
+    fn bounded_rejects_invalid_structured_index_before_releasing_the_event() {
+        let engine = fixture(4096);
+        let mut stream = scanner(&engine, 4096);
+        let event = event(json!({"choices":[{"delta":{"content":[
+            {"index":"not-numeric","text":"marker! "}
+        ]}}]}));
+        assert_eq!(
+            stream.push(event.as_bytes()),
+            Err(DlpError::MalformedStream)
+        );
     }
 
     #[test]

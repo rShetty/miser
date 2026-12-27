@@ -706,6 +706,17 @@ fn pdf_fixture(
     pages: usize,
     encrypted: bool,
 ) -> Vec<u8> {
+    save_pdf(pdf_document(text, title, note, pages, encrypted))
+}
+
+#[cfg(feature = "pdf-worker")]
+fn pdf_document(
+    text: &str,
+    title: Option<&str>,
+    note: Option<&str>,
+    pages: usize,
+    encrypted: bool,
+) -> lopdf::Document {
     use lopdf::{Document, Object, Stream, dictionary, text_string};
     let mut pdf = Document::with_version("1.7");
     let tree = pdf.new_object_id();
@@ -742,9 +753,139 @@ fn pdf_fixture(
         // The worker must reject the encryption flag without processing it.
         pdf.trailer.set("Encrypt", Object::Null);
     }
+    pdf
+}
+
+#[cfg(feature = "pdf-worker")]
+fn save_pdf(mut pdf: lopdf::Document) -> Vec<u8> {
     let mut bytes = Vec::new();
     pdf.save_to(&mut bytes).unwrap();
     bytes
+}
+
+#[cfg(feature = "pdf-worker")]
+#[derive(Clone, Copy, Debug)]
+enum PdfSurface {
+    Form,
+    Widget,
+    Outline,
+    Alt,
+    ActualText,
+    Appearance,
+    UnreadableAppearance,
+}
+
+#[cfg(feature = "pdf-worker")]
+fn pdf_structure_fixture(surface: PdfSurface, value: &str) -> Vec<u8> {
+    use lopdf::{Object, Stream, dictionary, text_string};
+
+    let mut pdf = pdf_document("Quarterly summary", None, None, 1, false);
+    let page = pdf.get_pages()[&1];
+    let catalog = pdf.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    let bbox = || vec![0.into(), 0.into(), 140.into(), 25.into()];
+    match surface {
+        PdfSurface::Form => {
+            let group = pdf.new_object_id();
+            let field = pdf.add_object(dictionary! {
+                "FT" => "Tx", "T" => text_string("Fixture field"), "V" => text_string(value), "Parent" => group,
+            });
+            pdf.objects.insert(
+                group,
+                dictionary! {
+                    "T" => text_string("Group"), "Kids" => vec![Object::Reference(field)],
+                }
+                .into(),
+            );
+            pdf.get_dictionary_mut(catalog).unwrap().set(
+                "AcroForm",
+                dictionary! {
+                    "Fields" => vec![Object::Reference(group)],
+                },
+            );
+        }
+        PdfSurface::Widget => {
+            let widget = pdf.add_object(dictionary! {
+                "Type" => "Annot", "Subtype" => "Widget", "Rect" => bbox(), "P" => page,
+                "FT" => "Tx", "T" => text_string("Fixture widget"), "V" => text_string(value),
+            });
+            pdf.get_dictionary_mut(page)
+                .unwrap()
+                .set("Annots", vec![Object::Reference(widget)]);
+            pdf.get_dictionary_mut(catalog).unwrap().set(
+                "AcroForm",
+                dictionary! {
+                    "Fields" => vec![Object::Reference(widget)],
+                },
+            );
+        }
+        PdfSurface::Outline => {
+            let outline = pdf.new_object_id();
+            let bookmark = pdf.add_object(dictionary! {
+                "Title" => text_string(value), "Parent" => outline,
+                "Dest" => vec![Object::Reference(page), Object::Name(b"Fit".to_vec())],
+            });
+            pdf.objects.insert(
+                outline,
+                dictionary! {
+                    "Type" => "Outlines", "First" => bookmark, "Last" => bookmark, "Count" => 1,
+                }
+                .into(),
+            );
+            pdf.get_dictionary_mut(catalog)
+                .unwrap()
+                .set("Outlines", outline);
+        }
+        PdfSurface::Alt | PdfSurface::ActualText => {
+            let root = pdf.new_object_id();
+            let mut element =
+                dictionary! { "Type" => "StructElem", "S" => "Figure", "P" => root, "Pg" => page };
+            let key = match surface {
+                PdfSurface::Alt => "Alt",
+                _ => "ActualText",
+            };
+            element.set(key, text_string(value));
+            let element = pdf.add_object(element);
+            pdf.objects.insert(
+                root,
+                dictionary! { "Type" => "StructTreeRoot", "K" => element }.into(),
+            );
+            let catalog = pdf.get_dictionary_mut(catalog).unwrap();
+            catalog.set("StructTreeRoot", root);
+            catalog.set("MarkInfo", dictionary! { "Marked" => true });
+        }
+        PdfSurface::Appearance | PdfSurface::UnreadableAppearance => {
+            let mut appearance =
+                dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => bbox() };
+            let content = if matches!(surface, PdfSurface::UnreadableAppearance) {
+                appearance.set("Resources", dictionary! { "Font" => dictionary! {
+                    "F1" => dictionary! { "Type" => "Font", "Subtype" => "Type0", "Encoding" => "Identity-H" },
+                } });
+                if !value.is_empty() {
+                    let info = pdf.add_object(dictionary! { "Title" => text_string(value) });
+                    pdf.trailer.set("Info", info);
+                }
+                b"BT /F1 12 Tf <0001> Tj ET".to_vec()
+            } else {
+                let font = pdf.add_object(dictionary! {
+                    "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding",
+                });
+                appearance.set(
+                    "Resources",
+                    dictionary! { "Font" => dictionary! { "F1" => font } },
+                );
+                format!("BT /F1 12 Tf 4 6 Td ({value}) Tj ET").into_bytes()
+            };
+            let appearance = pdf.add_object(Stream::new(appearance, content));
+            let stamp = dictionary! {
+                "Type" => "Annot", "Subtype" => "Stamp", "Rect" => bbox(),
+                "AP" => dictionary! { "N" => appearance },
+            };
+            pdf.get_dictionary_mut(page)
+                .unwrap()
+                .set("Annots", vec![Object::Dictionary(stamp)]);
+        }
+    }
+    save_pdf(pdf)
 }
 
 #[cfg(feature = "pdf-worker")]
@@ -875,6 +1016,57 @@ async fn pdf_attachments_enforce_or_observe_without_rewriting() {
     for raw in [&email, &credential, &aadhaar] {
         assert!(!events.contains(raw) && !logs.contains(raw));
     }
+}
+
+#[cfg(feature = "pdf-worker")]
+#[tokio::test]
+async fn pdf_structured_text_enforces_with_clean_equivalents() {
+    let h = Harness::start_with_pdf(false, None, pdf_worker()).await;
+    h.set_dlp_policy(
+        "pdf-structured",
+        json!({"mode":"enforce","pdf_attachments":true,"rules":{"email":{"action":"block"}}}),
+    )
+    .await;
+    let key = h.create_key(Some("pdf-structured")).await;
+    let email = sample_email();
+    for surface in [
+        PdfSurface::Form,
+        PdfSurface::Widget,
+        PdfSurface::Outline,
+        PdfSurface::Alt,
+        PdfSurface::ActualText,
+        PdfSurface::Appearance,
+    ] {
+        let before = h.upstream_count().await;
+        let blocked = pdf_part(&pdf_structure_fixture(surface, &email), false);
+        let reply = h.pdf_chat(&key, &blocked).await;
+        assert_eq!(reply.status(), StatusCode::FORBIDDEN, "{surface:?}");
+        assert_eq!(header(&reply, "x-miser-dlp"), Some("blocked"));
+        let body = reply.text().await.unwrap();
+        assert!(body.contains("dlp_blocked") && !body.contains(&email));
+        assert_eq!(h.upstream_count().await, before);
+
+        let clean = pdf_part(&pdf_structure_fixture(surface, "Ordinary project"), false);
+        let reply = h.pdf_chat(&key, &clean).await;
+        assert_eq!(reply.status(), StatusCode::OK, "{surface:?}");
+        assert_eq!(header(&reply, "x-miser-dlp"), Some("clean"));
+        let requests = h.upstream.requests.lock().await;
+        assert_eq!(requests.len(), before + 1);
+        assert_eq!(requests[before]["messages"][0]["content"][1], clean);
+    }
+    let before = h.upstream_count().await;
+    let unknown = pdf_part(
+        &pdf_structure_fixture(PdfSurface::UnreadableAppearance, ""),
+        false,
+    );
+    let reply = h.pdf_chat(&key, &unknown).await;
+    assert_eq!(reply.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        reply.json::<Value>().await.unwrap()["error"]["code"],
+        "dlp_pdf_no_text"
+    );
+    assert_eq!(h.upstream_count().await, before);
+    assert!(!h.shutdown().await.contains(&email));
 }
 
 #[cfg(feature = "pdf-worker")]
@@ -1070,6 +1262,29 @@ mod pdf_ocr_e2e {
         })
         .await
         .expect("gateway sent an OCR request")
+    }
+
+    #[tokio::test]
+    async fn preserves_digital_findings_when_appearance_needs_ocr() {
+        let socket = SocketPath::new();
+        let listener = socket.bind();
+        let h = socket.gateway().await;
+        let key = enforcing_key(&h).await;
+        let email = sample_email();
+        let pdf = pdf_structure_fixture(PdfSurface::UnreadableAppearance, &email);
+        let part = pdf_part(&pdf, false);
+        let server = async {
+            let mut stream = read_request(&listener, &pdf, 1, REQUEST_PIXELS).await;
+            let clean = json!({"pixels":PAGE_PIXELS,"pages":["Fixture inventory"]});
+            stream
+                .write_all(clean.to_string().as_bytes())
+                .await
+                .unwrap();
+        };
+        let (reply, ()) = tokio::join!(h.pdf_chat(&key, &part), server);
+        assert!(!blocked(reply, 403, "dlp_blocked").await.contains(&email));
+        assert_eq!(h.upstream_count().await, 0);
+        h.shutdown().await;
     }
 
     #[tokio::test]

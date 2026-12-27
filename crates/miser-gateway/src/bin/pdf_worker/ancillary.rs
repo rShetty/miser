@@ -17,19 +17,16 @@ impl Embedded {
     pub(super) fn annotations(
         &mut self,
         doc: &Document,
-        page: &Dictionary,
+        annotations: &[Object],
         number: usize,
         fields: &mut Fields,
     ) -> Result<()> {
-        let Some(array) = optional(doc, page, b"Annots")? else {
-            return Ok(());
-        };
-        for annotation in pdf(array.as_array())? {
+        for annotation in annotations {
             let dict = pdf(resolve(doc, annotation)?.as_dict())?;
             for key in [b"Contents".as_slice(), b"T", b"Subj", b"RC"] {
                 if let Some(value) = optional(doc, dict, key)? {
                     // Rich contents may be a stream, but the ordinary annotation's
-                    // Contents entry is its plain-text equivalent. Don't load appearance streams.
+                    // Contents entry is its plain-text equivalent.
                     if key == b"RC" && matches!(value, Object::Stream(_)) {
                         continue;
                     }

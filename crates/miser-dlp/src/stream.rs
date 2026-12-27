@@ -9,7 +9,7 @@
 //! returns no body bytes at all. Explicitly opted-in literal policies can
 //! instead use [`BoundedSse`] to release independently decided prefixes.
 
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{borrow::Cow, collections::BTreeMap, fmt::Write as _, sync::Arc};
 
 use miser_types::{DlpDestination, DlpDirection};
 use serde_json::Value;
@@ -244,38 +244,106 @@ struct Frame {
     modified: bool,
 }
 
+// Indexed fields have the same schema in their logical key and wire location,
+// but sparse/reordered deltas can put a logical index at any array position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum GroupKey {
-    DeltaField { choice: u64, field: &'static str },
-    ToolArguments { choice: u64, tool_index: u64 },
+enum Root<I> {
+    ChoiceText,
+    DeltaField(&'static str),
+    Part(&'static str, I, Option<&'static str>),
+    Annotation(Option<I>),
+    AudioTranscript,
+    FunctionArguments,
+    ToolArguments(I),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Step {
+    Field(&'static str),
+    Index(usize),
+    Key(Arc<str>),
+}
+
+// Only structured values need a tail. The logical key and segment share it;
+// payload keys are used to keep values distinct and address their slots, but
+// are never written into findings. Sibling leaves share common key strings.
+type Tail = Option<Arc<[Step]>>;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct GroupKey {
+    choice: u64,
+    root: Root<u64>,
+    tail: Tail,
 }
 
 impl GroupKey {
-    fn field(self) -> String {
-        match self {
-            Self::DeltaField { choice, field } => format!("choices[{choice}].delta.{field}"),
-            Self::ToolArguments { choice, tool_index } => {
-                format!("choices[{choice}].delta.tool_calls[{tool_index}].function.arguments")
+    fn field(&self) -> String {
+        let choice = self.choice;
+        let mut path = match self.root {
+            Root::ChoiceText => format!("choices[{choice}].text"),
+            Root::DeltaField(field) => format!("choices[{choice}].delta.{field}"),
+            Root::Part(field, index, leaf) => {
+                let mut path = format!("choices[{choice}].delta.{field}[{index}]");
+                if let Some(leaf) = leaf {
+                    write!(path, ".{leaf}").unwrap();
+                }
+                path
+            }
+            Root::Annotation(None) => format!("choices[{choice}].delta.annotations"),
+            Root::Annotation(Some(index)) => {
+                format!("choices[{choice}].delta.annotations[{index}]")
+            }
+            Root::AudioTranscript => format!("choices[{choice}].delta.audio.transcript"),
+            Root::FunctionArguments => format!("choices[{choice}].delta.function_call.arguments"),
+            Root::ToolArguments(index) => {
+                format!("choices[{choice}].delta.tool_calls[{index}].function.arguments")
+            }
+        };
+        for step in self.tail.iter().flat_map(|steps| steps.iter()) {
+            match step {
+                Step::Field(field) => write!(path, ".{field}").unwrap(),
+                Step::Index(pos) => write!(path, "[{pos}]").unwrap(),
+                Step::Key(_) => path.push_str(".*"),
             }
         }
+        path
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum SegmentLoc {
-    DeltaField(&'static str),
-    ToolArguments { tool_pos: usize },
+#[derive(Debug, Clone)]
+struct SegmentLoc {
+    root: Root<usize>,
+    tail: Tail,
 }
 
 impl SegmentLoc {
-    fn text_mut(self, value: &mut Value, choice: usize) -> &mut String {
-        let delta = &mut value["choices"][choice]["delta"];
-        let slot = match self {
-            Self::DeltaField(field) => &mut delta[field],
-            Self::ToolArguments { tool_pos } => {
-                &mut delta["tool_calls"][tool_pos]["function"]["arguments"]
+    fn text_mut<'a>(&self, value: &'a mut Value, choice: usize) -> &'a mut String {
+        let choice = &mut value["choices"][choice];
+        let mut slot = match self.root {
+            Root::ChoiceText => &mut choice["text"],
+            Root::DeltaField(field) => &mut choice["delta"][field],
+            Root::Part(field, pos, leaf) => {
+                let part = &mut choice["delta"][field][pos];
+                match leaf {
+                    Some(leaf) => &mut part[leaf],
+                    None => part,
+                }
+            }
+            Root::Annotation(None) => &mut choice["delta"]["annotations"],
+            Root::Annotation(Some(pos)) => &mut choice["delta"]["annotations"][pos],
+            Root::AudioTranscript => &mut choice["delta"]["audio"]["transcript"],
+            Root::FunctionArguments => &mut choice["delta"]["function_call"]["arguments"],
+            Root::ToolArguments(pos) => {
+                &mut choice["delta"]["tool_calls"][pos]["function"]["arguments"]
             }
         };
+        for step in self.tail.iter().flat_map(|steps| steps.iter()) {
+            slot = match step {
+                Step::Field(field) => &mut slot[*field],
+                Step::Index(pos) => &mut slot[*pos],
+                Step::Key(key) => &mut slot[key.as_ref()],
+            };
+        }
         let Value::String(text) = slot else {
             unreachable!("segments are recorded only for existing string fields");
         };
@@ -369,6 +437,13 @@ fn frame_value<'a>(
     Ok(Some(value))
 }
 
+fn logical_index(value: &Value, pos: usize) -> Result<u64, DlpError> {
+    match value.get("index") {
+        Some(index) => index.as_u64().ok_or(DlpError::MalformedStream),
+        None => Ok(pos as u64),
+    }
+}
+
 fn visit_segments(
     value: &Value,
     mut visit: impl FnMut(GroupKey, usize, SegmentLoc, &str) -> Result<(), DlpError>,
@@ -377,61 +452,268 @@ fn visit_segments(
         return Ok(());
     };
     for (choice_pos, choice) in choices.iter().enumerate() {
-        let Some(delta) = choice.get("delta") else {
+        let legacy_text = choice.get("text").and_then(Value::as_str);
+        let delta = choice.get("delta");
+        if legacy_text.is_none() && delta.is_none() {
+            continue;
+        }
+        let choice_index = logical_index(choice, choice_pos)?;
+        let mut emit = |root, wire, steps: &[Step], text: &str| {
+            if text.is_empty() {
+                return Ok(());
+            }
+            let tail: Tail = (!steps.is_empty()).then(|| Arc::from(steps));
+            visit(
+                GroupKey {
+                    choice: choice_index,
+                    root,
+                    tail: tail.clone(),
+                },
+                choice_pos,
+                SegmentLoc { root: wire, tail },
+                text,
+            )
+        };
+        if let Some(text) = legacy_text {
+            emit(Root::ChoiceText, Root::ChoiceText, &[], text)?;
+        }
+        let Some(delta) = delta else {
             continue;
         };
-        let choice_index = match choice.get("index") {
-            Some(index) => index.as_u64().ok_or(DlpError::MalformedStream)?,
-            None => choice_pos as u64,
-        };
         for field in ["content", "reasoning", "reasoning_content", "refusal"] {
-            if let Some(chunk) = delta
-                .get(field)
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                visit(
-                    GroupKey::DeltaField {
-                        choice: choice_index,
-                        field,
+            if let Some(text) = delta.get(field).and_then(Value::as_str) {
+                emit(Root::DeltaField(field), Root::DeltaField(field), &[], text)?;
+            }
+        }
+        for field in ["content", "refusal", "reasoning_details"] {
+            let Some(parts) = delta.get(field).and_then(Value::as_array) else {
+                continue;
+            };
+            for (pos, part) in parts.iter().enumerate() {
+                visit_part(part, field, |leaf, steps, text| {
+                    let index = logical_index(part, pos)?;
+                    emit(
+                        Root::Part(field, index, leaf),
+                        Root::Part(field, pos, leaf),
+                        steps,
+                        text,
+                    )
+                })?;
+            }
+        }
+        if let Some(annotations) = delta.get("annotations") {
+            if let Some(items) = annotations.as_array() {
+                for (pos, item) in items.iter().enumerate() {
+                    let index = logical_index(item, pos)?;
+                    visit_string_leaves(
+                        item,
+                        WalkSchema::Annotation,
+                        &mut Vec::new(),
+                        &mut |steps, text| {
+                            emit(
+                                Root::Annotation(Some(index)),
+                                Root::Annotation(Some(pos)),
+                                steps,
+                                text,
+                            )
+                        },
+                    )?;
+                }
+            } else {
+                visit_string_leaves(
+                    annotations,
+                    WalkSchema::Annotation,
+                    &mut Vec::new(),
+                    &mut |steps, text| {
+                        emit(Root::Annotation(None), Root::Annotation(None), steps, text)
                     },
-                    choice_pos,
-                    SegmentLoc::DeltaField(field),
-                    chunk,
                 )?;
             }
         }
+        if let Some(text) = delta.pointer("/audio/transcript").and_then(Value::as_str) {
+            emit(Root::AudioTranscript, Root::AudioTranscript, &[], text)?;
+        }
+        if let Some(arguments) = delta.pointer("/function_call/arguments") {
+            visit_string_leaves(
+                arguments,
+                WalkSchema::Arguments,
+                &mut Vec::new(),
+                &mut |steps, text| {
+                    emit(
+                        Root::FunctionArguments,
+                        Root::FunctionArguments,
+                        steps,
+                        text,
+                    )
+                },
+            )?;
+        }
         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
-            for (tool_pos, call) in calls.iter().enumerate() {
-                let Some(arguments) = call
-                    .pointer("/function/arguments")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                else {
-                    continue;
-                };
-                let tool_index = match call.get("index") {
-                    Some(index) => index.as_u64().ok_or(DlpError::MalformedStream)?,
-                    None => tool_pos as u64,
-                };
-                visit(
-                    GroupKey::ToolArguments {
-                        choice: choice_index,
-                        tool_index,
-                    },
-                    choice_pos,
-                    SegmentLoc::ToolArguments { tool_pos },
-                    arguments,
-                )?;
+            for (pos, call) in calls.iter().enumerate() {
+                if let Some(arguments) = call.pointer("/function/arguments") {
+                    visit_string_leaves(
+                        arguments,
+                        WalkSchema::Arguments,
+                        &mut Vec::new(),
+                        &mut |steps, text| {
+                            let index = logical_index(call, pos)?;
+                            emit(
+                                Root::ToolArguments(index),
+                                Root::ToolArguments(pos),
+                                steps,
+                                text,
+                            )
+                        },
+                    )?;
+                }
             }
         }
     }
     Ok(())
 }
 
-/// Scan an SSE body. Reassembles each choice's content, reasoning, and tool
-/// argument fragments before applying policy rules, then rebuilds the SSE
-/// frames with the sanitized text.
+fn visit_part(
+    part: &Value,
+    field: &str,
+    mut visit: impl FnMut(Option<&'static str>, &[Step], &str) -> Result<(), DlpError>,
+) -> Result<(), DlpError> {
+    let kind = part.get("type").and_then(Value::as_str);
+    let (leaves, extensions): (&[&'static str], bool) = match (field, kind) {
+        (_, Some(kind)) if opaque_part_kind(kind) => return Ok(()),
+        ("reasoning_details", _) => (&["text", "summary"], false),
+        (_, Some("audio" | "output_audio")) => (&["transcript"], false),
+        (_, Some("text" | "input_text" | "output_text")) => (&["text"], false),
+        (_, Some("refusal")) => (&["refusal"], false),
+        // A continuation may omit the type discriminator. The same known
+        // leaf still needs the same field identity in that frame.
+        _ => (&["text", "refusal", "transcript"], true),
+    };
+    let mut steps = Vec::new();
+    if let Some(text) = part.as_str() {
+        return visit(None, &[], text);
+    }
+    for &leaf in leaves {
+        if let Some(value) = part.get(leaf) {
+            visit_string_leaves(
+                value,
+                WalkSchema::PartExtension,
+                &mut steps,
+                &mut |steps, text| visit(Some(leaf), steps, text),
+            )?;
+        }
+    }
+    if extensions {
+        if let Some(map) = part.as_object() {
+            for (key, value) in map {
+                if leaves.contains(&key.as_str()) || ignore_part_key(key) {
+                    continue;
+                }
+                steps.push(Step::Key(Arc::from(key.as_str())));
+                visit_string_leaves(
+                    value,
+                    WalkSchema::PartExtension,
+                    &mut steps,
+                    &mut |steps, text| visit(None, steps, text),
+                )?;
+                steps.pop();
+            }
+        } else {
+            visit_string_leaves(
+                part,
+                WalkSchema::PartExtension,
+                &mut steps,
+                &mut |steps, text| visit(None, steps, text),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn opaque_part_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "image"
+            | "image_url"
+            | "input_image"
+            | "output_image"
+            | "input_audio"
+            | "audio_url"
+            | "file"
+            | "input_file"
+            | "output_file"
+            | "video"
+            | "video_url"
+            | "reasoning.encrypted"
+    )
+}
+
+fn ignore_part_key(key: &str) -> bool {
+    opaque_part_kind(key)
+        || matches!(
+            key,
+            "type" | "index" | "audio" | "output_audio" | "data" | "file_data"
+        )
+}
+
+#[derive(Clone, Copy)]
+enum WalkSchema {
+    Arguments,
+    PartExtension,
+    Annotation,
+    Citation,
+}
+
+fn visit_string_leaves(
+    value: &Value,
+    schema: WalkSchema,
+    steps: &mut Vec<Step>,
+    visit: &mut impl FnMut(&[Step], &str) -> Result<(), DlpError>,
+) -> Result<(), DlpError> {
+    match value {
+        Value::String(text) if !text.is_empty() => visit(steps, text)?,
+        Value::Array(items) => {
+            for (pos, item) in items.iter().enumerate() {
+                steps.push(Step::Index(pos));
+                visit_string_leaves(item, schema, steps, visit)?;
+                steps.pop();
+            }
+        }
+        Value::Object(map) => {
+            use WalkSchema::{Annotation, Arguments, Citation, PartExtension};
+            if matches!(schema, PartExtension)
+                && value
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(opaque_part_kind)
+            {
+                return Ok(());
+            }
+            for (key, item) in map {
+                let (step, child_schema) = match (schema, key.as_str()) {
+                    (PartExtension, key) if ignore_part_key(key) => continue,
+                    (PartExtension, key) => (Step::Key(Arc::from(key)), PartExtension),
+                    (Annotation | Citation, "type" | "index") => continue,
+                    (Annotation, "url_citation") => (Step::Field("url_citation"), Citation),
+                    (Annotation, "file_citation") => (Step::Field("file_citation"), Citation),
+                    (Annotation, "file_path") => (Step::Field("file_path"), Citation),
+                    (Annotation | Citation, "text") => (Step::Field("text"), Arguments),
+                    (Annotation | Citation, "title") => (Step::Field("title"), Arguments),
+                    (Annotation | Citation, "url") => (Step::Field("url"), Arguments),
+                    (Annotation | Citation, "quote") => (Step::Field("quote"), Arguments),
+                    (_, key) => (Step::Key(Arc::from(key)), Arguments),
+                };
+                steps.push(step);
+                visit_string_leaves(item, child_schema, steps, visit)?;
+                steps.pop();
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Scan an SSE body. Reassembles each choice's text and argument fragments
+/// before applying policy rules, then rebuilds frames with the sanitized text.
 pub fn scan_sse_body(
     engine: &DlpEngine,
     policy: &str,
@@ -810,6 +1092,98 @@ mod tests {
             choices[&3],
             ("other choice".into(), "other arguments".into())
         );
+    }
+
+    pub(super) fn structured_frames(first: &str, last: &str) -> [Value; 2] {
+        [
+            json!({"choices":[{"index":7,"delta":{
+                "content":[{"index":4,"type":"text","text":first}, first,
+                    {"index":8,"type":"image_url","image_url":{"url":"data:image/png;base64,marker"}},
+                    {"index":11,"type":"document","document-private-key":{"caption":first}},
+                    {"index":12,"type":"audio","data":"marker","transcript":first}],
+                "refusal":[{"index":9,"type":"refusal","refusal":first}],
+                "reasoning_details":[{"index":5,"type":"reasoning.text","text":first,"signature":"marker"},
+                    {"index":6,"type":"reasoning.summary","summary":first},
+                    {"index":8,"type":"reasoning.encrypted","data":"marker"}],
+                "annotations":[{"index":3,"type":"url_citation","url_citation":{"url":first},
+                    "annotation-private-key":[first],"separate-a":"mar"},first],
+                "audio":{"transcript":first,"data":"marker"},
+                "function_call":{"name":"marker","arguments":first},
+                "tool_calls":[{"index":4,"function":{"arguments":{"tool-private-key":[first],"separate-a":"mar"}}}]
+            }},{"index":5,"text":first}]}),
+            json!({"choices":[{"index":5,"text":last},{"index":7,"delta":{
+                "content":[{"index":8,"type":"image_url","image_url":{"url":"data:image/png;base64,marker"}},
+                    last,{"index":4,"text":last},{"index":12,"data":"marker","transcript":last},
+                    {"index":11,"document-private-key":{"caption":last}}],
+                "refusal":[{"index":9,"refusal":last}],
+                "reasoning_details":[{"index":6,"summary":last},{"index":5,"text":last}],
+                "annotations":[{"index":3,"url_citation":{"url":last},
+                    "annotation-private-key":[last],"separate-b":"ker"},last],
+                "audio":{"transcript":last,"data":"marker"},
+                "function_call":{"arguments":last},
+                "tool_calls":[{"index":7,"function":{"arguments":{"tool-private-key":["safe"]}}},
+                    {"index":4,"function":{"arguments":{"tool-private-key":[last],"separate-b":"ker"}}}]
+            }}]}),
+        ]
+    }
+
+    pub(super) fn dispatched_values(wire: &[u8]) -> Vec<Value> {
+        parse_frames(std::str::from_utf8(wire).unwrap(), true)
+            .unwrap()
+            .into_iter()
+            .filter_map(|frame| frame.value)
+            .collect()
+    }
+
+    #[test]
+    fn buffered_structured_deltas_redact_block_and_monitor_split_fields() {
+        let [a, b] = structured_frames("mar", "ker! ");
+        let body = format!("\u{feff}: comment\r\ndata: {a}\r\n\r\ndata: {b}\n\ndata: [DONE]\n\n");
+        let config = |action| json!({"fixture": {"pattern": "marker", "action": action}});
+        let redact = engine(DlpMode::Enforce, config("redact"));
+        let scan = scan_sse_body(&redact, "standard", body.as_bytes()).unwrap();
+        assert_eq!(scan.outcome.action, DlpAction::Redact);
+        assert_eq!(
+            dispatched_values(&scan.body),
+            structured_frames("[REDACTED:fixture]! ", "")
+        );
+        let fields: std::collections::BTreeSet<_> = scan
+            .outcome
+            .findings
+            .iter()
+            .map(|finding| finding.field.as_str())
+            .collect();
+        assert_eq!(
+            fields,
+            std::collections::BTreeSet::from([
+                "choices[5].text",
+                "choices[7].delta.content[4].text",
+                "choices[7].delta.content[1]",
+                "choices[7].delta.content[11].*.*",
+                "choices[7].delta.content[12].transcript",
+                "choices[7].delta.refusal[9].refusal",
+                "choices[7].delta.reasoning_details[5].text",
+                "choices[7].delta.reasoning_details[6].summary",
+                "choices[7].delta.annotations[3].url_citation.url",
+                "choices[7].delta.annotations[3].*[0]",
+                "choices[7].delta.annotations[1]",
+                "choices[7].delta.audio.transcript",
+                "choices[7].delta.function_call.arguments",
+                "choices[7].delta.tool_calls[4].function.arguments.*[0]",
+            ])
+        );
+
+        let block = engine(DlpMode::Enforce, config("block"));
+        let scan = scan_sse_body(&block, "standard", body.as_bytes()).unwrap();
+        assert!(scan.blocked);
+        assert_eq!(scan.outcome.action, DlpAction::Block);
+        assert!(scan.body.is_empty());
+
+        let monitor = engine(DlpMode::Monitor, config("block"));
+        let scan = scan_sse_body(&monitor, "standard", body.as_bytes()).unwrap();
+        assert!(!scan.blocked);
+        assert_eq!(scan.outcome.action, DlpAction::Tag);
+        assert_eq!(scan.body, body.as_bytes());
     }
 
     #[test]

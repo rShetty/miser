@@ -140,17 +140,19 @@ finding does not change the verdict. Blocked responses carry `blocked`.
 
 ### Input (`direction = input | both`)
 
-- `messages[*].content` when it is a JSON string
-- `messages[*].content[*].text` for content parts whose `type == "text"`
-- `messages[*].tool_calls[*].function.arguments` (JSON string or object/array; object forms are walked string-by-string)
-- legacy `messages[*].function_call.arguments` (JSON string or object/array)
-- `tools[*].function.description`
-- all string values under `tools[*].function.parameters`
-- assistant/tool messages are included because they are in `messages`
-- **Non-text content parts** are normally forwarded unchanged and not scanned.
-  [Opt-in PDF inspection](#inline-pdf-attachments) scans selectable text and
-  can use OCR for visual text in inline PDFs. It does not enable standalone
-  image or audio inspection.
+- All message roles: string content, text and refusal parts, reasoning and
+  reasoning details, refusal strings, annotations, audio transcripts, and names.
+- Modern tool-call and legacy function-call arguments (JSON strings or structured
+  values); nested and flat tool declarations, and legacy function declarations.
+- Predicted content, response JSON schemas, tool/function selections, stop
+  strings, user labels, and metadata that reaches the engine. The gateway
+  [drops unsupported request extensions](OPERATIONS.md#request-extensions)
+  before DLP; scanning a field in the engine does not enable it at the gateway.
+- Unknown content-part shapes: their string values, except the part type tag.
+  Recognized image, audio, and file payloads are not decoded or fetched. The
+  [opt-in PDF worker](#inline-pdf-attachments) inspects PDF contents separately.
+
+The deterministic scanner and local NLP batch use the same field traversal.
 
 ### Inline PDF attachments
 
@@ -172,13 +174,16 @@ rules = ["email", "api_key", "aadhaar_india"]
 The worker scans inline Chat Completions `type: "file"` parts with standard
 base64 `file.file_data` (bare or a base64 data URL). A PDF is recognized by its
 `.pdf` filename, MIME, or PDF magic at the start. Findings identify numeric
-paths such as `messages[0].content[1].file.pdf.page[0]`; annotation text,
-Info/XMP metadata, and embedded-file names have their own indexed paths. The
-worker does not inspect embedded-file bodies, annotation appearance images,
-or arbitrary vector/image content. Hidden selectable text is included when it
-can be extracted. Configured Presidio rules see only the extracted fields and
-are still subject to their separate batch limits. PDF bytes and extracted text
-are not copied into logs or audit events.
+paths such as `messages[0].content[1].file.pdf.page[0]`. The text worker also
+scans form-field values, bookmark titles, structure-tree alternate and actual
+text, and extractable annotation appearance text. These use existing indexed
+metadata and annotation paths. If an appearance cannot be inspected as text,
+a text-only policy treats the PDF as incomplete even when its page text is
+readable. OCR policies retain available digital findings and can inspect the
+rendered pages. Embedded-file bodies and standalone image/vector content are
+not decoded by the text parser. Presidio sees only extracted fields within its
+separate batch limits. PDF bytes and extracted text are not written to logs or
+audit events.
 
 The gateway scans before cache lookup and provider forwarding. It leaves
 allowed parts unchanged. In enforce mode a block match returns `403
@@ -191,7 +196,7 @@ the governing verdict. Enforced inspection fails closed:
 |---|---|
 | Invalid PDF or base64 | `422 dlp_pdf_malformed` |
 | Encryption marker present (no password attempted) | `422 dlp_pdf_encrypted` |
-| A page has no extractable text under a text-only policy | `422 dlp_pdf_no_text` |
+| A page has no extractable text or contains an uninspectable annotation appearance under a text-only policy | `422 dlp_pdf_no_text` |
 | Recognized URL/file reference or unsupported PDF part | `422 dlp_pdf_unsupported` |
 | Size, page, or extraction limit exceeded | `413 dlp_pdf_limit_exceeded` |
 | Worker absent, busy, exited, or timed out | `503 dlp_pdf_unavailable` |
@@ -286,8 +291,9 @@ before enabling enforcement.
 
 ### Non-streaming output (`direction = output | both`)
 
-- `choices[*].message.content`
-- `choices[*].message.reasoning`, `reasoning_content`, and `refusal`
+- `choices[*].message.content`: strings and text/refusal parts
+- `choices[*].message.reasoning`, `reasoning_content`, reasoning-detail text and
+  summaries, refusals, annotation values (including citation URLs), and transcripts
 - `choices[*].message.tool_calls[*].function.arguments` and legacy
   `choices[*].message.function_call.arguments` (JSON string or object/array)
 - `choices[*].text` (legacy completions)
@@ -302,29 +308,30 @@ The scanner reassembles logical groups by choice index across SSE delta chunks
 before applying rules. It accepts standard SSE line endings, including CRLF
 and CR, and never adds an event terminator to an incomplete upstream tail:
 
-- `choices[*].delta.content`
-- `choices[*].delta.reasoning`, `choices[*].delta.reasoning_content`,
-  `choices[*].delta.refusal`
-- `choices[*].delta.tool_calls[*].function.arguments` (grouped by tool call
-  `index`, falling back to array position)
+- `choices[*].delta.content` and `refusal`, including their text parts, plus
+  legacy `choices[*].text`.
+- `choices[*].delta.reasoning`, `reasoning_content`, reasoning-detail text and
+  summaries, annotation values, and audio transcripts.
+- `choices[*].delta.function_call.arguments` and
+  `choices[*].delta.tool_calls[*].function.arguments`, including structured
+  argument strings. Indexed parts and calls use their explicit index when
+  present, or their position in the array.
 
-`choices` without a `delta` (usage frames, `data: [DONE]`, SSE comments) pass
-through untouched.
+Buffered and bounded inspection use the same field traversal. Usage frames,
+`data: [DONE]`, and SSE comments pass through untouched.
 
 ### Known coverage boundaries
 
 - `developer`/`system` message content is part of `messages[*].content`, so it
   is scanned like user content.
-- Tool result content stored in message content is scanned; arbitrary unknown
-  JSON extension fields are not walked except under tool parameters and
-  tool/function arguments.
-- Streaming `function.name` and non-streaming tool names are not rewritten;
-  rewriting a function name would break client tool dispatch. Arguments and
-  content are scanned.
-- Reasoning (`reasoning`, `reasoning_content`), refusal, content, and tool
-  arguments are scanned identically on streaming and non-streaming paths.
-- No binary/base64 decoding is performed on image or audio parts. Only
-  [opted-in inline PDFs](#inline-pdf-attachments) have an attachment scanner.
+- Tool result text in message content is scanned. Input DLP scans string values
+  in unknown content parts, but arbitrary unknown top-level fields and object
+  property names are not scanned.
+- Output tool names are not rewritten; rewriting them would break client tool
+  dispatch. Arguments and text are scanned.
+- Audio transcripts are scanned as text. Audio and image data and encrypted
+  reasoning payloads are not decoded. Only [opted-in inline PDFs](#inline-pdf-attachments)
+  have an attachment scanner.
 - Normalization covers zero-width character stripping and base64 token decoding;
   homoglyphs, visible-space/punctuation splitting, and secrets split across
   separate message/field values are not normalized (see §6 Evasion normalization).
@@ -952,6 +959,35 @@ cargo run -p miser-evals -- --dlp-eval evals/dlp_cases.jsonl
 Extend the corpus with hard negatives when adding detectors; a regression on
 these cases fails the workspace test suite. The curated scores are a
 regression floor, not a claim about precision on production traffic.
+
+The `phone` detector recognizes common `+91` and `0`-prefixed Indian mobile
+numbers and grouped local formats. It deliberately does not treat every bare
+10-digit identifier as a phone number. `pan_india` accepts either letter case
+and checks the holder-type character. `github_token` recognizes both legacy
+and fine-grained personal access tokens, not the prefix by itself. `ssn`
+rejects invalid area, group, and serial values; a match is not proof of issuance.
+
+`aadhaar_india` requires a valid checksum and suppresses matches associated
+with nearby reference-number labels. Unlabelled checksum-valid numbers can
+still match. Use `validate = "aadhaar_context"` to require a nearby Aadhaar
+label as well, trading away recall for unlabelled numbers. Set
+`validate = "verhoeff"` for checksum-only behavior. Explicit custom patterns
+ do not implicitly activate a built-in validator.
+
+On the frozen [Obscura India synthetic held-out set](https://github.com/devesh-narang/obscura-india),
+300 documents per detector, the Aadhaar threshold trade-off was:
+
+| Aadhaar policy | True positives | False positives | Misses | Precision | Recall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Checksum only | 72 | 78 | 0 | 0.480 | 1.000 |
+| Built-in default | 72 | 23 | 0 | 0.758 | 1.000 |
+| Require a nearby Aadhaar label | 64 | 0 | 8 | 1.000 | 0.889 |
+
+Neither setting meets both 0.90 precision and 0.95 recall on this set.
+Use the label requirement when blocking false matches is costlier than missing
+unlabelled values. The same run measured phone precision/recall of 0.987/0.670
+and PAN precision/recall of 1.000/1.000. These are document-level scores on
+synthetic held-out fixtures, not accuracy estimates for production traffic.
 
 ### Lean 4 formal verification (`formal/lean`)
 
