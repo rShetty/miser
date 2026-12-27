@@ -46,6 +46,9 @@ pub fn validate_config(config: &GatewayConfig) -> Result<(), String> {
             Some(route) if route.model.trim().is_empty() => {
                 errors.push(format!("tiers.{tier:?}.model must not be empty"));
             }
+            Some(route) if route.max_tokens == Some(0) => {
+                errors.push(format!("tiers.{tier:?}.max_tokens must be positive"));
+            }
             Some(_) => {}
         }
     }

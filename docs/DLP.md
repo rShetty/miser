@@ -1072,7 +1072,10 @@ The text simulator does not exercise attachment inspection.
 Set `MISER_BASE_URL` to your gateway origin (without `/v1`) and `MISER_API_KEY`
 to the test key. For an OpenRouter-backed scanned PDF test in which the model
 must read image-only text, set `MISER_PDF_ENGINE=mistral-ocr` before running.
-Leave it unset to use the upstream default.
+Leave it unset to use the upstream default. Use a key without a monthly budget;
+Miser cannot reserve the provider's attachment charges from a text-token estimate.
+The `plugins` [extension](OPERATIONS.md#request-extensions) must be enabled to
+select an upstream parser explicitly.
 
 ```bash
 base64 < synthetic.pdf | tr -d '\r\n' |

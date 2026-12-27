@@ -11,6 +11,7 @@ mod metrics;
 mod properties;
 #[cfg(test)]
 mod properties_support;
+mod request_controls;
 mod semantic_cache;
 mod session;
 mod usage;
@@ -512,10 +513,10 @@ impl AppState {
         tier: ComplexityTier,
         model: &str,
         key: Option<&auth::ApiKey>,
-        estimate: u64,
+        estimate: (u64, u64),
     ) -> Result<(reqwest::Response, Option<BudgetReservation>), (StatusCode, Json<Value>)> {
         let reservation = if let (Some(key), Some(price)) = (key, price_per_1k(self)) {
-            let amount = estimate as f64 / 1000.0 * price;
+            let amount = token_total(estimate) / 1000.0 * price;
             let window = self
                 .quotas
                 .reserve_spend(&key.id, key.monthly_budget_usd, amount)
@@ -1170,6 +1171,14 @@ async fn completions_inner(
             }
         }
     }
+    let choices = request_controls::constrain(
+        &mut request,
+        &state.config.provider.allowed_client_extensions,
+        authenticated_key
+            .as_ref()
+            .is_some_and(|key| key.monthly_budget_usd.is_some()),
+    )
+    .map_err(|message| auth::json_error(message, StatusCode::BAD_REQUEST))?;
     let request_id = Uuid::new_v4().to_string();
     // Capture the client's requested model before routing overwrites
     // request.model; the usage ledger records both.
@@ -1355,6 +1364,7 @@ async fn completions_inner(
     // generation options, and the tenant and DLP scope must match exactly.
     let semantic_request = (cache_enabled
         && state.config.cache.semantic_enabled
+        && choices == 1
         && request.response_format.is_none()
         && request.tools.as_ref().is_none_or(Vec::is_empty)
         && request.tool_choice.is_none()
@@ -1559,11 +1569,11 @@ async fn completions_inner(
     if let Some(key) = session_key {
         state.session.update(&key, effective_tier);
     }
-    let estimated_tokens = apply_route(&mut body, &request, &route);
+    let estimate = apply_route(&mut body, &request, &route, choices);
     let key = authenticated_key.as_ref();
     let (upstream, reservation) = before_vault_expiry(
         vault_deadline,
-        state.forward_completion(body, effective_tier, &route.model, key, estimated_tokens),
+        state.forward_completion(body, effective_tier, &route.model, key, estimate),
     )
     .await??;
     let wire_limit = dlp_engine.max_scan_bytes().saturating_mul(8).max(64 * 1024);
@@ -1579,7 +1589,7 @@ async fn completions_inner(
             state.read_completion(upstream, effective_tier, &route.model, buffer_limit),
         )
         .await??;
-        let mut settled_usage = usage_from_json(&payload).unwrap_or((0, estimated_tokens));
+        let mut settled_usage = usage_from_json(&payload).unwrap_or(estimate);
         state.settle_budget(key, reservation, token_total(settled_usage));
         let initial_tier = format_tier(effective_tier);
         let mut output_dlp_ctx = DlpEventContext::output(
@@ -1627,7 +1637,7 @@ async fn completions_inner(
         let mut selected_route = selected_route;
         let mut effective_tier = effective_tier;
         let mut escalated = false;
-        if state.config.quality.enabled && vault.is_none() {
+        if state.config.quality.enabled && vault.is_none() && choices == 1 {
             // Internal completion text must not be forwarded to a remote judge.
             let allow_remote_judge = destination == DlpDestination::External;
             let check = state
@@ -1654,7 +1664,7 @@ async fn completions_inner(
                         if let Some(next_route) = next_route {
                             let model = &next_route.model;
                             let mut body = serde_json::to_value(&request).map_err(internal)?;
-                            let estimate = apply_route(&mut body, &request, &next_route);
+                            let estimate = apply_route(&mut body, &request, &next_route, choices);
                             if let Ok((retry, reservation)) = state
                                 .forward_completion(body, escalated_tier, model, key, estimate)
                                 .await
@@ -1666,8 +1676,7 @@ async fn completions_inner(
                                         .read_completion(retry, escalated_tier, model, buffer_limit)
                                         .await
                                     {
-                                        let usage =
-                                            usage_from_json(&retried).unwrap_or((0, estimate));
+                                        let usage = usage_from_json(&retried).unwrap_or(estimate);
                                         state.settle_budget(key, reservation, token_total(usage));
                                         settled_usage.0 = settled_usage.0.saturating_add(usage.0);
                                         settled_usage.1 = settled_usage.1.saturating_add(usage.1);
@@ -1866,7 +1875,7 @@ async fn completions_inner(
         let payload = state
             .read_completion(upstream, effective_tier, &route.model, buffer_limit)
             .await?;
-        let usage = response_usage(&content_type, &payload).unwrap_or((0, estimated_tokens));
+        let usage = response_usage(&content_type, &payload).unwrap_or(estimate);
         state.settle_budget(key, reservation, token_total(usage));
         let (prompt_tokens, completion_tokens) = usage;
         let tier_name = format_tier(effective_tier);
@@ -2050,7 +2059,7 @@ async fn completions_inner(
                 }
                 StreamEnd::ClientDropped => {}
             }
-            let usage = response_usage(&content_type, body).unwrap_or((0, estimated_tokens));
+            let usage = response_usage(&content_type, body).unwrap_or(estimate);
             state.settle_budget(authenticated_key.as_ref(), reservation, token_total(usage));
             record_usage(
                 &state,
@@ -2294,29 +2303,30 @@ fn token_total((prompt, completion): (u64, u64)) -> f64 {
     prompt as f64 + completion as f64
 }
 
-/// Apply the selected tier's defaults without overriding either client token-limit field.
+/// Apply the route and estimate input plus capped generation for the attempt.
 fn apply_route(
     body: &mut Value,
     request: &ChatCompletionRequest,
     route: &miser_types::TierModelRouteConfig,
-) -> u64 {
+    choices: u64,
+) -> (u64, u64) {
     body["model"] = Value::String(route.model.clone());
-    if request.max_tokens.is_none() && request.max_completion_tokens.is_none() {
-        if let Some(max_tokens) = route.max_tokens {
-            body["max_tokens"] = json!(max_tokens);
+    let limit = match request.max_completion_tokens.or(request.max_tokens) {
+        Some(limit) => limit,
+        None => {
+            let limit = route.max_tokens.unwrap_or(512);
+            body["max_tokens"] = json!(limit);
+            limit
         }
-    }
+    };
     if request.temperature.is_none() {
         if let Some(temperature) = route.temperature {
             body["temperature"] = json!(temperature);
         }
     }
-    u64::from(
-        request
-            .max_completion_tokens
-            .or(request.max_tokens)
-            .or(route.max_tokens)
-            .unwrap_or(512),
+    (
+        request_controls::prompt_tokens(body),
+        u64::from(limit) * choices,
     )
 }
 
@@ -4931,6 +4941,152 @@ mod integration_tests {
         );
     }
 
+    #[tokio::test]
+    async fn only_reviewed_client_fields_reach_the_tier_route() {
+        let upstream =
+            spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
+        let state = test_state_with_upstream(TEST_COMPLETION_ADMIN, upstream.base_url.clone());
+        let app = build_router(state);
+        let body = json!({
+            "model": "client-model", "max_tokens": 10, "n": 1,
+            "messages": [{"role": "user", "content": "@route:trivial\nhello"}],
+            "provider": {"only": ["other"]}, "models": ["other/model"],
+            "route": "fallback", "modalities": ["audio"], "service_tier": "priority",
+            "plugins": [{"id": "web"}], "reasoning": {"effort": "high"},
+            "frequency_penalty": 0.1
+        });
+        for (field, value) in [
+            ("n", json!(20)),
+            ("n", json!(0)),
+            ("n", json!("1")),
+            ("max_completion_tokens", json!(20)),
+            ("max_tokens", json!(0)),
+        ] {
+            let mut invalid = body.clone();
+            invalid[field] = value;
+            let (status, _) = send(
+                app.clone(),
+                "POST",
+                "/v1/chat/completions",
+                Some(TEST_COMPLETION_ADMIN),
+                Some(invalid),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{field}");
+        }
+        let (status, reply) = send(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            Some(TEST_COMPLETION_ADMIN),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let requests = upstream.requests().await;
+        assert_eq!(requests.len(), 1);
+        let forwarded = &requests[0];
+        assert_eq!(forwarded["model"], "test/trivial");
+        for field in [
+            "provider",
+            "models",
+            "route",
+            "modalities",
+            "service_tier",
+            "plugins",
+            "reasoning",
+        ] {
+            assert!(forwarded.get(field).is_none(), "{field}");
+        }
+        assert_eq!(forwarded["frequency_penalty"], 0.1);
+    }
+
+    #[tokio::test]
+    async fn budget_reserves_prompt_and_all_opted_in_completions() {
+        let upstream =
+            spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
+        let state = test_state_with("", upstream.base_url.clone(), |config| {
+            config.provider.allowed_client_extensions =
+                vec![miser_types::ClientRequestExtension::N];
+            config.extra.insert("price_per_1k_usd".into(), json!(0.001));
+        });
+        let key = state
+            .auth
+            .create_key_with_quotas("budget", "-", vec![], None, Some(0.00017), None)
+            .unwrap();
+        let app = build_router(state);
+        let mut body = json!({
+            "model": "auto", "max_completion_tokens": 60, "n": 2,
+            "messages": [{"role":"user", "content":"hello ".repeat(40)}]
+        });
+        let (status, reply) = send(
+            app.clone(),
+            "POST",
+            "/v1/chat/completions",
+            Some(&key),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{reply}");
+        assert!(upstream.requests().await.is_empty());
+        body["max_completion_tokens"] = json!(25);
+        let (status, reply) =
+            send(app, "POST", "/v1/chat/completions", Some(&key), Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let requests = upstream.requests().await;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["n"], 2);
+        assert_eq!(requests[0]["max_completion_tokens"], 25);
+    }
+
+    #[tokio::test]
+    async fn pdf_parser_opt_in_does_not_allow_other_plugins_or_unpriced_media() {
+        let upstream =
+            spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
+        let state = test_state_with(TEST_COMPLETION_ADMIN, upstream.base_url.clone(), |config| {
+            config.provider.allowed_client_extensions =
+                vec![miser_types::ClientRequestExtension::Plugins];
+        });
+        let capped = state
+            .auth
+            .create_key_with_quotas("budget", "-", vec![], None, Some(1.0), None)
+            .unwrap();
+        let app = build_router(state);
+        let base = json!({"model":"auto","messages":[{"role":"user","content":"hello"}]});
+        let mut pdf = base.clone();
+        pdf["messages"][0]["content"] = json!([{"type":"file","file":{"filename":"fixture.pdf","file_data":"data:application/pdf;base64,JVBERg=="}}]);
+        let mut other_plugin = base;
+        other_plugin["plugins"] = json!([{"id":"web"}]);
+        for (key, body) in [
+            (&capped[..], pdf.clone()),
+            (TEST_COMPLETION_ADMIN, other_plugin),
+        ] {
+            let (status, _) = send(
+                app.clone(),
+                "POST",
+                "/v1/chat/completions",
+                Some(key),
+                Some(body),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        let plugin = json!([{"id":"file-parser","pdf":{"engine":"mistral-ocr"}}]);
+        pdf["plugins"] = plugin.clone();
+        let (status, reply) = send(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            Some(TEST_COMPLETION_ADMIN),
+            Some(pdf),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let requests = upstream.requests().await;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["plugins"], plugin);
+    }
+
     /// Streaming must not be a way to spend for free.
     ///
     /// Budget enforcement lived entirely inside the non-streaming branch, so a
@@ -4962,8 +5118,7 @@ mod integration_tests {
             .create_key_with_quotas("streaming", "-", vec![], None, Some(0.0001), None)
             .unwrap();
         let app = build_router(state);
-        let payload =
-            json!({"model":"auto","stream":true,"messages":[{"role":"user","content":"hi"}]});
+        let payload = json!({"model":"auto","stream":true,"max_tokens":70,"messages":[{"role":"user","content":"hi"}]});
 
         let (first, body) = send(
             app.clone(),
@@ -5076,20 +5231,21 @@ mod integration_tests {
         )
         .await;
         let mut state = test_state_with_upstream("", upstream.base_url.clone());
-        // 0.001 per 1k: 105 real tokens = $0.000105. The `standard` route caps
-        // at 1024 max_tokens, so the estimate alone would be $0.001024.
+        // 105 real tokens cost $0.000105. Each reservation is slightly higher
+        // than the actual charge, so five requests fit only after reconciliation.
         state
             .config
             .extra
             .insert("price_per_1k_usd".into(), json!(0.001));
         let raw = state
             .auth
-            .create_key_with_quotas("reconcile", "-", vec![], None, Some(0.0005), None)
+            .create_key_with_quotas("reconcile", "-", vec![], None, Some(0.00054), None)
             .unwrap();
         let app = build_router(state.clone());
         let payload = json!({
             "model": "auto",
             "stream": true,
+            "max_tokens": 110,
             "messages": [{"role": "user", "content": "hi"}]
         });
 
@@ -5102,9 +5258,8 @@ mod integration_tests {
                 Some(payload.clone()),
             )
             .await;
-            // Each call really costs $0.000105, so five fit inside a $0.0005
-            // cap. Charged on the 512-token estimate they would total $0.00256
-            // and the *second* call would already be 402.
+            // The fifth reservation fits only if the first four estimates
+            // were reconciled to the real charges.
             assert_eq!(
                 status,
                 StatusCode::OK,
@@ -5112,8 +5267,7 @@ mod integration_tests {
             );
         }
 
-        // The sixth exceeds the cap for real, so the cap is still enforced --
-        // reconciliation must not have disarmed it.
+        // The sixth reservation cannot fit in the remaining budget.
         let (status, body) = send(
             app,
             "POST",
@@ -5168,6 +5322,10 @@ mod integration_tests {
 
         let summary = state.usage.summarize(None, None, None);
         assert_eq!(summary.requests, 1);
+        assert!(
+            summary.prompt_tokens > 0,
+            "missing usage must not erase input spend"
+        );
         assert_eq!(
             summary.completion_tokens, 2048,
             "with no usage frame the conservative estimate must stand in"
@@ -5960,7 +6118,7 @@ mod integration_tests {
             .config
             .extra
             .insert("price_per_1k_usd".into(), json!(0.001));
-        let cap = 0.000007;
+        let cap = 0.000020;
         let (id, raw) = state
             .auth
             .create_key_full("ephemeral", "-", vec![], None, Some(cap), None)
@@ -5968,8 +6126,8 @@ mod integration_tests {
         let quotas = Arc::clone(&state.quotas);
         let app = build_router(state);
 
-        // One request exhausts the (deliberately tiny) cap.
-        let payload = json!({"model":"auto","messages":[{"role":"user","content":"hi"}]});
+        let payload =
+            json!({"model":"auto","max_tokens":6,"messages":[{"role":"user","content":"hi"}]});
         let (status, body) = send(
             app.clone(),
             "POST",
@@ -5980,11 +6138,15 @@ mod integration_tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(
-            !quotas.check_budget(&id, cap),
-            "the cap should be exhausted before the delete"
+            !quotas.check_budget(&id, 0.000007),
+            "the request must record spend"
         );
 
         let window = quotas.reserve_spend(&id, None, cap).unwrap();
+        assert!(
+            !quotas.check_budget(&id, cap),
+            "the reservation must fill the budget before deletion"
+        );
         let (status, _, body) = send_raw(
             app,
             "DELETE",
@@ -6171,7 +6333,7 @@ mod integration_tests {
                 "POST",
                 "/v1/chat/completions",
                 Some(&raw),
-                Some(json!({"model":"auto","messages":[{"role":"user","content":"hi"}]})),
+                Some(json!({"model":"auto","max_tokens":32,"messages":[{"role":"user","content":"hi"}]})),
             )
             .await;
             assert_eq!(
@@ -6586,17 +6748,20 @@ mod integration_tests {
         let upstream =
             spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
         let mut state = test_state_with_upstream("", upstream.base_url.clone());
-        // Blended price turns tokens into recorded spend.
+        // Force a second upstream attempt so this exercises projected spend,
+        // not the zero-cost cache-hit path.
+        state.config.cache.enabled = false;
         state
             .config
             .extra
             .insert("price_per_1k_usd".into(), json!(0.001));
         let raw = state
             .auth
-            .create_key_with_quotas("budgeted", "-", vec![], None, Some(0.000007), None)
+            .create_key_with_quotas("budgeted", "-", vec![], None, Some(0.000020), None)
             .unwrap();
         let app = build_router(state);
-        let payload = json!({"model":"auto","messages":[{"role":"user","content":"hi"}]});
+        let payload =
+            json!({"model":"auto","max_tokens":6,"messages":[{"role":"user","content":"hi"}]});
 
         let (first, _) = send(
             app.clone(),
@@ -7998,6 +8163,7 @@ mod integration_tests {
             for _ in 0..2 {
                 let mut request = user_prompt("hello");
                 request["stream"] = json!(true);
+                request["max_tokens"] = json!(5);
                 let (status, _, _) = send_raw(
                     app.clone(),
                     "POST",

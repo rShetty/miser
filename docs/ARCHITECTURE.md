@@ -1,9 +1,10 @@
 # Runtime architecture and routing behavior
 
-Miser is an OpenAI-compatible HTTP gateway for chat completions. It preserves
-extension fields in requests, replaces the requested model with its selected
-route, and forwards to OpenRouter. See [Routing](./ROUTING.md) for classifier
-behavior, [Authentication](./AUTH.md) for access controls, and [DLP](./DLP.md)
+Miser is an OpenAI-compatible HTTP gateway for chat completions. It forwards
+[reviewed request fields](./OPERATIONS.md#request-extensions), replaces the
+requested model with its selected route, and sends the request to OpenRouter.
+See [Routing](./ROUTING.md) for classifier behavior, [Authentication](./AUTH.md)
+for access controls, and [DLP](./DLP.md)
 for what can be scanned before data leaves the gateway.
 
 ## Request routing

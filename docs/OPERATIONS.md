@@ -57,12 +57,32 @@ Back up the store with restricted permissions; do not commit it.
 Keys support an optional `expires_at` (Unix seconds) set at creation time via `POST /admin/keys`; validation rejects expired keys with `403 API key expired`. To rotate a key, call `POST /admin/keys/{id}/rotate` with the admin key: the response contains the new secret exactly once and the previous secret stops working immediately (owner, quotas, tier allowlist and expiry are preserved).
 
 With `price_per_1k_usd` configured, `monthly_budget_usd` is a per-process
-UTC-calendar-month cap. Miser reserves the estimated charge before each
-upstream attempt and reconciles successful calls when provider usage is
-available. The last admitted call can put spend over the cap. Reservations
-are refunded on upstream rejection or failure before response headers. A
+UTC-calendar-month cap. Before each upstream attempt, Miser estimates prompt
+usage and reserves it plus the output token limit for every requested choice.
+If the projected charge exceeds the remaining budget, it returns `402` without
+forwarding. Successful calls are reconciled using provider usage when available;
+actual spend can still exceed the estimate. Reservations are refunded on
+upstream rejection or failure before response headers. A
 restart resets this counter; the persistent usage ledger is for reporting,
 not enforcement. Without a configured price, these caps have no effect.
+
+## Request extensions
+
+The selected tier model and `[provider.provider_preferences]` are operator
+controls. Client-supplied `provider`, `models`, `route`, and other unknown
+or unsupported top-level extensions are dropped. Standard sampling, function
+calling, structured output, and streaming options remain available.
+
+Set `allowed_client_extensions` under `[provider]` to opt into named extensions:
+
+| Extension | Behavior |
+| --- | --- |
+| `n` | A single completion is supported by default. Opt in to allow up to four; the reservation includes the output cap for each choice. Multi-choice requests skip the semantic cache and quality retry. |
+| `plugins` | The shipped config allows only OpenRouter's `file-parser` with an explicit `native`, `cloudflare-ai`, or `mistral-ocr` engine. Other plugins are not supported. |
+
+Requests from keys with a monthly budget cannot use plugins or media attachments,
+including PDFs, because their upstream charges cannot be reserved from a text-token
+estimate. An uncapped key can still use the [inline PDF workflow](./DLP.md#inline-pdf-attachments).
 
 ## Deployment
 

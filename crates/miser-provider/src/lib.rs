@@ -3,7 +3,7 @@ use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -82,7 +82,9 @@ impl Provider {
                 object.insert("model".to_owned(), Value::String(model.to_owned()));
             }
             if let Some(preferences) = &self.provider_preferences {
-                merge_provider_preferences(object, preferences);
+                object.insert("provider".to_owned(), preferences.clone());
+            } else {
+                object.remove("provider");
             }
         }
         body
@@ -155,23 +157,6 @@ impl Provider {
     }
 }
 
-fn merge_provider_preferences(object: &mut Map<String, Value>, preferences: &Value) {
-    let Some(preferences) = preferences.as_object() else {
-        object.insert("provider".to_owned(), preferences.clone());
-        return;
-    };
-    let provider = object
-        .entry("provider")
-        .or_insert_with(|| Value::Object(Map::new()));
-    if let Value::Object(existing) = provider {
-        for (key, value) in preferences {
-            existing.insert(key.clone(), value.clone());
-        }
-    } else {
-        *provider = Value::Object(preferences.clone());
-    }
-}
-
 async fn parse_json_response(response: Response) -> Result<Value, ProviderError> {
     let status = response.status();
     let body = response.text().await?;
@@ -206,7 +191,7 @@ mod tests {
     use reqwest::header::AUTHORIZATION;
 
     #[test]
-    fn rewrites_model_and_preserves_arbitrary_fields() {
+    fn rewrites_model_and_uses_only_operator_provider_preferences() {
         let provider = Provider::with_client(
             ProviderConfig {
                 base_url: "http://localhost".into(),
@@ -218,11 +203,12 @@ mod tests {
             },
             Client::new(),
         );
-        let body = provider.rewrite_body(serde_json::json!({"model":"old", "stream":true, "metadata":{"x":1}, "provider":{"sort":"latency"}}), None);
+        let body = provider.rewrite_body(serde_json::json!({"model":"old", "stream":true, "provider":{"only":["other"],"sort":"latency"}}), None);
         assert_eq!(body["model"], "target/model");
-        assert_eq!(body["metadata"]["x"], 1);
-        assert_eq!(body["provider"]["sort"], "price");
-        assert_eq!(body["provider"]["allow_fallbacks"], true);
+        assert_eq!(
+            body["provider"],
+            serde_json::json!({"sort":"price","allow_fallbacks":true})
+        );
     }
 
     #[test]
