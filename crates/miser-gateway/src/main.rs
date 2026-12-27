@@ -1558,7 +1558,7 @@ async fn completions(
             state.read_completion(upstream, effective_tier, &route.model, buffer_limit),
         )
         .await??;
-        let mut settled_usage = usage_from_json(&payload).unwrap_or(estimate);
+        let mut settled_usage = usage_from_json(&payload, estimate);
         state.settle_budget(key, reservation, token_total(settled_usage));
         let initial_tier = format_tier(effective_tier);
         let mut output_dlp_ctx = DlpEventContext::output(
@@ -1645,7 +1645,7 @@ async fn completions(
                                         .read_completion(retry, escalated_tier, model, buffer_limit)
                                         .await
                                     {
-                                        let usage = usage_from_json(&retried).unwrap_or(estimate);
+                                        let usage = usage_from_json(&retried, estimate);
                                         state.settle_budget(key, reservation, token_total(usage));
                                         settled_usage.0 = settled_usage.0.saturating_add(usage.0);
                                         settled_usage.1 = settled_usage.1.saturating_add(usage.1);
@@ -1844,7 +1844,7 @@ async fn completions(
         let payload = state
             .read_completion(upstream, effective_tier, &route.model, buffer_limit)
             .await?;
-        let usage = response_usage(&content_type, &payload).unwrap_or(estimate);
+        let usage = response_usage(&content_type, &payload, estimate);
         state.settle_budget(key, reservation, token_total(usage));
         let (prompt_tokens, completion_tokens) = usage;
         let tier_name = format_tier(effective_tier);
@@ -2028,7 +2028,7 @@ async fn completions(
                 }
                 StreamEnd::ClientDropped => {}
             }
-            let usage = response_usage(&content_type, body).unwrap_or(estimate);
+            let usage = response_usage(&content_type, body, estimate);
             state.settle_budget(authenticated_key.as_ref(), reservation, token_total(usage));
             record_usage(
                 &state,
@@ -2248,23 +2248,30 @@ fn record_usage(
     });
 }
 
-fn usage_from_json(payload: &[u8]) -> Option<(u64, u64)> {
-    usage_fields(&serde_json::from_slice(payload).ok()?)
+fn usage_from_json(payload: &[u8], estimate: (u64, u64)) -> (u64, u64) {
+    serde_json::from_slice(payload)
+        .ok()
+        .and_then(|body| usage_fields(&body, estimate))
+        .unwrap_or(estimate)
 }
 
-fn usage_fields(body: &Value) -> Option<(u64, u64)> {
+fn usage_fields(body: &Value, estimate: (u64, u64)) -> Option<(u64, u64)> {
     let usage = body.get("usage")?;
     let prompt = usage.get("prompt_tokens").and_then(Value::as_u64);
     let completion = usage.get("completion_tokens").and_then(Value::as_u64);
-    (prompt.is_some() || completion.is_some())
-        .then(|| (prompt.unwrap_or(0), completion.unwrap_or(0)))
+    (prompt.is_some() || completion.is_some()).then(|| {
+        (
+            prompt.unwrap_or(estimate.0),
+            completion.unwrap_or(estimate.1),
+        )
+    })
 }
 
-fn response_usage(content_type: &str, body: &[u8]) -> Option<(u64, u64)> {
+fn response_usage(content_type: &str, body: &[u8], estimate: (u64, u64)) -> (u64, u64) {
     if miser_dlp::stream::is_sse_content_type(content_type) {
-        usage_from_sse(body)
+        usage_from_sse(body, estimate).unwrap_or(estimate)
     } else {
-        usage_from_json(body)
+        usage_from_json(body, estimate)
     }
 }
 
@@ -2280,14 +2287,31 @@ fn apply_route(
     choices: u64,
 ) -> (u64, u64) {
     body["model"] = Value::String(route.model.clone());
-    let limit = match request.max_completion_tokens.or(request.max_tokens) {
-        Some(limit) => limit,
-        None => {
-            let limit = route.max_tokens.unwrap_or(512);
-            body["max_tokens"] = json!(limit);
-            limit
-        }
+    let requested_limit = request.max_completion_tokens.or(request.max_tokens);
+    let limit = match (requested_limit, route.max_tokens) {
+        (Some(requested), Some(cap)) => requested.min(cap),
+        (Some(limit), None) | (None, Some(limit)) => limit,
+        (None, None) => 512,
     };
+    if requested_limit != Some(limit) {
+        let field = if request.max_completion_tokens.is_some() {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        body[field] = json!(limit);
+    }
+    if request.stream == Some(true) {
+        // Some OpenAI-compatible backends send usage only when requested.
+        if let Some(options) = body
+            .get_mut("stream_options")
+            .and_then(Value::as_object_mut)
+        {
+            options.insert("include_usage".into(), Value::Bool(true));
+        } else {
+            body["stream_options"] = json!({"include_usage":true});
+        }
+    }
     if request.temperature.is_none() {
         if let Some(temperature) = route.temperature {
             body["temperature"] = json!(temperature);
@@ -2320,14 +2344,10 @@ fn price_per_1k(state: &AppState) -> Option<f64> {
 
 /// Pull the provider's real token counts out of a relayed SSE body.
 ///
-/// Streaming responses carry `usage` in a final frame rather than in a body
-/// envelope, and only when the client asked for it via
-/// `stream_options: {include_usage: true}`. Frames are `data: {json}`, blank
-/// line separated, terminated by `data: [DONE]`; the usage frame has an empty
-/// `choices` array. Returns `None` when the provider sent no usage frame, so
-/// the caller can fall back to the estimate instead of recording a confident
-/// zero.
-fn usage_from_sse(body: &[u8]) -> Option<(u64, u64)> {
+/// The provider typically emits `usage` near the end of the SSE stream.
+/// A partial report is filled from the estimate; no report (for instance
+/// after an early disconnect) leaves the entire estimate in place.
+fn usage_from_sse(body: &[u8], estimate: (u64, u64)) -> Option<(u64, u64)> {
     let text = String::from_utf8_lossy(body);
     // Scan backwards: the usage frame is the last JSON frame before `[DONE]`,
     // and a long generation can put megabytes of content ahead of it.
@@ -2342,7 +2362,7 @@ fn usage_from_sse(body: &[u8]) -> Option<(u64, u64)> {
         let Ok(value) = serde_json::from_str::<Value>(payload) else {
             continue;
         };
-        if let Some(usage) = usage_fields(&value) {
+        if let Some(usage) = usage_fields(&value, estimate) {
             return Some(usage);
         }
     }
@@ -4943,6 +4963,100 @@ mod integration_tests {
         assert_eq!(requests[0]["plugins"], plugin);
     }
 
+    #[tokio::test]
+    async fn prompt_cost_limits_parallel_stream_admission_until_settlement() {
+        let cap = 0.00013;
+        let upstream = spawn_mock_upstream(
+            Duration::ZERO,
+            StatusCode::OK,
+            "text/event-stream",
+            Some("data: {\"usage\":{\"prompt_tokens\":60,\"completion_tokens\":1},\"choices\":[]}\n\ndata: [DONE]\n\n".into()),
+        ).await;
+        let state = test_state_with("", upstream.base_url.clone(), |config| {
+            config.extra.insert("price_per_1k_usd".into(), json!(0.001));
+        });
+        let key = state
+            .auth
+            .create_key_with_quotas("parallel", "-", vec![], None, Some(cap), None)
+            .unwrap();
+        let ledger = Arc::clone(&state.usage);
+        let app = build_router(state);
+        let payload = |content: String| {
+            json!({
+                "model":"auto", "stream":true, "max_tokens":1,
+                "messages":[{"role":"user", "content":content}],
+            })
+        };
+        let (status, _) = send(
+            app.clone(),
+            "POST",
+            "/v1/chat/completions",
+            Some(&key),
+            Some(payload("hello ".repeat(1024))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+        assert!(upstream.requests().await.is_empty());
+
+        let authorization = format!("Bearer {key}");
+        let body = payload("hello ".repeat(32)).to_string();
+        let responses = futures_util::future::join_all((0..4).map(|_| {
+            app.clone().oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("Authorization", authorization.as_str())
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+        }))
+        .await;
+        // Keep all admitted response bodies unconsumed until every other request
+        // checks the budget, so these decisions must include pending reservations.
+        let mut admitted = 0;
+        for response in responses {
+            let response = response.unwrap();
+            match response.status() {
+                StatusCode::OK => admitted += 1,
+                StatusCode::PAYMENT_REQUIRED => (),
+                status => panic!("unexpected completion status: {status}"),
+            }
+            response.into_body().collect().await.unwrap();
+        }
+        assert_eq!(admitted, 2);
+        assert_eq!(upstream.requests().await.len(), 2);
+        let usage = ledger.summarize(None, None, None);
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (120, 2));
+        assert!(usage.cost_usd <= cap, "settled spend exceeded the cap");
+    }
+
+    #[test]
+    fn partial_provider_usage_keeps_only_the_missing_side_estimated() {
+        let estimate = (80, 32);
+        for (report, expected) in [
+            (r#"{"usage":{"completion_tokens":7}}"#, (80, 7)),
+            (
+                r#"{"usage":{"prompt_tokens":49,"completion_tokens":null}}"#,
+                (49, 32),
+            ),
+            (
+                r#"{"usage":{"prompt_tokens":6,"completion_tokens":0}}"#,
+                (6, 0),
+            ),
+        ] {
+            assert_eq!(
+                response_usage("application/json", report.as_bytes(), estimate),
+                expected
+            );
+            let sse = format!("data: {report}\r\n\r\ndata: [DONE]\r\n\r\n");
+            assert_eq!(
+                response_usage("text/event-stream", sse.as_bytes(), estimate),
+                expected
+            );
+        }
+    }
+
     /// Streaming must not be a way to spend for free.
     ///
     /// Budget enforcement lived entirely inside the non-streaming branch, so a
@@ -5006,16 +5120,8 @@ mod integration_tests {
         );
     }
 
-    /// A streaming response's real token counts arrive in the provider's final
-    /// `usage` frame. They used to be discarded: the ledger recorded
-    /// `prompt_tokens: 0` and the `max_tokens` *estimate* as completion tokens,
-    /// so a 200-token answer on the shipped `hard` tier (`max_tokens = 8192`)
-    /// was reported as 8,192 completion tokens -- 41x -- and the monthly cap was
-    /// consumed at the same rate, so a paying key was 402'd for work it never
-    /// did. LLD section 2 promises `/admin/usage/*` uses the provider's real
-    /// `usage` block.
     #[tokio::test]
-    async fn a_streamed_response_is_accounted_from_the_providers_real_usage() {
+    async fn the_gateway_requests_and_records_streamed_usage_without_client_opt_in() {
         let sse = concat!(
             "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\n",
             "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":37,\"total_tokens\":1237}}\n\n",
@@ -5041,8 +5147,7 @@ mod integration_tests {
         let payload = json!({
             "model": "auto",
             "stream": true,
-            "max_tokens": 4096,
-            "stream_options": {"include_usage": true},
+            "max_tokens": 110,
             "messages": [{"role": "user", "content": "hi"}]
         });
 
@@ -5056,6 +5161,10 @@ mod integration_tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
 
+        assert_eq!(
+            upstream.requests().await[0]["stream_options"]["include_usage"],
+            true
+        );
         let summary = state.usage.summarize(None, None, None);
         assert_eq!(summary.requests, 1, "exactly one record per client request");
         assert_eq!(
@@ -5064,7 +5173,7 @@ mod integration_tests {
         );
         assert_eq!(
             summary.completion_tokens, 37,
-            "completion tokens must be the real count, not the 4096 estimate"
+            "completion tokens must be the real count, not the estimate"
         );
     }
 
@@ -5139,9 +5248,8 @@ mod integration_tests {
         );
     }
 
-    /// No `usage` frame (the client did not ask for one, or the stream was cut
-    /// off) must fall back to the estimate rather than record a confident
-    /// zero. Under-reporting spend is the one direction that must not happen.
+    /// Missing usage must leave the estimate of the tokens actually allowed
+    /// upstream in place, not the larger client-supplied output cap.
     #[tokio::test]
     async fn a_stream_without_a_usage_frame_falls_back_to_the_estimate() {
         let sse = concat!(
@@ -5155,11 +5263,12 @@ mod integration_tests {
             Some(sse.into()),
         )
         .await;
-        let mut state = test_state_with_upstream("", upstream.base_url.clone());
-        state
-            .config
-            .extra
-            .insert("price_per_1k_usd".into(), json!(0.001));
+        let state = test_state_with("", upstream.base_url.clone(), |config| {
+            config.extra.insert("price_per_1k_usd".into(), json!(0.001));
+            for route in config.tiers.values_mut() {
+                route.max_tokens = Some(256);
+            }
+        });
         let raw = state
             .auth
             .create_key_with_quotas("no-usage", "-", vec![], None, Some(10.0), None)
@@ -5176,6 +5285,7 @@ mod integration_tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
 
+        assert_eq!(upstream.requests().await[0]["max_tokens"], 256);
         let summary = state.usage.summarize(None, None, None);
         assert_eq!(summary.requests, 1);
         assert!(
@@ -5183,8 +5293,8 @@ mod integration_tests {
             "missing usage must not erase input spend"
         );
         assert_eq!(
-            summary.completion_tokens, 2048,
-            "with no usage frame the conservative estimate must stand in"
+            summary.completion_tokens, 256,
+            "with no usage frame the actual output cap must stand in"
         );
     }
 
@@ -5269,7 +5379,7 @@ mod integration_tests {
     /// allow-list, so axum recomputes it -- but the response stops describing
     /// itself, and the mislabelled pair is persisted.
     #[tokio::test]
-    async fn escalation_applies_retry_defaults_without_overriding_client_settings() {
+    async fn escalation_applies_each_tiers_output_cap_and_preserves_client_sampling() {
         let upstream =
             spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
         let app = build_router(test_state_with(
@@ -5310,9 +5420,9 @@ mod integration_tests {
         assert_eq!(requests[0]["max_tokens"], 16);
         assert_eq!(requests[1]["max_tokens"], 64);
         assert_eq!(requests[1]["temperature"], 0.5);
-        for request in &requests[2..] {
+        for (request, cap) in requests[2..].iter().zip([16, 32]) {
             assert!(request.get("max_tokens").is_none());
-            assert_eq!(request["max_completion_tokens"], 32);
+            assert_eq!(request["max_completion_tokens"], cap);
             assert_eq!(request["temperature"], 0.25);
         }
     }
