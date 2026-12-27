@@ -31,7 +31,8 @@ corpora and benchmark runners. The original TypeScript prototype is under
 ## Data contracts
 
 `ChatCompletionRequest` requires `model` and `messages`. It preserves unknown
-fields via its flattened `extra` map. The request's `model` is a client label:
+fields via its flattened `extra` map when parsing. The gateway filters top-level
+extensions before using the request. Its `model` is a client label:
 the gateway replaces it on a miss independently of which label was supplied.
 The route's defaults fill `max_tokens` and `temperature` only if not supplied
 by the client.
@@ -110,10 +111,9 @@ as if they were empty prose answers.
 ## Provider adapter
 
 The adapter builds a reusable `reqwest` client with Rustls. The gateway derives
-its upstream HTTP timeout from `request_timeout_ms`. Request rewriting preserves
-extension fields and merges configured `provider` preferences, letting operator
-values take precedence on the same preference key. Response forwarding copies
-only allowlisted upstream headers, not cookies or hop-by-hop headers.
+its upstream HTTP timeout from `request_timeout_ms`. Only the operator sets
+upstream `provider` preferences; rewriting replaces the whole object. Response
+forwarding copies only allowlisted upstream headers, not cookies or hop-by-hop headers.
 
 ## Shipped fixed routes
 

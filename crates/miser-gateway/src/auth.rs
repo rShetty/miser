@@ -935,8 +935,7 @@ impl QuotaEnforcer {
     }
 
     /// Check the current month's cap and reserve projected spend atomically.
-    /// The request that reaches or crosses the cap is admitted; subsequent
-    /// requests wait for reconciliation or the next month.
+    /// Include existing reservations and the full projected cost in the check.
     pub fn reserve_spend(
         &self,
         key_id: &str,
@@ -949,16 +948,17 @@ impl QuotaEnforcer {
             .get(key_id)
             .filter(|(window, _)| *window == month)
             .map_or(0.0, |(_, total)| *total);
-        if cap_usd.is_some_and(|cap| total >= cap) {
+        let next = total + amount_usd;
+        if !next.is_finite()
+            || amount_usd < 0.0
+            || cap_usd.is_some_and(|cap| total >= cap || next > cap)
+        {
             return None;
         }
-        if amount_usd.is_finite() && amount_usd >= 0.0 {
-            let reserved = (month, total + amount_usd);
-            if let Some(entry) = spend.get_mut(key_id) {
-                *entry = reserved;
-            } else {
-                spend.insert(key_id.to_owned(), reserved);
-            }
+        if let Some(entry) = spend.get_mut(key_id) {
+            *entry = (month, next);
+        } else {
+            spend.insert(key_id.to_owned(), (month, next));
         }
         Some(month)
     }
@@ -1024,22 +1024,14 @@ mod quota_tests {
     }
 
     #[test]
-    fn budget_blocks_only_when_exceeded() {
-        let q = QuotaEnforcer::new();
-        assert!(q.check_budget("k", 1.0));
-        assert!(q.reserve_spend("k", Some(1.0), 0.5).is_some());
-        assert!(q.check_budget("k", 1.0));
-        assert!(q.reserve_spend("k", Some(1.0), 0.75).is_some());
-        assert!(!q.check_budget("k", 1.0));
-    }
-
-    #[test]
-    fn spend_reservation_checks_the_current_total_before_committing() {
+    fn spend_reservation_checks_projected_total_before_committing() {
         let quotas = QuotaEnforcer::new();
-        assert!(!quotas.check_budget("zero-cap", 0.0));
         assert_eq!(quotas.reserve_spend("zero-cap", Some(0.0), 0.5), None);
-        let window = quotas.reserve_spend("tenant", Some(1.0), 1.25).unwrap();
+        assert_eq!(quotas.reserve_spend("tenant", Some(1.0), 1.25), None);
+        let window = quotas.reserve_spend("tenant", Some(1.0), 0.75).unwrap();
         assert_eq!(quotas.reserve_spend("tenant", Some(1.0), 0.5), None);
+        assert!(quotas.reserve_spend("tenant", Some(1.0), 0.25).is_some());
+        assert!(!quotas.check_budget("tenant", 1.0));
         quotas.adjust_spend("tenant", -0.5, window);
         assert!(quotas.reserve_spend("tenant", Some(1.0), 0.5).is_some());
     }

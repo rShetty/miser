@@ -592,6 +592,13 @@ pub struct CostLimit {
     pub extra: ExtraFields,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientRequestExtension {
+    N,
+    Plugins,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProviderConfig {
     pub api_key: String,
@@ -599,6 +606,8 @@ pub struct ProviderConfig {
     pub base_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_preferences: Option<ProviderPreferences>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_client_extensions: Vec<ClientRequestExtension>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<BTreeMap<String, String>>,
     #[serde(flatten)]
@@ -615,6 +624,7 @@ impl Default for ProviderConfig {
             api_key: String::new(),
             base_url: default_openrouter_url(),
             provider_preferences: None,
+            allowed_client_extensions: Vec::new(),
             headers: None,
             extra: ExtraFields::new(),
         }
