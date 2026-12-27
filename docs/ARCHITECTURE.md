@@ -51,9 +51,10 @@ sequenceDiagram
 The floors depend on session continuity and request capabilities: for example,
 non-empty tools can require Standard, and agentic work can require Hard.
 The shipped fixed mode uses `[tiers.*].model`; catalog mode can substitute
-the tier's active pin. Tier `max_tokens` and `temperature` values are defaults,
-not ceilings on client-supplied values. Streamed results skip the quality gate,
-but output DLP may still buffer them. See [inline PDF inspection](./DLP.md#inline-pdf-attachments)
+the tier's active pin. Tier `max_tokens`, when set, is both the default and the
+output ceiling. `temperature` is only a default. Streamed results skip the
+quality gate, but output DLP may still buffer them. See
+[inline PDF inspection](./DLP.md#inline-pdf-attachments)
 for how attachment checks differ from upstream parsing.
 
 Fresh successful completions include `x-miser-tier`, `x-miser-model`,

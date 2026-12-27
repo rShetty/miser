@@ -34,14 +34,15 @@ corpora and benchmark runners. The original TypeScript prototype is under
 fields via its flattened `extra` map when parsing. The gateway filters top-level
 extensions before using the request. Its `model` is a client label:
 the gateway replaces it on a miss independently of which label was supplied.
-The route's defaults fill `max_tokens` and `temperature` only if not supplied
-by the client.
+A configured `max_tokens` fills a missing limit and clamps either client limit
+field. When neither the route nor the client supplies a limit, Miser sends 512.
+The route's `temperature` only fills an omitted client value.
 
 `ClassificationResult` includes an ordered `ComplexityTier`, confidence,
 classifier name, reasons, latency, task, and optional risk/privacy and Jev
-metadata. A `TierModelRouteConfig` supplies the model and optional request
-parameter defaults. The gateway may substitute a catalog model independently
-of that route configuration. An override is a classifier decision, not a means
+metadata. A `TierModelRouteConfig` supplies the model, optional output token
+ceiling, and optional temperature default. The gateway can substitute a catalog
+model without changing those settings. An override is a classifier decision, not a means
 to bypass session, quota, or policy controls.
 
 `ApiKey` records an id, owner, client label, SHA-256 hash, creation time,
@@ -118,7 +119,7 @@ forwarding copies only allowlisted upstream headers, not cookies or hop-by-hop h
 
 ## Shipped fixed routes
 
-| Tier | OpenRouter model | Default `max_tokens` |
+| Tier | OpenRouter model | Default and ceiling `max_tokens` |
 |---|---|---:|
 | Trivial | `mistralai/mistral-nemo` | 256 |
 | Simple | `qwen/qwen3-30b-a3b-instruct-2507` | 768 |

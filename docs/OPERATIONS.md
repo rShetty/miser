@@ -67,13 +67,18 @@ Keys support an optional `expires_at` (Unix seconds) set at creation time via `P
 
 With `price_per_1k_usd` configured, `monthly_budget_usd` is a per-process
 UTC-calendar-month cap. Before each upstream attempt, Miser estimates prompt
-usage and reserves it plus the output token limit for every requested choice.
-If the projected charge exceeds the remaining budget, it returns `402` without
-forwarding. Successful calls are reconciled using provider usage when available;
-actual spend can still exceed the estimate. Reservations are refunded on
-upstream rejection or failure before response headers. A
-restart resets this counter; the persistent usage ledger is for reporting,
-not enforcement. Without a configured price, these caps have no effect.
+usage and reserves it plus the effective output token limit for every requested
+choice. A configured tier limit clamps a larger client limit. If the projected
+charge (including in-flight reservations) exceeds the remaining budget, Miser
+returns `402` without forwarding. Actual spend can still exceed the estimate.
+
+For streams, Miser requests `stream_options.include_usage = true` for compatible
+backends that need it. [OpenRouter reports usage automatically](https://openrouter.ai/docs/cookbook/administration/usage-accounting).
+Miser uses provider counts when present and estimates either missing side
+independently, including when a stream ends before its usage frame.
+Reservations are refunded on upstream rejection or failure before response
+headers. A restart resets this counter; the persistent usage ledger is for
+reporting, not enforcement. Without a configured price, these caps have no effect.
 
 ## Request extensions
 

@@ -964,13 +964,8 @@ impl QuotaEnforcer {
 
     /// Add `delta_usd` to a key's spend in the month window `window`.
     ///
-    /// `delta_usd` is signed so a reservation can be reconciled once the real
-    /// figure is known: a streaming request reserves the `max_tokens`
-    /// estimate up front, because a budget cap has to hold before the answer
-    /// exists, and then subtracts the overestimate when the provider's own
-    /// `usage` frame arrives. Without that the cap was consumed at up to
-    /// `max_tokens / actual_tokens` of the real cost -- 41x on the shipped
-    /// `hard` tier for a 200-token answer.
+    /// `delta_usd` is signed so a reservation of estimated input and capped
+    /// output can be reconciled to the provider's reported usage.
     ///
     /// `window` is passed explicitly rather than re-read from the clock so a
     /// stream that ends after midnight UTC reconciles against the month it was
