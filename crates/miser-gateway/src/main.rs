@@ -4234,6 +4234,13 @@ mod integration_tests {
                     config.classifier.jev.base_url = jev_url.clone();
                     config.classifier.jev.model = "jev-test".into();
                     config.classifier.jev.api_key = Some("test-key".into());
+                    config.model_prices.insert(
+                        config.classifier.jev.model.clone(),
+                        miser_types::ModelPrice {
+                            input_usd_per_million: 1.0,
+                            output_usd_per_million: 1.0,
+                        },
+                    );
                     config.session.enabled = true;
                     config.quality.enabled = quality;
                     config.quality.minimum_score = 0.99;
@@ -6774,7 +6781,7 @@ mod integration_tests {
             spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
         let mut state = test_state_with_upstream("secret-admin", upstream.base_url.clone());
         state.config.price_per_1k_usd = Some(0.001);
-        let cap = 0.000020;
+        let cap = 0.001;
         let (id, raw) = state
             .auth
             .create_key_full("ephemeral", "-", vec![], None, Some(cap), None)
