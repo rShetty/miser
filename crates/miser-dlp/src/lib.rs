@@ -1918,6 +1918,31 @@ mod tests {
     }
 
     #[test]
+    fn fine_grained_github_token_is_redacted_but_its_prefix_is_not() {
+        let engine = engine(
+            DlpMode::Enforce,
+            policy(
+                DlpDirection::Input,
+                json!({"github_token": {"action": "redact"}}),
+            ),
+        );
+        // The repeated characters are a test-only value, not an issued credential.
+        let mut text = format!(
+            "Credential: github_pat_{}_{}; prefix: github_pat_",
+            "A".repeat(22),
+            "B".repeat(59)
+        );
+        let outcome = engine
+            .inspect_text("standard", DlpDirection::Input, "content", &mut text)
+            .unwrap();
+        assert_eq!(outcome.action, DlpAction::Redact);
+        assert_eq!(
+            text,
+            "Credential: [REDACTED:github_token]; prefix: github_pat_"
+        );
+    }
+
+    #[test]
     fn private_key_redacts_the_entire_pem_block() {
         let engine = engine(
             DlpMode::Enforce,
