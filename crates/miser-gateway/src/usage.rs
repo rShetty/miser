@@ -1,31 +1,40 @@
-//! Append-only usage ledger and aggregation.
+//! Rotating usage ledger and aggregation.
 //!
-//! Every chat completion (including cache hits) and each judge call appends
-//! one [`UsageRecord`] line to a JSONL file. Aggregation walks the file and
-//! buckets by model, tier, key, client and day — the same shape as
-//! OpenRouter's per-key activity view.
+//! Chat completions (including cache hits) and judges write JSONL rows to
+//! the active segment. Reports cover it and the immediately preceding segment
+//! only. Retention is by bytes in append order, not by timestamp; each report
+//! applies its time window to the original timestamps in both segments.
 
+use crate::request_controls::MAX_LABEL_BYTES;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, BufRead as _, Read as _, Seek as _, SeekFrom, Write as _};
-use std::path::PathBuf;
+use std::io::{self, BufRead, Read as _, Seek as _, SeekFrom, Write as _};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+const SEGMENT_BYTES: u64 = 32 * 1024 * 1024;
+// Accommodates all label fields even at JSON's maximum sixfold escaping expansion.
+const MAX_LINE_BYTES: usize = 16 * 1024;
 
 /// One settled chat completion or judge call, attributed to its API key and client.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UsageRecord {
     /// Unix timestamp (seconds).
     pub ts: u64,
+    #[serde(serialize_with = "serialize_label")]
     pub key_id: String,
     /// Client/application label from the key ("-" when unset).
+    #[serde(serialize_with = "serialize_label")]
     pub client: String,
+    #[serde(serialize_with = "serialize_label")]
     pub model: String,
     /// Model as requested by the client; "auto" routes through
     /// classification. Kept separate from `model`, which is the model that
     /// actually served the request.
-    #[serde(default)]
+    #[serde(default, serialize_with = "serialize_label")]
     pub requested_model: String,
+    #[serde(serialize_with = "serialize_label")]
     pub tier: String,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
@@ -37,7 +46,16 @@ pub struct UsageRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub judge_call: bool,
     pub status: u16,
+    #[serde(serialize_with = "serialize_label")]
     pub request_id: String,
+}
+
+fn serialize_label<S: serde::Serializer>(value: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    let mut end = value.len().min(MAX_LABEL_BYTES);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    serializer.serialize_str(&value[..end])
 }
 
 /// Aggregate rollups over a window, serialised straight into the admin API.
@@ -93,26 +111,45 @@ pub struct DayUsage {
 
 pub struct UsageLedger {
     path: PathBuf,
+    previous: PathBuf,
+    segment_bytes: u64,
     write_lock: Mutex<()>,
 }
 
 impl UsageLedger {
     pub fn new(path: PathBuf) -> Self {
+        Self::with_segment_bytes(path, SEGMENT_BYTES)
+    }
+
+    fn with_segment_bytes(path: PathBuf, segment_bytes: u64) -> Self {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        Self {
+        let ledger = Self {
+            previous: with_suffix(&path, ".1"),
             path,
+            segment_bytes,
             write_lock: Mutex::new(()),
+        };
+        for path in [&ledger.previous, &ledger.path] {
+            if let Err(error) = ledger.trim_segment(path) {
+                tracing::warn!(path = %path.display(), %error, "could not trim oversized usage segment");
+            }
         }
+        ledger
     }
 
     /// Append one settled completion or judge call. Failures are best-effort
     /// analytics (the response has already been produced).
     pub fn record(&self, record: &UsageRecord) {
-        let Ok(line) = serde_json::to_string(record) else {
+        let Ok(mut line) = serde_json::to_vec(record) else {
             return;
         };
+        line.push(b'\n');
+        if line.len() > MAX_LINE_BYTES || line.len() as u64 > self.segment_bytes {
+            tracing::warn!(path = %self.path.display(), bytes = line.len(), "usage record exceeds the line or segment limit");
+            return;
+        }
         let Ok(_guard) = self.write_lock.lock() else {
             return;
         };
@@ -121,23 +158,79 @@ impl UsageLedger {
         }
     }
 
-    fn append_line(&self, line: &str) -> io::Result<()> {
-        let mut file = fs::OpenOptions::new()
+    fn open_active(&self) -> io::Result<fs::File> {
+        fs::OpenOptions::new()
             .create(true)
             .read(true)
             .append(true)
-            .open(&self.path)?;
-        let len = file.metadata()?.len();
-        if len != 0 {
-            // Do not concatenate the first new record to an interrupted write.
-            file.seek(SeekFrom::Start(len - 1))?;
-            let mut last_byte = [0];
-            file.read_exact(&mut last_byte)?;
-            if last_byte[0] != b'\n' {
-                file.write_all(b"\n")?;
-            }
+            .open(&self.path)
+    }
+
+    fn append_line(&self, line: &[u8]) -> io::Result<()> {
+        let mut file = self.open_active()?;
+        let mut len = file.metadata()?.len();
+        if len > self.segment_bytes {
+            // Retry a legacy trim that may have failed at startup.
+            drop(file);
+            self.trim_segment(&self.path)?;
+            file = self.open_active()?;
+            len = file.metadata()?.len();
         }
-        writeln!(file, "{line}")
+        let mut last_byte = *b"\n";
+        if len != 0 {
+            file.seek(SeekFrom::Start(len - 1))?;
+            file.read_exact(&mut last_byte)?;
+        }
+        let needs_separator = last_byte[0] != b'\n';
+        if len + u64::from(needs_separator) + line.len() as u64 > self.segment_bytes {
+            drop(file);
+            // Replacing the previous segment in one rename also leaves a
+            // readable archive if opening the new active segment fails.
+            fs::rename(&self.path, &self.previous)?;
+            tracing::info!(path = %self.path.display(), archive = %self.previous.display(), segment_bytes = self.segment_bytes, "rotated usage ledger (retaining one previous segment)");
+            file = self.open_active()?;
+        } else if needs_separator {
+            // Do not concatenate a new record to an interrupted write.
+            file.write_all(b"\n")?;
+        }
+        file.write_all(line)
+    }
+
+    fn trim_segment(&self, path: &Path) -> io::Result<()> {
+        let Some((file, metadata)) = open_segment(path)? else {
+            return Ok(());
+        };
+        let len = metadata.len();
+        if len <= self.segment_bytes {
+            return Ok(());
+        }
+        let mut tail = retained_tail(file, len, self.segment_bytes)?;
+        // Stage beside the ledger so a failed migration leaves the original
+        // untouched, and retry with the same staging path after a crash.
+        let staging = with_suffix(&self.path, ".retaining");
+        match fs::remove_file(&staging) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let mut output = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staging)?;
+        let result = (|| -> io::Result<u64> {
+            output.set_permissions(metadata.permissions())?;
+            let retained_bytes = io::copy(&mut tail, &mut output)?;
+            output.sync_all()?;
+            drop(output);
+            fs::rename(&staging, path)?;
+            Ok(retained_bytes)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&staging);
+        }
+        let retained_bytes = result?;
+        tracing::warn!(path = %path.display(), original_bytes = len, retained_bytes, "trimmed oversized usage segment to its newest complete lines");
+        Ok(())
     }
 
     /// [`Self::summarize`] off the async runtime.
@@ -171,125 +264,190 @@ impl UsageLedger {
         }
     }
 
-    /// Aggregate every usage record in the window defined by the
-    /// optional filters. `since_ts` filters by time; the other two filter
-    /// by attribution.
+    /// Aggregate retained usage records matching the time and attribution
+    /// filters. The selected window can reach further back than retention.
     pub fn summarize(
         &self,
         since_ts: Option<u64>,
         key_id: Option<&str>,
         client: Option<&str>,
     ) -> UsageSummary {
-        let mut summary = UsageSummary::default();
-        // Streamed line by line rather than `read_to_string`. This ledger is
-        // append-only and never rotated, so slurping it meant the whole file
-        // was resident before a single record was filtered -- and since the
-        // window filter runs per record *after* the read, asking for 24h gave no
-        // memory relief at all. Every admin dashboard load held the entire file
-        // as a `String` on top of the aggregation maps.
-        let file = match fs::File::open(&self.path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return summary,
-            Err(error) => {
-                tracing::warn!(path = %self.path.display(), %error, "could not open usage ledger");
-                return summary;
-            }
-        };
-        let mut reader = io::BufReader::new(file);
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            match reader.read_until(b'\n', &mut line) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(path = %self.path.display(), %error, "could not read usage ledger");
-                    break;
-                }
-            }
-            let Ok(record) = serde_json::from_slice::<UsageRecord>(&line) else {
-                continue;
+        let segments = {
+            let Ok(_guard) = self.write_lock.lock() else {
+                return UsageSummary::default();
             };
-            if let Some(since) = since_ts {
-                if record.ts < since {
-                    continue;
+            // Open and size both files under one lock so a concurrent rotation
+            // cannot make a scan miss or double-count a segment. The handles
+            // survive renames; parsing never holds up usage writes.
+            [&self.previous, &self.path].map(|path| match open_segment(path) {
+                Ok(segment) => segment.map(|(file, metadata)| (path, file, metadata.len())),
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "could not open usage segment");
+                    None
+                }
+            })
+        };
+        let mut summary = UsageSummary::default();
+        let mut line = Vec::new();
+        for (path, file, len) in segments.into_iter().flatten() {
+            if len > self.segment_bytes {
+                tracing::warn!(path = %path.display(), bytes = len, segment_bytes = self.segment_bytes, "reporting only the tail of an oversized usage segment");
+            }
+            let result = retained_tail(file, len, self.segment_bytes).and_then(|reader| {
+                scan_segment(reader, &mut line, |record| {
+                    if !since_ts.is_some_and(|since| record.ts < since)
+                        && !key_id.is_some_and(|want| record.key_id != want)
+                        && !client.is_some_and(|want| record.client != want)
+                    {
+                        summary.add(record);
+                    }
+                })
+            });
+            match result {
+                Ok(0) => {}
+                Ok(skipped) => {
+                    tracing::warn!(path = %path.display(), skipped, "skipped oversized lines in usage segment");
+                }
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "could not read usage segment");
                 }
             }
-            if let Some(want) = key_id {
-                if record.key_id != want {
-                    continue;
-                }
-            }
-            if let Some(want) = client {
-                if record.client != want {
-                    continue;
-                }
-            }
-            let requests = u64::from(!record.judge_call);
-            let judge_calls = u64::from(record.judge_call);
-            summary.requests += requests;
-            summary.judge_calls += judge_calls;
-            summary.prompt_tokens = summary.prompt_tokens.saturating_add(record.prompt_tokens);
-            summary.completion_tokens = summary
-                .completion_tokens
-                .saturating_add(record.completion_tokens);
-            summary.cost_usd += record.cost_usd;
-
-            let model = summary.by_model.entry(record.model).or_default();
-            model.requests += requests;
-            model.judge_calls += judge_calls;
-            model.prompt_tokens = model.prompt_tokens.saturating_add(record.prompt_tokens);
-            model.completion_tokens = model
-                .completion_tokens
-                .saturating_add(record.completion_tokens);
-            model.cost_usd += record.cost_usd;
-
-            if !record.judge_call {
-                *summary.by_tier.entry(record.tier).or_default() += 1;
-            }
-
-            let key = summary.by_key.entry(record.key_id).or_default();
-            key.client = record.client.clone();
-            key.requests += requests;
-            key.judge_calls += judge_calls;
-            key.prompt_tokens = key.prompt_tokens.saturating_add(record.prompt_tokens);
-            key.completion_tokens = key
-                .completion_tokens
-                .saturating_add(record.completion_tokens);
-            key.cost_usd += record.cost_usd;
-
-            let client_agg = summary.by_client.entry(record.client).or_default();
-            client_agg.requests += requests;
-            client_agg.judge_calls += judge_calls;
-            client_agg.prompt_tokens = client_agg
-                .prompt_tokens
-                .saturating_add(record.prompt_tokens);
-            client_agg.completion_tokens = client_agg
-                .completion_tokens
-                .saturating_add(record.completion_tokens);
-            client_agg.cost_usd += record.cost_usd;
-
-            let day = day_of(record.ts).unwrap_or_else(|| "unknown".into());
-            let day_agg = summary.by_day.entry(day).or_default();
-            day_agg.requests += requests;
-            day_agg.judge_calls += judge_calls;
-            day_agg.cost_usd += record.cost_usd;
         }
-        // Round costs so JSON output stays readable.
-        summary.cost_usd = round_micros(summary.cost_usd);
-        for v in summary.by_model.values_mut() {
-            v.cost_usd = round_micros(v.cost_usd);
-        }
-        for v in summary.by_key.values_mut() {
-            v.cost_usd = round_micros(v.cost_usd);
-        }
-        for v in summary.by_client.values_mut() {
-            v.cost_usd = round_micros(v.cost_usd);
-        }
-        for v in summary.by_day.values_mut() {
-            v.cost_usd = round_micros(v.cost_usd);
-        }
+        summary.round_costs();
         summary
+    }
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+fn open_segment(path: &Path) -> io::Result<Option<(fs::File, fs::Metadata)>> {
+    match fs::File::open(path) {
+        Ok(file) => {
+            let metadata = file.metadata()?;
+            Ok(Some((file, metadata)))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn retained_tail(
+    mut file: fs::File,
+    len: u64,
+    segment_bytes: u64,
+) -> io::Result<io::BufReader<io::Take<fs::File>>> {
+    let start = len.saturating_sub(segment_bytes);
+    let mut previous_byte = *b"\n";
+    if start != 0 {
+        file.seek(SeekFrom::Start(start - 1))?;
+        file.read_exact(&mut previous_byte)?;
+    }
+    let mut reader = io::BufReader::new(file.take(len - start));
+    if previous_byte[0] != b'\n' {
+        // A suffix of a discarded row must never be interpreted as a record.
+        reader.skip_until(b'\n')?;
+    }
+    Ok(reader)
+}
+
+fn scan_segment(
+    mut reader: impl BufRead,
+    line: &mut Vec<u8>,
+    mut visit: impl FnMut(UsageRecord),
+) -> io::Result<usize> {
+    let mut oversized = 0;
+    loop {
+        line.clear();
+        if (&mut reader)
+            .take(MAX_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', line)?
+            == 0
+        {
+            return Ok(oversized);
+        }
+        if line.len() > MAX_LINE_BYTES {
+            oversized += 1;
+            if line.last() != Some(&b'\n') {
+                reader.skip_until(b'\n')?;
+            }
+        } else if let Ok(record) = serde_json::from_slice(line) {
+            visit(record);
+        }
+    }
+}
+
+impl UsageSummary {
+    fn add(&mut self, record: UsageRecord) {
+        let requests = u64::from(!record.judge_call);
+        let judge_calls = u64::from(record.judge_call);
+        self.requests += requests;
+        self.judge_calls += judge_calls;
+        self.prompt_tokens = self.prompt_tokens.saturating_add(record.prompt_tokens);
+        self.completion_tokens = self
+            .completion_tokens
+            .saturating_add(record.completion_tokens);
+        self.cost_usd += record.cost_usd;
+
+        let model = self.by_model.entry(record.model).or_default();
+        model.requests += requests;
+        model.judge_calls += judge_calls;
+        model.prompt_tokens = model.prompt_tokens.saturating_add(record.prompt_tokens);
+        model.completion_tokens = model
+            .completion_tokens
+            .saturating_add(record.completion_tokens);
+        model.cost_usd += record.cost_usd;
+
+        if !record.judge_call {
+            *self.by_tier.entry(record.tier).or_default() += 1;
+        }
+
+        let key = self.by_key.entry(record.key_id).or_default();
+        if key.client != record.client {
+            key.client.clone_from(&record.client);
+        }
+        key.requests += requests;
+        key.judge_calls += judge_calls;
+        key.prompt_tokens = key.prompt_tokens.saturating_add(record.prompt_tokens);
+        key.completion_tokens = key
+            .completion_tokens
+            .saturating_add(record.completion_tokens);
+        key.cost_usd += record.cost_usd;
+
+        let client = self.by_client.entry(record.client).or_default();
+        client.requests += requests;
+        client.judge_calls += judge_calls;
+        client.prompt_tokens = client.prompt_tokens.saturating_add(record.prompt_tokens);
+        client.completion_tokens = client
+            .completion_tokens
+            .saturating_add(record.completion_tokens);
+        client.cost_usd += record.cost_usd;
+
+        let day = day_of(record.ts).unwrap_or_else(|| "unknown".into());
+        let day = self.by_day.entry(day).or_default();
+        day.requests += requests;
+        day.judge_calls += judge_calls;
+        day.cost_usd += record.cost_usd;
+    }
+
+    fn round_costs(&mut self) {
+        // Round once after both segments have contributed to each bucket.
+        self.cost_usd = round_micros(self.cost_usd);
+        for v in self.by_model.values_mut() {
+            v.cost_usd = round_micros(v.cost_usd);
+        }
+        for v in self.by_key.values_mut() {
+            v.cost_usd = round_micros(v.cost_usd);
+        }
+        for v in self.by_client.values_mut() {
+            v.cost_usd = round_micros(v.cost_usd);
+        }
+        for v in self.by_day.values_mut() {
+            v.cost_usd = round_micros(v.cost_usd);
+        }
     }
 }
 
@@ -596,6 +754,116 @@ mod tests {
     }
 
     #[test]
+    fn rotation_retains_one_previous_segment_and_uses_record_timestamps() {
+        let path = temp_path("rotation");
+        // Append out of timestamp order to verify filters never infer a row's time
+        // from its segment or take the newest rows to be those in the active file.
+        let oldest = record(259_200, "old", "cli", "old", "auto", 1.0);
+        let mut judge = record(172_800, "k", "cli", "judge", "auto", 0.0000004);
+        judge.judge_call = true;
+        let mut cached = record(60, "k", "cli", "answer", "auto", 0.0000004);
+        cached.cached = true;
+        let segment_bytes = [&oldest, &judge, &cached]
+            .map(|row| serde_json::to_vec(row).unwrap().len() as u64 + 1)
+            .into_iter()
+            .max()
+            .unwrap();
+        let ledger = UsageLedger::with_segment_bytes(path.clone(), segment_bytes);
+        ledger.record(&oldest);
+        ledger.record(&judge);
+        let first = ledger.summarize(None, None, None);
+        assert_eq!((first.requests, first.judge_calls), (1, 1));
+        drop(ledger);
+
+        let ledger = UsageLedger::with_segment_bytes(path.clone(), segment_bytes);
+        ledger.record(&cached);
+        let all = ledger.summarize(None, None, None);
+        let recent = ledger.summarize(Some(86_400), Some("k"), Some("cli"));
+        for path in [&path, &ledger.previous] {
+            assert!(fs::metadata(path).unwrap().len() <= segment_bytes);
+            fs::remove_file(path).unwrap();
+        }
+        assert_eq!((all.requests, all.judge_calls), (1, 1));
+        assert!(!all.by_model.contains_key("old"));
+        assert_eq!(all.by_key["k"].cost_usd, 0.000001);
+        assert_eq!(all.by_tier["standard"], 1);
+        assert_eq!((recent.requests, recent.judge_calls), (0, 1));
+        assert_eq!(recent.by_day["1970-01-03"].judge_calls, 1);
+    }
+
+    #[test]
+    fn oversized_legacy_segment_keeps_only_whole_retained_rows() {
+        let path = temp_path("legacy_trim");
+        let mut bytes = vec![b' '; 320];
+        let cut = bytes.len();
+        let discarded = record(86_400, "k", "cli", "old", "auto", 1.0);
+        serde_json::to_writer(&mut bytes, &discarded).unwrap();
+        bytes.push(b'\n');
+        let keep = serde_json::to_vec(&record(2, "k", "cli", "kept", "auto", 0.5)).unwrap();
+        bytes.extend_from_slice(&keep);
+        fs::write(&path, &bytes).unwrap();
+
+        // The size cutoff lands exactly at the JSON inside the first line;
+        // even a parseable suffix is not a whole retained line.
+        let ledger = UsageLedger::with_segment_bytes(path.clone(), (bytes.len() - cut) as u64);
+        let all = ledger.summarize(None, None, None);
+        let recent = ledger.summarize(Some(86_400), None, None);
+        assert_eq!(fs::read(&path).unwrap(), keep);
+        fs::remove_file(path).unwrap();
+        assert_eq!(all.requests, 1);
+        assert_eq!(all.by_day["1970-01-01"].cost_usd, 0.5);
+        assert_eq!(recent.requests, 0);
+    }
+
+    #[test]
+    fn oversized_historical_line_does_not_consume_the_following_row() {
+        let path = temp_path("oversized_line");
+        let mut bytes = vec![b' '; MAX_LINE_BYTES * 2];
+        let discarded = record(86_400, "k", "cli", "discarded", "auto", 1.0);
+        serde_json::to_writer(&mut bytes, &discarded).unwrap();
+        bytes.push(b'\n');
+        serde_json::to_writer(&mut bytes, &record(2, "k", "cli", "kept", "auto", 0.5)).unwrap();
+        fs::write(&path, bytes).unwrap();
+        let ledger = UsageLedger::new(path.clone());
+        let all = ledger.summarize(None, None, None);
+        let recent = ledger.summarize(Some(86_400), None, None);
+        fs::remove_file(path).unwrap();
+        assert_eq!(all.requests, 1);
+        assert_eq!(all.by_model["kept"].cost_usd, 0.5);
+        assert_eq!(recent.requests, 0);
+    }
+
+    #[test]
+    fn cached_usage_written_directly_has_bounded_utf8_labels() {
+        let path = temp_path("bounded_labels");
+        let ledger = UsageLedger::new(path.clone());
+        // NUL exercises JSON escaping; the next character crosses the byte cap.
+        let prefix = "\0".repeat(255);
+        let label = format!("{prefix}é-trailing");
+        let mut cached = record(1, &label, &label, &label, &label, 0.0);
+        cached.tier = label.clone();
+        cached.request_id = label;
+        cached.cached = true;
+        ledger.record(&cached);
+
+        let written: UsageRecord = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let summary = ledger.summarize(None, Some(&prefix), Some(&prefix));
+        fs::remove_file(path).unwrap();
+        for label in [
+            written.key_id,
+            written.client,
+            written.model,
+            written.requested_model,
+            written.tier,
+            written.request_id,
+        ] {
+            assert_eq!(label, prefix);
+        }
+        assert_eq!(summary.requests, 1);
+        assert_eq!(summary.by_model[&prefix].requests, 1);
+    }
+
+    #[test]
     fn summarize_buckets_by_utc_calendar_day() {
         let path = temp_path("days");
         let ledger = UsageLedger::new(path);
@@ -617,20 +885,8 @@ mod tests {
         assert_eq!(summary.by_day["2026-01-02"].requests, 1);
     }
 
-    /// Aggregation must stream the ledger, not slurp it.
-    ///
-    /// `summarize` did `fs::read_to_string`, so the entire file was resident
-    /// before a single record was filtered. The ledger is append-only and never
-    /// rotated, so at a modest 1M requests/day it reaches tens of megabytes in
-    /// weeks and hundreds within a quarter -- and because the window filter is
-    /// applied per record *after* the read, asking for 24h gave no memory relief
-    /// whatsoever. Every admin dashboard load held the whole file as a `String`
-    /// on top of the aggregation maps, and being synchronous with no await
-    /// point, the `TimeoutLayer` could not interrupt it.
-    ///
-    /// The rewrite reads line by line, so the window filter now bounds the work
-    /// as well as the result. This pins that the streaming rewrite still
-    /// aggregates exactly.
+    /// The time filter must exclude any out-of-window row, regardless of the
+    /// number of rows before it in the retained segments.
     #[test]
     fn summarize_streams_and_filters_by_window() {
         let path = temp_path("stream");

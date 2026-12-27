@@ -1221,13 +1221,13 @@ mod pdf_ocr_e2e {
     }
 
     async fn blocked(reply: reqwest::Response, status: u16, code: &str) -> String {
-        assert_eq!(reply.status().as_u16(), status, "expected {code}");
-        assert_eq!(header(&reply, "x-miser-dlp"), Some("blocked"));
+        let actual_status = reply.status().as_u16();
+        let verdict = header(&reply, "x-miser-dlp").map(str::to_owned);
         let body = reply.text().await.unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&body).unwrap()["error"]["code"],
-            code,
-        );
+        let actual_code = serde_json::from_str::<Value>(&body).unwrap()["error"]["code"].clone();
+        assert_eq!(actual_status, status, "expected {code}, got {actual_code}");
+        assert_eq!(verdict.as_deref(), Some("blocked"));
+        assert_eq!(actual_code, code);
         body
     }
 

@@ -13,6 +13,7 @@ import signal
 from socketserver import UnixStreamServer
 import stat
 import sys
+from threading import Thread
 
 MODEL_NAMES = ("en_core_web_sm", "en_core_web_lg", "en_core_web_trf")
 PERSON_NAME = "person_name"
@@ -52,6 +53,15 @@ MAX_FINDINGS = 4096
 # JSON can encode one ASCII byte (e.g. a control character) as six bytes.
 # Reserve per-field framing for all nine labels as well.
 MAX_BODY_BYTES = MAX_TEXT_BYTES * 6 + MAX_FIELDS * 256
+# Keep in step with the gateway's nonblocking NLP semaphore.
+MAX_CONCURRENT_JOBS = 2
+_BUSY_BODY = b'{"error":"analyzer busy"}'
+_BUSY_RESPONSE = (
+    "HTTP/1.1 503 Service Unavailable\r\n"
+    "Connection: close\r\n"
+    "Content-Type: application/json\r\n"
+    f"Content-Length: {len(_BUSY_BODY)}\r\n\r\n"
+).encode("ascii") + _BUSY_BODY
 
 
 class RequestError(Exception):
@@ -209,6 +219,10 @@ def _unique_object(pairs):
 
 
 class AnalyzeHandler(BaseHTTPRequestHandler):
+    def __init__(self, request, client_address, server, analyzer):
+        self.analyzer = analyzer
+        super().__init__(request, client_address, server)
+
     def log_message(self, format, *args):
         pass
 
@@ -256,7 +270,7 @@ class AnalyzeHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown endpoint"})
             return
         try:
-            result = analyze_fields(self.server.analyzer, self._read_fields())
+            result = analyze_fields(self.analyzer, self._read_fields())
         except RequestError as error:
             self._send_json(error.status, {"error": str(error)})
         except Exception:
@@ -266,8 +280,10 @@ class AnalyzeHandler(BaseHTTPRequestHandler):
 
 
 class AnalyzeServer(UnixStreamServer):
-    def __init__(self, socket_path, analyzer):
-        self.analyzer = analyzer
+    def __init__(self, socket_path, analyzers):
+        # Only the accepting thread updates these slots. A live thread owns its
+        # analyzer until it finishes, even if the gateway disconnects first.
+        self._workers = [(analyzer, None) for analyzer in analyzers]
         super().__init__(socket_path, AnalyzeHandler, bind_and_activate=False)
 
     def get_request(self):
@@ -275,13 +291,45 @@ class AnalyzeServer(UnixStreamServer):
         connection.settimeout(5)
         return connection, address
 
+    def process_request(self, request, client_address):
+        for index, (analyzer, worker) in enumerate(self._workers):
+            if worker is None or not worker.is_alive():
+                worker = Thread(target=self._run_request, args=(request, client_address, analyzer))
+                worker.start()
+                self._workers[index] = analyzer, worker
+                return
+
+        # Reject before reading any bytes or starting another thread. A client
+        # that cannot accept the small reply immediately gets a closed socket.
+        try:
+            request.setblocking(False)
+            request.sendall(_BUSY_RESPONSE)
+        except OSError:
+            pass
+        finally:
+            self.shutdown_request(request)
+
+    def _run_request(self, request, client_address, analyzer):
+        try:
+            self.RequestHandlerClass(request, client_address, self, analyzer)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(request)
+
     def handle_error(self, request, client_address):
         # Disconnected clients and parser errors must not dump request details.
         pass
 
+    def server_close(self):
+        super().server_close()
+        for _, worker in self._workers:
+            if worker is not None:
+                worker.join()
+
 
 @contextmanager
-def open_server(socket_path, analyzer):
+def open_server(socket_path, analyzers):
     """Bind a 0600 socket in a preexisting private directory owned by this UID."""
     path = Path(socket_path)
     directory = path.parent.resolve(strict=True)
@@ -290,7 +338,7 @@ def open_server(socket_path, analyzer):
         raise PermissionError("socket directory must be private and owned by the service UID")
     path = directory / path.name
 
-    with AnalyzeServer(str(path), analyzer) as server:
+    with AnalyzeServer(str(path), analyzers) as server:
         # Do not remove an existing path: it could belong to another service.
         old_umask = os.umask(0o177)
         try:
@@ -322,13 +370,15 @@ def main():
     logging.disable()
     signal.signal(signal.SIGTERM, _terminate)
     try:
-        analyzer = load_analyzer(args.model)
+        # Each worker needs a private pipeline: spaCy's memory zone mutates
+        # the vocabulary and frees its temporary allocations on exit.
+        analyzers = tuple(load_analyzer(args.model) for _ in range(MAX_CONCURRENT_JOBS))
     except Exception:
         print("Could not initialize local PII analysis; check the model and dependencies installed by uv sync --locked.",
               file=sys.stderr)
         return 1
     try:
-        with open_server(args.socket, analyzer) as server:
+        with open_server(args.socket, analyzers) as server:
             server.serve_forever()
     except KeyboardInterrupt:
         return 0

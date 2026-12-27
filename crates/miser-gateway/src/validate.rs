@@ -17,6 +17,12 @@ pub const KNOWN_CLASSIFIER_STAGES: &[&str] = &[
 /// instead of discovering issues one startup attempt at a time.
 pub fn validate_config(config: &GatewayConfig) -> Result<(), String> {
     let mut errors: Vec<String> = Vec::new();
+    if config.max_streams_per_key == 0 {
+        errors.push("max_streams_per_key must be positive".into());
+    }
+    if config.max_buffered_response_bytes == 0 {
+        errors.push("max_buffered_response_bytes must be positive".into());
+    }
 
     if config
         .price_per_1k_usd

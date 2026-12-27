@@ -130,6 +130,16 @@ finding does not change the verdict. Blocked responses carry `blocked`.
 - `max_scan_bytes` (default 1,048,576) counts bytes of scanned field text per
   request/response. Exceeding it returns `413 dlp_scan_limit_exceeded`
   (fail-closed).
+- In addition to the byte cap, each scanned policy has bounded secondary work:
+  1,024 base64 candidates, 256 KiB estimated decoded bytes, 64 KiB of text for
+  contextual scoring, and 4,096 match candidates retained across fields and
+  normalization passes. Enforce mode returns `413 dlp_scan_limit_exceeded`
+  for exhausted work budgets; monitor mode records an inspection-limit finding.
+- The gateway runs DLP inspection on a fixed number of blocking worker slots
+  with a four-second deadline. When required work cannot run, it returns
+  `503 dlp_scan_unavailable` before forwarding, or terminates a bounded stream
+  before releasing unchecked bytes. Monitor-only work can be skipped and is
+  counted in `miser_dlp_scan_unavailable_total`.
 - `direction` per policy: `input`, `output`, or `both`.
 - A policy with no rules produces no findings. A custom rule with neither a
   built-in detector name nor an explicit pattern is rejected at configuration time.
@@ -1257,10 +1267,12 @@ batch for nonempty text returns `503 dlp_nlp_unavailable`, even when that
 batch also requests labels for shadow policies. When analysis is only for
 monitoring, failure falls back to in-memory detection. Input monitoring still
 waits for the analyzer when a call starts. The gateway allows two in-flight
-calls and returns unavailable rather than queueing when both slots are busy;
-the shipped sidecar processes requests serially. Calls have a three-second
-deadline. Batches are limited to 256 fields and the lower of 256 KiB of text
-or `max_scan_bytes`; invalid or incomplete span replies are rejected. Enforcing
+calls and returns unavailable rather than queueing when both slots are busy.
+The sidecar has two independent analyzers; provision memory for two copies
+of the selected model. Calls have a three-second gateway deadline; a timed-out
+inference still uses its slot until the sidecar finishes. Batches are limited
+to 256 fields and the lower of 256 KiB or `max_scan_bytes`; invalid or incomplete
+span replies are rejected. Enforcing
 NLP output policies use complete, buffered output instead of bounded SSE.
 The HTTP simulator can call the sidecar; the offline Rust policy simulator
 cannot.

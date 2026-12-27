@@ -6,16 +6,22 @@
 //! classifier, so the two engines are interchangeable at runtime.
 
 use std::collections::{HashMap, hash_map::Entry};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use libloading::Library;
 use miser_types::{ChatCompletionRequest, ClassificationResult, ClassifierConfig, ClassifierMode};
+use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 
 use crate::{ClassifierBackend, ClassifierError};
 
 const EXPORT_NAME: &[u8] = b"miser_blood_classify\0";
 const OUTPUT_CAPACITY: usize = 256 * 1024;
+const LIBRARY_ENV: &str = "MISER_BLOOD_CLASSIFIER_LIB";
+const PIN_KEY: &str = "blood_lib_sha256";
+static NATIVE_CALLS: Semaphore = Semaphore::const_new(4);
 
 type ClassifyFn = unsafe extern "C" fn(*const u8, usize, *mut u8, usize) -> i64;
 
@@ -27,6 +33,7 @@ pub struct BloodClassifier {
 struct LoadedBlood {
     _library: Library,
     func: Result<ClassifyFn, String>,
+    verified_pin: Option<String>,
 }
 
 // Blood registers thread-exit cleanup in the loaded image. Unloading it
@@ -35,72 +42,92 @@ struct LoadedBlood {
 static BLOOD_LIBRARIES: LazyLock<Mutex<HashMap<PathBuf, LoadedBlood>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn library_filename() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "libmiser_blood_classifier.dylib"
-    } else if cfg!(target_os = "windows") {
-        "miser_blood_classifier.dll"
-    } else {
-        "libmiser_blood_classifier.so"
+fn resolve_library(
+    explicit: Option<&str>,
+    env: Option<&OsStr>,
+) -> Result<PathBuf, ClassifierError> {
+    let path = explicit
+        .map(OsStr::new)
+        .or(env)
+        .map(Path::new)
+        .ok_or_else(|| {
+            ClassifierError::Backend(format!(
+                "set classifier.blood_lib or {LIBRARY_ENV} to an absolute Blood library file"
+            ))
+        })?;
+    if !path.is_absolute() {
+        return Err(ClassifierError::Backend(format!(
+            "Blood library path must be absolute: {}",
+            path.display()
+        )));
+    }
+    let canonical = path.canonicalize().map_err(|e| {
+        ClassifierError::Backend(format!("resolve Blood library {}: {e}", path.display()))
+    })?;
+    let metadata = canonical.metadata().map_err(|e| {
+        ClassifierError::Backend(format!(
+            "inspect Blood library {}: {e}",
+            canonical.display()
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(ClassifierError::Backend(format!(
+            "Blood library must be a regular file: {}",
+            canonical.display()
+        )));
+    }
+    Ok(canonical)
+}
+
+fn parse_pin(value: serde_json::Value) -> Result<String, ClassifierError> {
+    match value {
+        serde_json::Value::String(pin)
+            if pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            Ok(pin.to_ascii_lowercase())
+        }
+        _ => Err(ClassifierError::Backend(format!(
+            "classifier.{PIN_KEY} must be a 64-digit hexadecimal SHA-256 digest"
+        ))),
     }
 }
 
-fn candidate_paths(explicit: Option<&str>) -> Vec<PathBuf> {
-    let filename = library_filename();
-    let mut candidates = Vec::new();
-    if let Some(path) = explicit {
-        let p = Path::new(path);
-        if p.is_dir() {
-            candidates.push(p.join(filename));
-        } else {
-            candidates.push(p.to_path_buf());
-        }
+fn verify_pin(path: &Path, pin: &str) -> Result<(), ClassifierError> {
+    let mut hasher = Sha256::new();
+    std::fs::File::open(path)
+        .and_then(|mut file| std::io::copy(&mut file, &mut hasher))
+        .map_err(|e| {
+            ClassifierError::Backend(format!("hash Blood library {}: {e}", path.display()))
+        })?;
+    if format!("{:x}", hasher.finalize()) != pin {
+        return Err(ClassifierError::Backend(format!(
+            "Blood library SHA-256 mismatch: {}",
+            path.display()
+        )));
     }
-    if let Some(env_path) = std::env::var_os("MISER_BLOOD_CLASSIFIER_LIB") {
-        let p = PathBuf::from(env_path);
-        if p.is_dir() {
-            candidates.push(p.join(filename));
-        } else {
-            candidates.push(p);
-        }
-    }
-    candidates.push(PathBuf::from("experiments/blood-classifier").join(filename));
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    candidates.push(
-        manifest_dir
-            .join("../../experiments/blood-classifier")
-            .join(filename),
-    );
-    candidates.push(manifest_dir.join("../../target/blood").join(filename));
-    candidates
+    Ok(())
 }
 
-fn resolve_library(explicit: Option<&str>) -> Result<PathBuf, ClassifierError> {
-    let candidates = candidate_paths(explicit);
-    for candidate in &candidates {
-        if candidate.is_file() {
-            return std::path::absolute(candidate).map_err(|error| {
-                ClassifierError::Backend(format!("resolve {}: {error}", candidate.display()))
-            });
-        }
-    }
-    let tried = candidates
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    Err(ClassifierError::Backend(format!(
-        "Blood classifier library not found (tried: {tried}); build it with \
-         `experiments/blood-classifier/build.sh`"
-    )))
-}
-
-fn load_library(path: PathBuf) -> Result<ClassifyFn, ClassifierError> {
+fn load_library(path: PathBuf, pin: Option<String>) -> Result<ClassifyFn, ClassifierError> {
     let mut libraries = BLOOD_LIBRARIES.lock().expect("Blood library registry");
     let loaded = match libraries.entry(path) {
-        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Occupied(entry) => {
+            let loaded = entry.into_mut();
+            // Hashing the current file would not authenticate the resident image.
+            if pin.is_some() && pin != loaded.verified_pin {
+                return Err(ClassifierError::Backend(
+                    "resident Blood library was not loaded with the requested pin; restart to change its pin".into(),
+                ));
+            }
+            loaded
+        }
         Entry::Vacant(entry) => {
             let path = entry.key();
+            if let Some(pin) = &pin {
+                verify_pin(path, pin)?;
+            }
+            // The operator must keep the file and its parent directories trusted
+            // and stable during verification and native loading.
             // SAFETY: loading runs initializers. The operator supplies the Blood
             // classifier; its entry point has the documented C ABI.
             let library = unsafe { Library::new(path) }
@@ -112,6 +139,7 @@ fn load_library(path: PathBuf) -> Result<ClassifyFn, ClassifierError> {
             entry.insert(LoadedBlood {
                 _library: library,
                 func,
+                verified_pin: pin,
             })
         }
     };
@@ -123,9 +151,19 @@ fn load_library(path: PathBuf) -> Result<ClassifyFn, ClassifierError> {
 }
 
 impl BloodClassifier {
-    pub fn new(config: ClassifierConfig) -> Result<Self, ClassifierError> {
-        let func = load_library(resolve_library(config.blood_lib.as_deref())?)?;
-        Ok(Self { config, func })
+    pub fn new(mut config: ClassifierConfig) -> Result<Self, ClassifierError> {
+        let env = if config.blood_lib.is_none() {
+            std::env::var_os(LIBRARY_ENV)
+        } else {
+            None
+        };
+        let path = resolve_library(config.blood_lib.as_deref(), env.as_deref())?;
+        let pin = config.extra.remove(PIN_KEY).map(parse_pin).transpose()?;
+        let func = load_library(path, pin)?;
+        Ok(Self {
+            config: ffi_config(config),
+            func,
+        })
     }
 
     fn mode_name_for(mode: &ClassifierMode) -> &'static str {
@@ -139,6 +177,50 @@ impl BloodClassifier {
     }
 }
 
+fn ffi_config(mut config: ClassifierConfig) -> ClassifierConfig {
+    use ClassifierMode::{CloudLlm, Hybrid, Jev, LocalLlm};
+
+    config.blood_lib = None;
+    config.extra.clear();
+    let local = matches!(config.mode, LocalLlm | Hybrid);
+    let cloud = matches!(config.mode, CloudLlm | Hybrid);
+    // The Jev cascade can run even in heuristic mode. Screening alone does
+    // not initiate a native call; it is used by Jev and by the cascade.
+    let jev = matches!(config.mode, Jev) || config.cascade.enabled;
+    for (endpoint, selected) in [
+        (&mut config.local_llm, local),
+        (&mut config.cloud_llm, cloud),
+        (&mut config.jev, jev),
+    ] {
+        if selected && endpoint.enabled {
+            endpoint.extra.clear();
+        } else {
+            *endpoint = Default::default();
+        }
+    }
+    config
+}
+
+async fn run_native<T, F>(
+    permits: &'static Semaphore,
+    prepare: impl FnOnce() -> Result<F, ClassifierError>,
+) -> Result<T, ClassifierError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let permit = permits.acquire().await.map_err(|e| {
+        ClassifierError::Backend(format!("Blood native call admission failed: {e}"))
+    })?;
+    let call = prepare()?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        call()
+    })
+    .await
+    .map_err(|e| ClassifierError::Backend(format!("Blood native call join failed: {e}")))
+}
+
 #[async_trait::async_trait]
 impl ClassifierBackend for BloodClassifier {
     async fn classify(
@@ -150,20 +232,21 @@ impl ClassifierBackend for BloodClassifier {
             config: &'a ClassifierConfig,
             request: &'a ChatCompletionRequest,
         }
-        let input = serde_json::to_vec(&Envelope {
-            config: &self.config,
-            request,
-        })?;
-        let func = self.func;
-        tokio::task::spawn_blocking(move || {
-            with_output_buffer(|out| {
-                // SAFETY: the library stays loaded for the process lifetime,
-                // and both buffers are valid for the duration of the call.
-                unsafe { func(input.as_ptr(), input.len(), out.as_mut_ptr(), out.len()) }
+        run_native(&NATIVE_CALLS, || {
+            let input = serde_json::to_vec(&Envelope {
+                config: &self.config,
+                request,
+            })?;
+            let func = self.func;
+            Ok(move || {
+                with_output_buffer(|out| {
+                    // SAFETY: the library stays loaded for the process lifetime,
+                    // and both buffers are valid for the duration of the call.
+                    unsafe { func(input.as_ptr(), input.len(), out.as_mut_ptr(), out.len()) }
+                })
             })
         })
-        .await
-        .map_err(|e| ClassifierError::Backend(format!("blood join error: {e}")))?
+        .await?
     }
 
     fn mode_name(&self) -> &'static str {
@@ -270,23 +353,86 @@ mod tests {
     }
 
     #[test]
-    fn an_explicit_library_directory_resolves_its_platform_library() {
+    fn only_the_selected_absolute_file_is_resolved() {
         let id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!("miser-blood-{}-{id}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
-        let library = dir.join(format!(
-            "{}miser_blood_classifier{}",
-            std::env::consts::DLL_PREFIX,
-            std::env::consts::DLL_SUFFIX
-        ));
-        // Resolution only checks the file path; this fixture is never loaded.
-        std::fs::File::create(&library).unwrap();
-        let resolved = resolve_library(Some(dir.to_str().unwrap()));
+        let fixture = dir.join("fixture");
+        std::fs::write(&fixture, b"abc").unwrap();
+        let env = Some(fixture.as_os_str());
+        let resolved = resolve_library(None, env).unwrap();
+        let canonical = fixture.canonicalize().unwrap();
+        let absent = resolve_library(None, None);
+        let relative = resolve_library(Some("fixture"), env);
+        let empty = resolve_library(Some(""), env);
+        let directory = resolve_library(dir.to_str(), env);
+        let missing = resolve_library(dir.join("missing").to_str(), env);
+        let pin = parse_pin(serde_json::json!(
+            "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+        ))
+        .unwrap();
+        let verified = verify_pin(&resolved, &pin);
+        let mismatch = verify_pin(&resolved, &"0".repeat(64));
         std::fs::remove_dir_all(&dir).unwrap();
 
-        assert_eq!(resolved.unwrap(), std::path::absolute(library).unwrap());
+        assert_eq!(resolved, canonical);
+        assert!(matches!(absent, Err(ClassifierError::Backend(s)) if s.contains(LIBRARY_ENV)));
+        for error in [relative, empty] {
+            assert!(matches!(error, Err(ClassifierError::Backend(s)) if s.contains("absolute")));
+        }
+        assert!(
+            matches!(directory, Err(ClassifierError::Backend(s)) if s.contains("regular file"))
+        );
+        assert!(matches!(missing, Err(ClassifierError::Backend(s)) if s.contains("resolve")));
+        verified.unwrap();
+        assert!(matches!(mismatch, Err(ClassifierError::Backend(s)) if s.contains("mismatch")));
+        assert!(parse_pin(serde_json::json!("not a pin")).is_err());
+    }
+
+    #[test]
+    fn ffi_keeps_credentials_only_for_reachable_enabled_endpoints() {
+        let config: ClassifierConfig = serde_json::from_value(serde_json::json!({
+            "mode": "heuristic",
+            "local_llm": { "enabled": true, "api_key": "local" },
+            "cloud_llm": { "enabled": true, "api_key": "cloud" },
+            "jev": { "enabled": true, "api_key": "verify" },
+            "security": { "enabled": true }
+        }))
+        .unwrap();
+        let offline = ffi_config(config.clone());
+        assert!(offline.local_llm.api_key.is_none());
+        assert!(offline.cloud_llm.api_key.is_none());
+        assert!(offline.jev.api_key.is_none());
+
+        let mut config = config;
+        config.mode = ClassifierMode::LocalLlm;
+        config.cascade.enabled = true;
+        let routed = ffi_config(config);
+        assert_eq!(routed.local_llm.api_key.as_deref(), Some("local"));
+        assert_eq!(routed.jev.api_key.as_deref(), Some("verify"));
+        assert!(routed.cloud_llm.api_key.is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_waiter_does_not_release_a_running_native_call() {
+        static PERMITS: Semaphore = Semaphore::const_new(1);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let waiter = tokio::spawn(run_native(&PERMITS, || {
+            Ok(move || {
+                started_tx.send(()).unwrap();
+                let _ = release_rx.blocking_recv();
+            })
+        }));
+        started_rx.await.unwrap();
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        let admitted_while_running = PERMITS.try_acquire().is_ok();
+        release_tx.send(()).unwrap();
+        assert!(!admitted_while_running);
+        run_native(&PERMITS, || Ok(|| ())).await.unwrap();
     }
 }

@@ -51,6 +51,7 @@ pub struct Metrics {
     pub dlp_shadow_findings_total: IntCounterVec,
     /// Completed local NLP batches and unavailable or rejected replies.
     pub dlp_nlp_batches_total: IntCounterVec,
+    pub dlp_scan_unavailable_total: IntCounterVec,
     /// Blocked scans by policy, direction, and action.
     pub dlp_blocked_labeled_total: IntCounterVec,
     /// Redacted scans by policy, direction, and action.
@@ -183,7 +184,7 @@ impl Metrics {
         )?;
         let dlp_events_dropped_total = IntCounter::new(
             "miser_dlp_events_dropped_total",
-            "DLP finding events dropped because the Sentiel queue was full.",
+            "DLP finding events dropped before they could be delivered or retained.",
         )?;
         let dlp_policy_reloads_total = IntCounter::new(
             "miser_dlp_policy_reloads_total",
@@ -211,6 +212,14 @@ impl Metrics {
         registry.register(Box::new(dlp_findings_labeled_total.clone()))?;
         registry.register(Box::new(dlp_shadow_findings_total.clone()))?;
         registry.register(Box::new(dlp_nlp_batches_total.clone()))?;
+        let dlp_scan_unavailable_total = IntCounterVec::new(
+            Opts::new(
+                "miser_dlp_scan_unavailable_total",
+                "DLP work shed or cancelled by the gateway worker pool.",
+            ),
+            &["reason"],
+        )?;
+        registry.register(Box::new(dlp_scan_unavailable_total.clone()))?;
         registry.register(Box::new(dlp_blocked_labeled_total.clone()))?;
         registry.register(Box::new(dlp_redactions_labeled_total.clone()))?;
         registry.register(Box::new(dlp_events_sent_total.clone()))?;
@@ -239,6 +248,7 @@ impl Metrics {
             dlp_findings_labeled_total,
             dlp_shadow_findings_total,
             dlp_nlp_batches_total,
+            dlp_scan_unavailable_total,
             dlp_blocked_labeled_total,
             dlp_redactions_labeled_total,
             dlp_events_sent_total,

@@ -19,6 +19,8 @@ const SAFE_RESPONSE_HEADERS: [&str; 5] = [
 pub enum ProviderError {
     #[error("invalid provider URL: {0}")]
     Url(#[from] reqwest::Error),
+    #[error("upstream response exceeds the {limit}-byte limit")]
+    ResponseTooLarge { limit: usize },
     #[error("upstream returned {status}: {body}")]
     Upstream { status: StatusCode, body: String },
     #[error("invalid JSON response: {0}")]
@@ -157,11 +159,45 @@ impl Provider {
     }
 }
 
+/// Read an upstream response without buffering more than `limit` body bytes.
+pub async fn read_response_bytes(
+    mut response: Response,
+    limit: usize,
+) -> Result<Vec<u8>, ProviderError> {
+    let advertised_length = response
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    if advertised_length
+        .into_iter()
+        .chain(response.content_length())
+        .any(|length| length > limit as u64)
+    {
+        return Err(ProviderError::ResponseTooLarge { limit });
+    }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > limit - body.len() {
+            return Err(ProviderError::ResponseTooLarge { limit });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 async fn parse_json_response(response: Response) -> Result<Value, ProviderError> {
+    // Leave room for large model catalogs while bounding buffered upstream data.
+    const JSON_RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
     let status = response.status();
-    let body = response.text().await?;
+    let bytes = read_response_bytes(response, JSON_RESPONSE_LIMIT).await?;
+    let body = String::from_utf8_lossy(&bytes);
     if !status.is_success() {
-        return Err(ProviderError::Upstream { status, body });
+        return Err(ProviderError::Upstream {
+            status,
+            body: body.into_owned(),
+        });
     }
     Ok(serde_json::from_str(&body)?)
 }
@@ -280,6 +316,36 @@ mod parse_tests {
         tokio::runtime::Runtime::new()
             .expect("runtime")
             .block_on(fut)
+    }
+
+    #[test]
+    fn response_at_byte_limit_is_returned() {
+        let body = block_on(read_response_bytes(response(200, "é!"), 3)).expect("within cap");
+        assert_eq!(body, "é!".as_bytes());
+    }
+
+    #[test]
+    fn response_over_byte_limit_is_rejected() {
+        let result = block_on(read_response_bytes(response(200, "é!"), 2));
+        assert!(matches!(
+            result,
+            Err(ProviderError::ResponseTooLarge { limit: 2 })
+        ));
+    }
+
+    #[test]
+    fn advertised_length_over_limit_is_rejected() {
+        let response = Response::from(
+            HttpResponse::builder()
+                .header(reqwest::header::CONTENT_LENGTH, "4")
+                .body("abc")
+                .expect("valid response"),
+        );
+        let result = block_on(read_response_bytes(response, 3));
+        assert!(matches!(
+            result,
+            Err(ProviderError::ResponseTooLarge { limit: 3 })
+        ));
     }
 
     /// A 2xx body is the answer, and it is returned verbatim.
