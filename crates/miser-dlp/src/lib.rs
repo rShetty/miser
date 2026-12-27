@@ -271,6 +271,7 @@ struct PolicyRoutes {
     routes: Vec<CompiledPolicy>,
     shadows: Vec<String>,
     bounded_stream: bool,
+    input_overflow_threshold_bytes: Option<usize>,
     pdf_attachments: bool,
     pdf_ocr: bool,
     restore: Option<Arc<DlpRestoreConfig>>,
@@ -562,6 +563,20 @@ fn policy_routes(
         .iter()
         .map(|route| compile_policy(name, policy, route, max_context_bytes))
         .collect::<Result<_, _>>()?;
+    if policy
+        .input_overflow_threshold_bytes
+        .is_some_and(|threshold| {
+            !(1..max_context_bytes).contains(&threshold)
+                || !routes.iter().any(|route| {
+                    matches!(route.direction, DlpDirection::Input | DlpDirection::Both)
+                        && route.context_limit.is_some()
+                })
+        })
+    {
+        return Err(format!(
+            "DLP policy '{name}' input_overflow_threshold_bytes must be positive and below max_context_bytes, with a contextual input route"
+        ));
+    }
     if policy.pdf_ocr && !policy.pdf_attachments {
         return Err(format!(
             "DLP policy '{name}' requires pdf_attachments for pdf_ocr"
@@ -582,6 +597,7 @@ fn policy_routes(
         routes,
         shadows: policy.shadow_policies.clone(),
         bounded_stream: policy.bounded_stream == Some(true),
+        input_overflow_threshold_bytes: policy.input_overflow_threshold_bytes,
         pdf_attachments: policy.pdf_attachments,
         pdf_ocr: policy.pdf_ocr,
         restore: policy.restore.clone().map(Arc::new),
@@ -701,6 +717,36 @@ impl DlpEngine {
             policy.mode == DlpMode::Enforce
                 && policy.pick(DlpDirection::Input, destination).is_some()
         })
+    }
+
+    /// Route large original input fields to the overflow worker without
+    /// changing the byte or work limits applied by the actual inspection.
+    pub fn queues_large_input(
+        &self,
+        policy: &str,
+        destination: DlpDestination,
+        body: &mut Value,
+    ) -> Result<bool, DlpError> {
+        let Some(policy) = self.policies.get(policy) else {
+            return Ok(false);
+        };
+        let Some(threshold) = policy.input_overflow_threshold_bytes else {
+            return Ok(false);
+        };
+        let Some(limit) = policy
+            .pick(DlpDirection::Input, destination)
+            .and_then(|route| route.context_limit)
+        else {
+            return Ok(false);
+        };
+        let mut bytes = 0usize;
+        visit_request_fields(body, &mut |_, text| {
+            bytes = bytes.saturating_add(text.len())
+        });
+        if bytes > self.max_scan_bytes || (policy.mode == DlpMode::Enforce && bytes > limit) {
+            return Err(DlpError::WorkLimit);
+        }
+        Ok(bytes > threshold)
     }
 
     pub fn enforces_output_for(&self, policy: &str, destination: DlpDestination) -> bool {

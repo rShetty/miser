@@ -426,7 +426,9 @@ queue_capacity = 256
         let log_path = dir.join("gateway.log");
         let log = std::fs::File::create(&log_path).expect("create gateway log");
 
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_miser-gateway"));
+        let executable = std::env::var_os("MISER_E2E_GATEWAY_BINARY")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_miser-gateway").into());
+        let mut command = tokio::process::Command::new(executable);
         command
             .env_remove("MISER_DLP_PROPOSER_TOKEN")
             .env_remove("MISER_DLP_APPROVER_TOKEN")
@@ -582,7 +584,6 @@ queue_capacity = 256
             .expect("PDF chat request")
     }
 
-    #[cfg(feature = "pdf-worker")]
     async fn set_dlp_policy(&self, name: &str, policy: Value) {
         let (status, body) = self
             .admin_json("PUT", &format!("/admin/dlp/policies/{name}"), policy)
@@ -2307,6 +2308,223 @@ async fn dlp_large_context_respects_policy_limits_and_scans_the_entire_prompt() 
     );
     assert_eq!(harness.upstream_count().await, 2);
     harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "release-mode HTTP latency budget; run separately from concurrent tests"]
+async fn dlp_http_load_budget() {
+    const SIZES_KIB: [usize; 3] = [64, 256, 1024];
+    const P99_LIMIT_MS: [u64; 3] = [75, 150, 300];
+    const CLIENTS: usize = 2;
+    const SAMPLES_PER_SIZE_PER_CLIENT: usize = 50;
+    const INTERVAL: Duration = Duration::from_millis(100);
+    const PARAGRAPH: &str = "Project name: Harbor Atlas (project name).\n\
+        Exhibit: 314 Sandbox Review Lane.\n\
+        This draft compares the runtime and memory cost of two indexing strategies. \
+        Use the checklist to validate the new schema on a staging dataset before deployment.\n";
+    let h = Harness::start().await;
+    h.set_dlp_policy("http-load", json!({
+        "mode": "enforce", "direction": "input", "on_match": "redact",
+        "experimental_pii": true, "input_overflow_threshold_bytes": 65_536,
+        "max_context_bytes": 1_048_576,
+        "rules": ["person_name", "postal_address", "email", "ssn", "api_key", "credit_card", "phone", "entropy_secret"]
+    })).await;
+    let key = h.create_key(Some("http-load")).await;
+    let prompts = SIZES_KIB.map(|kib| {
+        let bytes = kib * 1024;
+        let mut text = PARAGRAPH.repeat(bytes.div_ceil(PARAGRAPH.len()));
+        text.truncate(bytes);
+        text
+    });
+    async fn round_trip(h: &Harness, key: &str, text: &str) {
+        let reply = h.chat(key, text, false).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(header(&reply, "x-miser-dlp"), Some("clean"));
+        assert_eq!(
+            reply.json::<Value>().await.unwrap()["choices"][0]["message"]["content"],
+            "ok"
+        );
+    }
+    for prompt in &prompts {
+        round_trip(&h, &key, prompt).await;
+    }
+
+    let start = tokio::time::Instant::now();
+    let samples = futures_util::future::join_all((0..CLIENTS).map(|client| {
+        let (h, key, prompts) = (&h, &key, &prompts);
+        async move {
+            let mut timings: [Vec<Duration>; 3] =
+                std::array::from_fn(|_| Vec::with_capacity(SAMPLES_PER_SIZE_PER_CLIENT));
+            let mut next = start + INTERVAL * client as u32 / CLIENTS as u32;
+            for i in 0..SAMPLES_PER_SIZE_PER_CLIENT * SIZES_KIB.len() {
+                let idx = (client + i) % SIZES_KIB.len();
+                let mut text = prompts[idx].clone();
+                // Keep the size exact and force a cache miss for every sample.
+                let revision = format!("revision {client}:{i:03}\n");
+                text.replace_range(..revision.len(), &revision);
+                tokio::time::sleep_until(next).await;
+                let sent = tokio::time::Instant::now();
+                round_trip(h, key, &text).await;
+                timings[idx].push(sent.elapsed());
+                next = sent + INTERVAL;
+            }
+            timings
+        }
+    }))
+    .await;
+    let count = CLIENTS * SAMPLES_PER_SIZE_PER_CLIENT * SIZES_KIB.len();
+    let rps = count as f64 / start.elapsed().as_secs_f64();
+    let forwarded = h.upstream_count().await;
+    h.shutdown().await;
+    assert_eq!(
+        forwarded,
+        count + SIZES_KIB.len(),
+        "some benchmark requests did not reach the mock upstream"
+    );
+    println!("http_dlp requests={count} clients={CLIENTS} observed_rps={rps:.1} errors=0");
+    for (idx, (&kib, &limit)) in SIZES_KIB.iter().zip(&P99_LIMIT_MS).enumerate() {
+        let mut samples: Vec<_> = samples
+            .iter()
+            .flat_map(|client| client[idx].iter().copied())
+            .collect();
+        samples.sort_unstable();
+        let p50 = samples[(samples.len() * 50).div_ceil(100) - 1];
+        let p99 = samples[(samples.len() * 99).div_ceil(100) - 1];
+        println!(
+            "http_dlp input={kib}KiB p50_ms={:.2} p99_ms={:.2} limit_p99_ms={limit}",
+            p50.as_secs_f64() * 1000.0,
+            p99.as_secs_f64() * 1000.0
+        );
+        assert!(
+            p99 <= Duration::from_millis(limit),
+            "HTTP DLP p99 budget exceeded for {kib} KiB"
+        );
+    }
+    assert!(rps >= 17.0, "HTTP DLP load fell short of 17 requests/sec");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dlp_overflow_queues_monitoring_and_never_forwards_unchecked_enforcement() {
+    use tokio::sync::{Semaphore, mpsc};
+    let socket = std::env::temp_dir().join(format!("nlp-overflow-{}.sock", uuid::Uuid::new_v4()));
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    struct SocketGuard(PathBuf, tokio::task::JoinHandle<()>);
+    impl Drop for SocketGuard {
+        fn drop(&mut self) {
+            self.1.abort();
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let gate = Arc::new(Semaphore::new(0));
+    let (started, mut scans) = mpsc::channel(8);
+    let analyzer = Router::new().route("/analyze", post({
+        let gate = Arc::clone(&gate);
+        move |Json(body): Json<Value>| {
+            let gate = Arc::clone(&gate);
+            let started = started.clone();
+            async move {
+                started.send(()).await.unwrap();
+                gate.acquire().await.unwrap().forget();
+                Json(json!({"fields": vec![Vec::<Value>::new(); body["fields"].as_array().unwrap().len()]}))
+            }
+        }
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, analyzer).await.unwrap() });
+    let _guard = SocketGuard(socket.clone(), server);
+    let h = Harness::start_with_pdf(false, Some(&socket), None).await;
+    let mut policy = json!({
+        "mode": "monitor", "experimental_pii": true, "direction": "input",
+        "rules": ["person_name"], "nlp_entities": ["person_name"], "on_match": "redact",
+        "input_overflow_threshold_bytes": 65_536, "max_context_bytes": 128 * 1024
+    });
+    h.set_dlp_policy("overflow-monitor", policy.clone()).await;
+    policy["mode"] = json!("enforce");
+    h.set_dlp_policy("overflow-enforce", policy.clone()).await;
+    policy["input_overflow_threshold_bytes"] = policy["max_context_bytes"].clone();
+    let (status, _) = h
+        .admin_json("PUT", "/admin/dlp/policies/overflow-invalid", policy)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let monitor = h.create_key(Some("overflow-monitor")).await;
+    let enforce = h.create_key(Some("overflow-enforce")).await;
+    let prompt = format!("{}\npatient: Alvina Testvale.", " ".repeat(70 * 1024));
+
+    let mut ids = Vec::new();
+    for i in 0..4 {
+        let text = format!("{prompt}\nsource revision {i}");
+        let reply = tokio::time::timeout(Duration::from_secs(2), h.chat(&monitor, &text, false))
+            .await
+            .expect("monitor response must not wait for the blocked analyzer");
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(header(&reply, "x-miser-dlp"), Some("queued"));
+        ids.push(header(&reply, "x-miser-request-id").unwrap().to_owned());
+        assert_eq!(h.last_upstream_content().await, text);
+    }
+    tokio::time::timeout(Duration::from_secs(2), scans.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(h.sentiel_events().await.is_empty());
+    let skipped = h.chat(&monitor, &prompt, false).await;
+    assert_eq!(skipped.status(), StatusCode::OK);
+    assert_eq!(header(&skipped, "x-miser-dlp"), Some("skipped"));
+    let busy = h.chat(&enforce, &prompt, false).await;
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        busy.json::<Value>().await.unwrap()["error"]["code"],
+        "dlp_scan_unavailable"
+    );
+    assert_eq!(h.upstream_count().await, 5);
+
+    gate.add_permits(4);
+    h.wait_for_sentiel(|events| {
+        ids.iter().all(|id| {
+            events.iter().any(|(_, event)| {
+                let data = &event["data"];
+                data["request_id"] == id.as_str()
+                    && data["phase"] == "input"
+                    && data["verdict"] == "tagged"
+                    && data["findings"][0]["rule"] == "person_name"
+                    && !event.to_string().contains("Alvina Testvale")
+            })
+        })
+    })
+    .await;
+    for _ in 0..3 {
+        scans.recv().await.unwrap();
+    }
+
+    let enforce_reply = async {
+        let pending = h.chat(&enforce, &prompt, false);
+        tokio::pin!(pending);
+        tokio::select! {
+            reply = &mut pending => panic!("enforcement returned before scanning: {}", reply.status()),
+            Some(()) = scans.recv() => {}
+        }
+        assert_eq!(h.upstream_count().await, 5);
+        gate.add_permits(1);
+        pending.await
+    }.await;
+    assert_eq!(enforce_reply.status(), StatusCode::OK);
+    assert_eq!(header(&enforce_reply, "x-miser-dlp"), Some("redacted"));
+    assert_eq!(
+        h.last_upstream_content().await,
+        prompt.replace("Alvina Testvale", "[REDACTED:person_name]")
+    );
+
+    // A normalized copy can exceed the contextual budget even though the
+    // original text fit. That queued scan must also fail closed.
+    gate.add_permits(1);
+    let normalized_overflow = format!("{prompt}\u{2060}");
+    let denied = h.chat(&enforce, &normalized_overflow, false).await;
+    assert_eq!(denied.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        denied.json::<Value>().await.unwrap()["error"]["code"],
+        "dlp_scan_limit_exceeded"
+    );
+    assert_eq!(h.upstream_count().await, 6);
+    h.shutdown().await;
 }
 
 #[cfg(unix)]

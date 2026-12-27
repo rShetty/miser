@@ -878,6 +878,10 @@ pub struct DlpPolicyConfig {
     /// normalized and decoded text. The engine defaults to 64 KiB.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_context_bytes: Option<usize>,
+    /// Queue contextual input scans when aggregate original text exceeds
+    /// this many bytes. Unset keeps all input scanning inline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_overflow_threshold_bytes: Option<usize>,
     /// Legacy shorthand for the built-in person-name fallback.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub nlp_fallback: bool,

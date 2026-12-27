@@ -52,6 +52,8 @@ pub struct Metrics {
     /// Completed local NLP batches and unavailable or rejected replies.
     pub dlp_nlp_batches_total: IntCounterVec,
     pub dlp_scan_unavailable_total: IntCounterVec,
+    /// Large input queue admission and scan outcomes.
+    pub dlp_overflow_total: IntCounterVec,
     /// Blocked scans by policy, direction, and action.
     pub dlp_blocked_labeled_total: IntCounterVec,
     /// Redacted scans by policy, direction, and action.
@@ -220,6 +222,14 @@ impl Metrics {
             &["reason"],
         )?;
         registry.register(Box::new(dlp_scan_unavailable_total.clone()))?;
+        let dlp_overflow_total = IntCounterVec::new(
+            Opts::new(
+                "miser_dlp_overflow_total",
+                "Large DLP input queue and scan outcomes.",
+            ),
+            &["result"],
+        )?;
+        registry.register(Box::new(dlp_overflow_total.clone()))?;
         registry.register(Box::new(dlp_blocked_labeled_total.clone()))?;
         registry.register(Box::new(dlp_redactions_labeled_total.clone()))?;
         registry.register(Box::new(dlp_events_sent_total.clone()))?;
@@ -249,6 +259,7 @@ impl Metrics {
             dlp_shadow_findings_total,
             dlp_nlp_batches_total,
             dlp_scan_unavailable_total,
+            dlp_overflow_total,
             dlp_blocked_labeled_total,
             dlp_redactions_labeled_total,
             dlp_events_sent_total,

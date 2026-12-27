@@ -650,6 +650,8 @@ impl AppState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DlpVerdict {
     Clean,
+    Queued,
+    Skipped,
     Tagged,
     Redacted,
     Blocked,
@@ -659,6 +661,8 @@ impl DlpVerdict {
     fn as_str(self) -> &'static str {
         match self {
             DlpVerdict::Clean => "clean",
+            DlpVerdict::Queued => "queued",
+            DlpVerdict::Skipped => "skipped",
             DlpVerdict::Tagged => "tagged",
             DlpVerdict::Redacted => "redacted",
             DlpVerdict::Blocked => "blocked",
@@ -668,9 +672,10 @@ impl DlpVerdict {
     fn rank(self) -> u8 {
         match self {
             DlpVerdict::Clean => 0,
-            DlpVerdict::Tagged => 1,
-            DlpVerdict::Redacted => 2,
-            DlpVerdict::Blocked => 3,
+            DlpVerdict::Queued | DlpVerdict::Skipped => 1,
+            DlpVerdict::Tagged => 2,
+            DlpVerdict::Redacted => 3,
+            DlpVerdict::Blocked => 4,
         }
     }
 
@@ -1154,21 +1159,55 @@ async fn completions(
         && (vault.is_some()
             || dlp_engine.has_rules_for(&dlp_policy, DlpDirection::Input, destination))
     {
-        let value = serde_json::to_value(&request).map_err(internal)?;
-        before_vault_expiry(
-            vault_deadline,
-            dlp_cpu::inspect_request(
+        let mut value = serde_json::to_value(&request).map_err(internal)?;
+        let overflow = dlp_engine
+            .queues_large_input(&dlp_policy, destination, &mut value)
+            .map_err(dlp_error_response)?;
+        let required = vault.is_some() || dlp_engine.enforces_input_for(&dlp_policy, destination);
+        if overflow && !required {
+            // Attachment inspection has its own budgets; only the text scan
+            // is deferred. Do not retain a second JSON copy for PDF work.
+            match state
+                .inspect_input_pdfs(&dlp_engine, destination, &input_dlp_ctx, &value)
+                .await
+            {
+                Ok(verdict) => dlp_verdict = dlp_verdict.merge(verdict),
+                Err(blocked) => return Ok(blocked.into_response()),
+            }
+            dlp_verdict = dlp_verdict.merge(dlp_cpu::defer_input(
                 &state,
                 &dlp_engine,
-                &dlp_policy,
-                destination,
+                input_dlp_ctx.clone(),
                 value,
-                vault.take(),
-                trusted_restore,
-            ),
-        )
-        .await?
-        .map_err(dlp_error_response)?
+            ));
+            None
+        } else {
+            let ticket = overflow
+                .then(|| state.dlp_cpu.admit_overflow())
+                .transpose()
+                .map_err(dlp_error_response)?;
+            match before_vault_expiry(
+                vault_deadline,
+                dlp_cpu::inspect_request(
+                    &state,
+                    &dlp_engine,
+                    &dlp_policy,
+                    dlp_cpu::InputScan {
+                        destination,
+                        body: value,
+                        vault: vault.take(),
+                        trusted: trusted_restore,
+                    },
+                    ticket,
+                ),
+            )
+            .await?
+            {
+                Ok(scan) => Some(scan),
+                Err(DlpError::ScanUnavailable) if !required => None,
+                Err(error) => return Err(dlp_error_response(error)),
+            }
+        }
     } else {
         None
     };
@@ -1413,20 +1452,31 @@ async fn completions(
         && dlp_engine.has_rules_for(&dlp_policy, DlpDirection::Input, DlpDestination::External)
     {
         let value = serde_json::to_value(&request).map_err(internal)?;
-        let scanned = before_vault_expiry(
+        let scanned = match before_vault_expiry(
             vault_deadline,
             dlp_cpu::inspect_request(
                 &state,
                 &dlp_engine,
                 &dlp_policy,
-                DlpDestination::External,
-                value,
+                dlp_cpu::InputScan {
+                    destination: DlpDestination::External,
+                    body: value,
+                    vault: None,
+                    trusted: false,
+                },
                 None,
-                false,
             ),
         )
         .await?
-        .map_err(dlp_error_response)?;
+        {
+            Ok(scan) => Some(scan),
+            Err(DlpError::ScanUnavailable)
+                if !dlp_engine.enforces_input_for(&dlp_policy, DlpDestination::External) =>
+            {
+                None
+            }
+            Err(error) => return Err(dlp_error_response(error)),
+        };
         if let Some(dlp_cpu::InspectedRequest {
             body: value,
             outcome,
