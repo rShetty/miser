@@ -1,3 +1,4 @@
+mod accounting;
 mod auth;
 mod cache;
 mod catalog;
@@ -204,6 +205,16 @@ async fn main() -> anyhow::Result<()> {
     if admin_key.is_empty() && !auth.has_usable_keys()? {
         anyhow::bail!(
             "gateway authentication is required: set MISER_ADMIN_KEY or load an active, unexpired client key with MISER_KEYS_FILE"
+        );
+    }
+    if !accounting::has_prices(&config)
+        && auth
+            .list_keys()?
+            .iter()
+            .any(|key| key.active && key.monthly_budget_usd.is_some())
+    {
+        tracing::warn!(
+            "budgeted API keys cannot use unpriced routes; configure model_prices or price_per_1k_usd"
         );
     }
     let mut classifier_config = config.classifier.clone();
@@ -538,10 +549,19 @@ impl AppState {
         tier: ComplexityTier,
         model: &str,
         key: Option<&auth::ApiKey>,
-        estimate: (u64, u64),
+        estimate: accounting::Estimate,
     ) -> Result<(reqwest::Response, Option<BudgetReservation>), (StatusCode, Json<Value>)> {
-        let reservation = if let (Some(key), Some(price)) = (key, price_per_1k(self)) {
-            let amount = token_total(estimate) / 1000.0 * price;
+        let projected = estimate.projected_cost();
+        if projected.is_none() && key.is_some_and(|key| key.monthly_budget_usd.is_some()) {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": {
+                    "code": "budget_pricing_unavailable", "message": "no price configured for the selected model"
+                }})),
+            ));
+        }
+        let reservation = if let Some(key) = key.filter(|_| accounting::has_prices(&self.config)) {
+            let amount = projected.unwrap_or_default();
             let window = self
                 .quotas
                 .reserve_spend(&key.id, key.monthly_budget_usd, amount)
@@ -551,11 +571,7 @@ impl AppState {
                         StatusCode::PAYMENT_REQUIRED,
                     )
                 })?;
-            Some(BudgetReservation {
-                window,
-                amount,
-                price,
-            })
+            Some(BudgetReservation { window, amount })
         } else {
             None
         };
@@ -580,12 +596,11 @@ impl AppState {
         &self,
         key: Option<&auth::ApiKey>,
         reservation: Option<BudgetReservation>,
-        tokens: f64,
+        cost_usd: f64,
     ) {
         if let (Some(key), Some(reserved)) = (key, reservation) {
-            let actual = tokens / 1000.0 * reserved.price;
             self.quotas
-                .adjust_spend(&key.id, actual - reserved.amount, reserved.window);
+                .adjust_spend(&key.id, cost_usd - reserved.amount, reserved.window);
         }
     }
 
@@ -1300,8 +1315,7 @@ async fn completions(
                 &cached_model,
                 &requested_model,
                 &cached_tier,
-                0,
-                0,
+                accounting::Usage::default(),
                 started.elapsed(),
                 true,
                 cached_status.as_u16(),
@@ -1396,8 +1410,7 @@ async fn completions(
                     &hit.model,
                     &requested_model,
                     &hit.tier,
-                    0,
-                    0,
+                    accounting::Usage::default(),
                     started.elapsed(),
                     true,
                     hit.status.as_u16(),
@@ -1538,7 +1551,11 @@ async fn completions(
     if let Some(key) = session_key {
         state.session.update(&key, effective_tier);
     }
-    let estimate = apply_route(&mut body, &request, &route, choices);
+    let estimate = accounting::Estimate::for_model(
+        &state.config,
+        &route.model,
+        apply_route(&mut body, &request, &route, choices),
+    );
     let key = authenticated_key.as_ref();
     let (upstream, reservation) = before_vault_expiry(
         vault_deadline,
@@ -1558,8 +1575,8 @@ async fn completions(
             state.read_completion(upstream, effective_tier, &route.model, buffer_limit),
         )
         .await??;
-        let mut settled_usage = usage_from_json(&payload, estimate);
-        state.settle_budget(key, reservation, token_total(settled_usage));
+        let mut settled_usage = estimate.read_json(&payload);
+        state.settle_budget(key, reservation, settled_usage.cost_usd);
         let initial_tier = format_tier(effective_tier);
         let mut output_dlp_ctx = DlpEventContext::output(
             &request_id,
@@ -1588,8 +1605,7 @@ async fn completions(
                 &selected_route.model,
                 &requested_model,
                 &format_tier(effective_tier),
-                settled_usage.0,
-                settled_usage.1,
+                settled_usage,
                 started.elapsed(),
                 false,
                 settled_status.as_u16(),
@@ -1633,7 +1649,11 @@ async fn completions(
                         if let Some(next_route) = next_route {
                             let model = &next_route.model;
                             let mut body = serde_json::to_value(&request).map_err(internal)?;
-                            let estimate = apply_route(&mut body, &request, &next_route, choices);
+                            let estimate = accounting::Estimate::for_model(
+                                &state.config,
+                                model,
+                                apply_route(&mut body, &request, &next_route, choices),
+                            );
                             if let Ok((retry, reservation)) = state
                                 .forward_completion(body, escalated_tier, model, key, estimate)
                                 .await
@@ -1645,10 +1665,9 @@ async fn completions(
                                         .read_completion(retry, escalated_tier, model, buffer_limit)
                                         .await
                                     {
-                                        let usage = usage_from_json(&retried, estimate);
-                                        state.settle_budget(key, reservation, token_total(usage));
-                                        settled_usage.0 = settled_usage.0.saturating_add(usage.0);
-                                        settled_usage.1 = settled_usage.1.saturating_add(usage.1);
+                                        let usage = estimate.read_json(&retried);
+                                        state.settle_budget(key, reservation, usage.cost_usd);
+                                        settled_usage.add(usage);
                                         output_dlp_ctx.model = Some(model.clone());
                                         output_dlp_ctx.tier = Some(format_tier(escalated_tier));
                                         let mut retry_verdict = input_dlp_verdict;
@@ -1715,8 +1734,7 @@ async fn completions(
             &selected_route.model,
             &requested_model,
             &format_tier(effective_tier),
-            settled_usage.0,
-            settled_usage.1,
+            settled_usage,
             started.elapsed(),
             false,
             settled_status.as_u16(),
@@ -1844,9 +1862,8 @@ async fn completions(
         let payload = state
             .read_completion(upstream, effective_tier, &route.model, buffer_limit)
             .await?;
-        let usage = response_usage(&content_type, &payload, estimate);
-        state.settle_budget(key, reservation, token_total(usage));
-        let (prompt_tokens, completion_tokens) = usage;
+        let usage = estimate.read_response(&content_type, &payload);
+        state.settle_budget(key, reservation, usage.cost_usd);
         let tier_name = format_tier(effective_tier);
         record_usage(
             &state,
@@ -1854,8 +1871,7 @@ async fn completions(
             &route.model,
             &requested_model,
             &tier_name,
-            prompt_tokens,
-            completion_tokens,
+            usage,
             started.elapsed(),
             false,
             status.as_u16(),
@@ -2028,16 +2044,15 @@ async fn completions(
                 }
                 StreamEnd::ClientDropped => {}
             }
-            let usage = response_usage(&content_type, body, estimate);
-            state.settle_budget(authenticated_key.as_ref(), reservation, token_total(usage));
+            let usage = estimate.read_response(&content_type, body);
+            state.settle_budget(authenticated_key.as_ref(), reservation, usage.cost_usd);
             record_usage(
                 &state,
                 authenticated_key.as_ref(),
                 &model,
                 &requested_model,
                 &format_tier(effective_tier),
-                usage.0,
-                usage.1,
+                usage,
                 started.elapsed(),
                 false,
                 status.as_u16(),
@@ -2075,8 +2090,7 @@ async fn completions(
             &selected_route.model,
             &requested_model,
             &format_tier(effective_tier),
-            0,
-            0,
+            accounting::Usage::default(),
             started.elapsed(),
             false,
             status.as_u16(),
@@ -2209,9 +2223,8 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Attribute one settled request to its key in the usage ledger. Cost uses
-/// the same blended `price_per_1k_usd` the budget enforcer applies. Anonymous
-/// setup requests are not recorded; the admin key has a synthetic key id.
+/// Attribute one request's reconciled usage and cost to its key. The admin
+/// key has a synthetic key id.
 #[allow(clippy::too_many_arguments)]
 fn record_usage(
     state: &AppState,
@@ -2219,18 +2232,13 @@ fn record_usage(
     model: &str,
     requested_model: &str,
     tier: &str,
-    prompt_tokens: u64,
-    completion_tokens: u64,
+    usage: accounting::Usage,
     latency: Duration,
     cached: bool,
     status: u16,
     request_id: &str,
 ) {
     let Some(key) = key else { return };
-    let total_tokens = token_total((prompt_tokens, completion_tokens));
-    let cost_usd = price_per_1k(state)
-        .map(|price| total_tokens / 1000.0 * price)
-        .unwrap_or(0.0);
     state.usage.record(&usage::UsageRecord {
         ts: unix_now(),
         key_id: key.id.clone(),
@@ -2238,45 +2246,14 @@ fn record_usage(
         model: model.to_string(),
         requested_model: requested_model.to_string(),
         tier: tier.to_string(),
-        prompt_tokens,
-        completion_tokens,
-        cost_usd,
+        prompt_tokens: usage.tokens.0,
+        completion_tokens: usage.tokens.1,
+        cost_usd: usage.cost_usd,
         latency_ms: latency.as_millis() as u64,
         cached,
         status,
         request_id: request_id.to_string(),
     });
-}
-
-fn usage_from_json(payload: &[u8], estimate: (u64, u64)) -> (u64, u64) {
-    serde_json::from_slice(payload)
-        .ok()
-        .and_then(|body| usage_fields(&body, estimate))
-        .unwrap_or(estimate)
-}
-
-fn usage_fields(body: &Value, estimate: (u64, u64)) -> Option<(u64, u64)> {
-    let usage = body.get("usage")?;
-    let prompt = usage.get("prompt_tokens").and_then(Value::as_u64);
-    let completion = usage.get("completion_tokens").and_then(Value::as_u64);
-    (prompt.is_some() || completion.is_some()).then(|| {
-        (
-            prompt.unwrap_or(estimate.0),
-            completion.unwrap_or(estimate.1),
-        )
-    })
-}
-
-fn response_usage(content_type: &str, body: &[u8], estimate: (u64, u64)) -> (u64, u64) {
-    if miser_dlp::stream::is_sse_content_type(content_type) {
-        usage_from_sse(body, estimate).unwrap_or(estimate)
-    } else {
-        usage_from_json(body, estimate)
-    }
-}
-
-fn token_total((prompt, completion): (u64, u64)) -> f64 {
-    prompt as f64 + completion as f64
 }
 
 /// Apply the route and estimate input plus capped generation for the attempt.
@@ -2327,46 +2304,6 @@ fn apply_route(
 struct BudgetReservation {
     window: u32,
     amount: f64,
-    price: f64,
-}
-
-/// Per-1k price, or `None` when the operator set none.
-///
-/// With no price configured the budget is unenforceable and `cost_usd` is
-/// reported as 0.00, which is LLD section 2's documented behaviour.
-fn price_per_1k(state: &AppState) -> Option<f64> {
-    state
-        .config
-        .extra
-        .get("price_per_1k_usd")
-        .and_then(Value::as_f64)
-}
-
-/// Pull the provider's real token counts out of a relayed SSE body.
-///
-/// The provider typically emits `usage` near the end of the SSE stream.
-/// A partial report is filled from the estimate; no report (for instance
-/// after an early disconnect) leaves the entire estimate in place.
-fn usage_from_sse(body: &[u8], estimate: (u64, u64)) -> Option<(u64, u64)> {
-    let text = String::from_utf8_lossy(body);
-    // Scan backwards: the usage frame is the last JSON frame before `[DONE]`,
-    // and a long generation can put megabytes of content ahead of it.
-    for line in text.lines().rev() {
-        let Some(payload) = line.trim().strip_prefix("data:") else {
-            continue;
-        };
-        let payload = payload.trim();
-        if payload.is_empty() || payload == "[DONE]" {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(payload) else {
-            continue;
-        };
-        if let Some(usage) = usage_fields(&value, estimate) {
-            return Some(usage);
-        }
-    }
-    None
 }
 
 /// Relays an upstream success and settles accounting exactly once, including
@@ -3166,17 +3103,7 @@ async fn create_key(
     let expires_at = patch_field::<u64>(&body, "expires_at")
         .map_err(|message| auth::json_error(&message, StatusCode::BAD_REQUEST))?
         .flatten();
-    for (field, value) in [
-        ("monthly_budget_usd", monthly_budget_usd),
-        ("rate_limit_rpm", rate_limit_rpm.map(f64::from)),
-    ] {
-        if value.is_some_and(|v| !v.is_finite() || v < 0.0) {
-            return Err(auth::json_error(
-                &format!("{field} must be a finite, non-negative number"),
-                StatusCode::BAD_REQUEST,
-            ));
-        }
-    }
+    validate_budget(&state.config, monthly_budget_usd)?;
     let owner = match patch_field::<String>(&body, "owner")
         .map_err(|message| auth::json_error(&message, StatusCode::BAD_REQUEST))?
     {
@@ -3319,6 +3246,27 @@ where
     }
 }
 
+fn validate_budget(
+    config: &GatewayConfig,
+    cap: Option<f64>,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if let Some(cap) = cap {
+        if !cap.is_finite() || cap < 0.0 {
+            return Err(auth::json_error(
+                "monthly_budget_usd must be finite and non-negative",
+                StatusCode::BAD_REQUEST,
+            ));
+        }
+        if !accounting::has_prices(config) {
+            return Err(auth::json_error(
+                "monthly_budget_usd requires model_prices or price_per_1k_usd",
+                StatusCode::BAD_REQUEST,
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn update_key(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -3333,6 +3281,7 @@ async fn update_key(
         .map_err(|message| auth::json_error(&message, StatusCode::BAD_REQUEST))?;
     let monthly_budget_usd = patch_field::<f64>(&body, "monthly_budget_usd")
         .map_err(|message| auth::json_error(&message, StatusCode::BAD_REQUEST))?;
+    validate_budget(&state.config, monthly_budget_usd.flatten())?;
     // `client` is a label rather than a control, and the store has no notion
     // of clearing it, so an explicit null resets it to the "-" placeholder via
     // `normalize_client` instead of erroring.
@@ -4746,13 +4695,19 @@ mod integration_tests {
     /// stay correct).
     #[tokio::test]
     async fn escalated_request_charges_and_records_both_upstream_calls() {
-        let upstream =
-            spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
+        let mock = json!({
+            "choices": [{"message":{"content":"mock reply"}}],
+            "usage":{"prompt_tokens":3,"completion_tokens":5,"cost":0.000025}
+        });
+        let upstream = spawn_mock_upstream(
+            Duration::ZERO,
+            StatusCode::OK,
+            "application/json",
+            Some(mock.to_string()),
+        )
+        .await;
         let mut state = test_state_with_upstream("", upstream.base_url.clone());
-        state
-            .config
-            .extra
-            .insert("price_per_1k_usd".into(), json!(0.001));
+        state.config.price_per_1k_usd = Some(0.001);
         // Force the gate to reject and escalate. No judge is configured, so
         // `deterministic_quality` decides: the mock's "mock reply" scores
         // 0.65, which is below this threshold.
@@ -4808,12 +4763,11 @@ mod integration_tests {
             "the discarded first call's completion tokens must still be billed"
         );
 
-        // Reported usage settles both reservations. The recorded spend should
-        // exceed the price of one call, but not retain either token estimate.
-        assert!(quotas.check_budget(&key_id, 0.000020));
+        assert_eq!(summary.cost_usd, 0.00005);
+        assert!(quotas.check_budget(&key_id, 0.00006));
         assert!(
-            !quotas.check_budget(&key_id, 0.000012),
-            "the escalated call was not charged to the budget"
+            !quotas.check_budget(&key_id, 0.000047),
+            "both calls must settle at the provider-reported cost"
         );
     }
 
@@ -4884,7 +4838,7 @@ mod integration_tests {
         let state = test_state_with("", upstream.base_url.clone(), |config| {
             config.provider.allowed_client_extensions =
                 vec![miser_types::ClientRequestExtension::N];
-            config.extra.insert("price_per_1k_usd".into(), json!(0.001));
+            config.price_per_1k_usd = Some(0.001);
         });
         let key = state
             .auth
@@ -4973,7 +4927,7 @@ mod integration_tests {
             Some("data: {\"usage\":{\"prompt_tokens\":60,\"completion_tokens\":1},\"choices\":[]}\n\ndata: [DONE]\n\n".into()),
         ).await;
         let state = test_state_with("", upstream.base_url.clone(), |config| {
-            config.extra.insert("price_per_1k_usd".into(), json!(0.001));
+            config.price_per_1k_usd = Some(0.001);
         });
         let key = state
             .auth
@@ -5031,9 +4985,86 @@ mod integration_tests {
         assert!(usage.cost_usd <= cap, "settled spend exceeded the cap");
     }
 
+    #[tokio::test]
+    async fn provider_cost_settles_budgets_and_ledger_on_json_and_sse() {
+        let cap = 0.00020;
+        let provider_cost = 0.00018;
+        for (stream, mime) in [(false, "application/json"), (true, "text/event-stream")] {
+            let reported = json!({"usage":{"prompt_tokens":20,"completion_tokens":2,"cost":provider_cost},
+                "choices":[{"message":{"content":"hello"}}]});
+            let wire_body = if stream {
+                format!("data: {reported}\n\ndata: [DONE]\n\n")
+            } else {
+                reported.to_string()
+            };
+            let upstream =
+                spawn_mock_upstream(Duration::ZERO, StatusCode::OK, mime, Some(wire_body)).await;
+            let state = test_state_with("", upstream.base_url.clone(), |config| {
+                config.cache.enabled = false;
+                config.price_per_1k_usd = Some(0.1);
+                config.model_prices.insert(
+                    "test/trivial".into(),
+                    miser_types::ModelPrice {
+                        input_usd_per_million: 1.0,
+                        output_usd_per_million: 10.0,
+                    },
+                );
+            });
+            let key = state
+                .auth
+                .create_key_with_quotas("metered", "-", vec![], None, Some(cap), None)
+                .unwrap();
+            let ledger = Arc::clone(&state.usage);
+            let app = build_router(state);
+            let mut payload = user_prompt("hi");
+            payload["stream"] = json!(stream);
+            payload["max_tokens"] = json!(4);
+            for expected in [StatusCode::OK, StatusCode::PAYMENT_REQUIRED] {
+                let (status, body) = send(
+                    app.clone(),
+                    "POST",
+                    "/v1/chat/completions",
+                    Some(&key),
+                    Some(payload.clone()),
+                )
+                .await;
+                assert_eq!(status, expected, "{body}");
+            }
+            assert_eq!(upstream.requests().await.len(), 1);
+            let usage = ledger.summarize(None, None, None);
+            assert_eq!((usage.prompt_tokens, usage.completion_tokens), (20, 2));
+            assert_eq!(usage.cost_usd, provider_cost);
+        }
+    }
+
+    #[test]
+    fn usage_without_valid_provider_cost_uses_directional_rates_and_honors_reported_zero() {
+        let mut state = test_state("");
+        state.config.model_prices.insert(
+            "test/trivial".into(),
+            miser_types::ModelPrice {
+                input_usd_per_million: 2.0,
+                output_usd_per_million: 9.0,
+            },
+        );
+        let estimate = accounting::Estimate::for_model(&state.config, "test/trivial", (100, 20));
+        for (input, expected) in [
+            (
+                r#"{"usage":{"prompt_tokens":30,"completion_tokens":5}}"#,
+                0.000_105,
+            ),
+            (r#"{"usage":{"completion_tokens":5,"cost":-1}}"#, 0.000_245),
+            (r#"{"usage":{"cost":0.0}}"#, 0.0),
+        ] {
+            let usage = estimate.read_json(input.as_bytes());
+            assert!((usage.cost_usd - expected).abs() < 1e-12, "{input}");
+        }
+    }
+
     #[test]
     fn partial_provider_usage_keeps_only_the_missing_side_estimated() {
-        let estimate = (80, 32);
+        let state = test_state("");
+        let estimate = accounting::Estimate::for_model(&state.config, "test/trivial", (80, 32));
         for (report, expected) in [
             (r#"{"usage":{"completion_tokens":7}}"#, (80, 7)),
             (
@@ -5045,13 +5076,12 @@ mod integration_tests {
                 (6, 0),
             ),
         ] {
-            assert_eq!(
-                response_usage("application/json", report.as_bytes(), estimate),
-                expected
-            );
+            assert_eq!(estimate.read_json(report.as_bytes()).tokens, expected);
             let sse = format!("data: {report}\r\n\r\ndata: [DONE]\r\n\r\n");
             assert_eq!(
-                response_usage("text/event-stream", sse.as_bytes(), estimate),
+                estimate
+                    .read_response("text/event-stream", sse.as_bytes())
+                    .tokens,
                 expected
             );
         }
@@ -5079,10 +5109,7 @@ mod integration_tests {
         )
         .await;
         let mut state = test_state_with_upstream("", upstream.base_url.clone());
-        state
-            .config
-            .extra
-            .insert("price_per_1k_usd".into(), json!(0.001));
+        state.config.price_per_1k_usd = Some(0.001);
         let raw = state
             .auth
             .create_key_with_quotas("streaming", "-", vec![], None, Some(0.0001), None)
@@ -5135,10 +5162,7 @@ mod integration_tests {
         )
         .await;
         let mut state = test_state_with_upstream("", upstream.base_url.clone());
-        state
-            .config
-            .extra
-            .insert("price_per_1k_usd".into(), json!(0.001));
+        state.config.price_per_1k_usd = Some(0.001);
         let raw = state
             .auth
             .create_key_with_quotas("stream-usage", "-", vec![], None, Some(10.0), None)
@@ -5198,10 +5222,7 @@ mod integration_tests {
         let mut state = test_state_with_upstream("", upstream.base_url.clone());
         // 105 real tokens cost $0.000105. Each reservation is slightly higher
         // than the actual charge, so five requests fit only after reconciliation.
-        state
-            .config
-            .extra
-            .insert("price_per_1k_usd".into(), json!(0.001));
+        state.config.price_per_1k_usd = Some(0.001);
         let raw = state
             .auth
             .create_key_with_quotas("reconcile", "-", vec![], None, Some(0.00054), None)
@@ -5264,7 +5285,7 @@ mod integration_tests {
         )
         .await;
         let state = test_state_with("", upstream.base_url.clone(), |config| {
-            config.extra.insert("price_per_1k_usd".into(), json!(0.001));
+            config.price_per_1k_usd = Some(0.001);
             for route in config.tiers.values_mut() {
                 route.max_tokens = Some(256);
             }
@@ -5745,6 +5766,66 @@ mod integration_tests {
         }
     }
 
+    #[tokio::test]
+    async fn budgets_are_never_silently_unpriced_on_keys_or_requests() {
+        let upstream =
+            spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
+        let state = test_state_with_upstream("secret-admin", upstream.base_url.clone());
+        let (id, existing) = state
+            .auth
+            .create_key_full("legacy", "-", vec![], None, Some(1.0), None)
+            .unwrap();
+        let app = build_router(state);
+        let path = format!("/admin/keys/{id}");
+        for (method, route) in [("POST", "/admin/keys"), ("PATCH", path.as_str())] {
+            let (status, body) = send(
+                app.clone(),
+                method,
+                route,
+                Some("secret-admin"),
+                Some(json!({"monthly_budget_usd":2.0})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("requires model_prices or price_per_1k_usd")
+            );
+        }
+        let payload = user_prompt("hi");
+        let (status, body) = send(
+            app.clone(),
+            "POST",
+            "/v1/chat/completions",
+            Some(&existing),
+            Some(payload.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], "budget_pricing_unavailable");
+        assert!(upstream.requests().await.is_empty());
+        let (status, _) = send(
+            app.clone(),
+            "PATCH",
+            &path,
+            Some("secret-admin"),
+            Some(json!({"monthly_budget_usd":null})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = send(
+            app,
+            "POST",
+            "/v1/chat/completions",
+            Some(&existing),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
     /// The positive control: a well-formed body still creates a key that keeps
     /// every quota it asked for, so the stricter parsing did not start
     /// rejecting legitimate callers.
@@ -5752,7 +5833,9 @@ mod integration_tests {
     async fn create_key_keeps_well_formed_quota_fields() {
         let upstream =
             spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
-        let state = test_state_with_upstream("secret-admin", upstream.base_url.clone());
+        let state = test_state_with("secret-admin", upstream.base_url.clone(), |config| {
+            config.price_per_1k_usd = Some(0.001);
+        });
         let app = build_router(state.clone());
 
         let (status, _, raw) = send_raw(
@@ -6080,10 +6163,7 @@ mod integration_tests {
         let upstream =
             spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
         let mut state = test_state_with_upstream("secret-admin", upstream.base_url.clone());
-        state
-            .config
-            .extra
-            .insert("price_per_1k_usd".into(), json!(0.001));
+        state.config.price_per_1k_usd = Some(0.001);
         let cap = 0.000020;
         let (id, raw) = state
             .auth
@@ -6148,10 +6228,7 @@ mod integration_tests {
         let upstream =
             spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
         let mut state = test_state_with_upstream("secret-admin", upstream.base_url.clone());
-        state
-            .config
-            .extra
-            .insert("price_per_1k_usd".into(), json!(0.001));
+        state.config.price_per_1k_usd = Some(0.001);
         let usage = Arc::clone(&state.usage);
         let app = build_router(state);
 
@@ -6282,10 +6359,7 @@ mod integration_tests {
     async fn a_rejected_upstream_call_is_not_charged() {
         let upstream = spawn_mock_upstream_failing_after(0, "application/json", None).await;
         let mut state = test_state_with_upstream("", upstream.base_url.clone());
-        state
-            .config
-            .extra
-            .insert("price_per_1k_usd".into(), json!(0.001));
+        state.config.price_per_1k_usd = Some(0.001);
         let (_id, raw) = state
             .auth
             .create_key_full("rejected", "-", vec![], None, Some(0.0001), None)
@@ -6717,10 +6791,7 @@ mod integration_tests {
         // Force a second upstream attempt so this exercises projected spend,
         // not the zero-cost cache-hit path.
         state.config.cache.enabled = false;
-        state
-            .config
-            .extra
-            .insert("price_per_1k_usd".into(), json!(0.001));
+        state.config.price_per_1k_usd = Some(0.001);
         let raw = state
             .auth
             .create_key_with_quotas("budgeted", "-", vec![], None, Some(0.000020), None)
@@ -8180,7 +8251,7 @@ mod integration_tests {
             let upstream =
                 spawn_mock_upstream(Duration::ZERO, StatusCode::OK, kind, Some(payload)).await;
             let state = test_state_with("admin-secret", upstream.base_url.clone(), |config| {
-                config.extra.insert("price_per_1k_usd".into(), json!(0.001));
+                config.price_per_1k_usd = Some(0.001);
                 config.dlp = dlp_config(
                     "enforce",
                     "output",

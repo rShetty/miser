@@ -28,7 +28,7 @@ status is called out where the implementation does not meet the target.
 | D2 | **The budget window is the UTC calendar month.** Field name, the `402 monthly budget exhausted` response, and the docs all say calendar month. | P2 |
 | D3 | **The semantic cache defaults to off.** When enabled it is partitioned by tenant and compatible request context, and gated on the tier allowlist. | P9, P12 |
 | D4 | **Price bands are ordered by tier strength.** A `hard_max` band is added so the ladder is trivial ≤ simple ≤ standard ≤ hard ≤ reasoning, replacing the arrangement where the Reasoning band sat *below* Hard. | P4 |
-| D5 | **Target:** remove unused pricing configuration. Do not rely on `max_cost_per_1m` for enforcement; see the runbook for the supported blended-rate cap. | P5 |
+| D5 | **Target:** remove unused pricing configuration. Do not rely on `max_cost_per_1m` for enforcement; see the runbook for model prices and budget admission. | P5 |
 | D6 | **Target, not implemented:** verify model capabilities per request and fail closed if none qualify. Current policy raises tiers but does not verify model-level vision or JSON support. | P6 |
 | D7 | **The cap is not a hard billing ceiling.** Attempts reserve an estimate before dispatch and reconcile reported usage when available; admitted calls can exceed the estimate. | P3, P10 |
 
@@ -43,10 +43,10 @@ status is called out where the implementation does not meet the target.
               = Σ  r ∈ ledger(key) ∧ window(r.ts) = window(t_boot) :  r.budget_charged_usd
 ```
 
-Reconstruction uses `budget_charged_usd`, **not** the ledger's `cost_usd` field.
-The two differ by design: `cost_usd` is the provider's real usage for reporting,
-while the budget is charged an estimate and then reconciled. Reconstructing from
-`cost_usd` would silently under- or over-count the cap.
+Reconstruction needs a durable `budget_charged_usd` record. The reporting
+ledger's `cost_usd` reflects reconciled calls, but it does not persist every
+reservation, including estimates left charged after an accepted response
+cannot be read. Summing the current reporting ledger is not crash recovery.
 
 *Check:* none; this is a target for future quota persistence.
 
@@ -364,8 +364,9 @@ Stated so no reader over-reads the claim.
   behaviour. `tests/jev_contract.rs::live_jev_contract` is `#[ignore]`d and needs
   `JEV_API_KEY`. The cascade's question — the only model-authored prompt in the
   codebase, and the one that escalates traffic — has no live validation at all.
-- **Cost figures themselves.** `price_per_1k_usd` is operator-supplied. The
-  arithmetic is verified; the number is not.
+- **Cost figures themselves.** `model_prices` and the optional blended
+  `price_per_1k_usd` are estimates. Provider-reported `usage.cost` takes
+  precedence at settlement; the provider's bill is not proven here.
 
 ## 8. Check-to-property map
 

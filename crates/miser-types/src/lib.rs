@@ -988,6 +988,13 @@ pub struct ProviderPreferences {
     pub extra: ExtraFields,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPrice {
+    pub input_usd_per_million: f64,
+    pub output_usd_per_million: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GatewayConfig {
     #[serde(default = "default_host")]
@@ -999,6 +1006,10 @@ pub struct GatewayConfig {
     pub classifier: ClassifierConfig,
     pub tiers: BTreeMap<ComplexityTier, TierModelRouteConfig>,
     pub provider: ProviderConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_per_1k_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_prices: BTreeMap<String, ModelPrice>,
     /// Catalog routing configuration. Absent from a TOML file means
     /// `mode = "fixed"` (the pre-catalog tier→model mapping).
     #[serde(default)]
