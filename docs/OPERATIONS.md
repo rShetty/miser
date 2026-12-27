@@ -21,10 +21,13 @@ Miser's default classifier is Jev, TypeSafe's System One evaluation model, reach
 
 ## Metrics
 
-The gateway exposes Prometheus metrics at `/metrics` (text exposition format, no authentication — keep the port private or scrape through an authenticated reverse proxy):
+`/metrics` requires a bearer credential. Set `MISER_METRICS_KEY` to a unique
+secret of at least 32 bytes and restart the gateway. This key cannot access
+other routes; prefer it over the admin key, which also permits scraping.
+Keep the scrape path private at the reverse proxy.
 
 ```bash
-curl -fsS http://127.0.0.1:8787/metrics
+curl -fsS -H "Authorization: Bearer $MISER_METRICS_KEY" http://127.0.0.1:8787/metrics
 ```
 
 | Metric | Labels | Meaning |
@@ -42,9 +45,15 @@ Scrape example for Prometheus:
 ```yaml
 scrape_configs:
   - job_name: miser
+    authorization:
+      credentials_file: /etc/prometheus/miser-scrape-key
     static_configs:
       - targets: ["127.0.0.1:8787"]
 ```
+
+Store only the scrape key in `credentials_file`, readable by the Prometheus
+service account and not by other users. `/health/live` and `/health/ready`
+remain unauthenticated for probes.
 
 Alert suggestions: sustained `rate(miser_upstream_errors_total[5m]) > 0`, 5xx share of `miser_requests_total` above 1%, and p99 `miser_request_duration_seconds` above the request timeout.
 

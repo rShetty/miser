@@ -1050,7 +1050,7 @@ findings. In a quiet test window, compare the counters before and after each
 probe on the receiving gateway:
 
 ```sh
-curl -fsS http://127.0.0.1:8787/metrics |
+curl -fsS -H "Authorization: Bearer $MISER_METRICS_KEY" http://127.0.0.1:8787/metrics |
   grep -E '^miser_dlp_(nlp_batches|shadow_findings|blocked_labeled)_total\{'
 ```
 

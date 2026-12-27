@@ -11,6 +11,7 @@ mod metrics;
 mod properties;
 #[cfg(test)]
 mod properties_support;
+mod request_auth;
 mod request_controls;
 mod semantic_cache;
 mod session;
@@ -18,12 +19,12 @@ mod usage;
 mod validate;
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     error_handling::HandleErrorLayer,
     extract::{Path, State},
     http::{HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::{delete, get, patch, post},
+    routing::{get, post},
 };
 use clap::Parser;
 use dlp::{DlpChangeError, DlpEventContext, DlpRuntime};
@@ -40,7 +41,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
-use tower::{ServiceBuilder, limit::ConcurrencyLimitLayer, timeout::TimeoutLayer};
+use tower::{ServiceBuilder, limit::GlobalConcurrencyLimitLayer, timeout::TimeoutLayer};
 use tower_http::{catch_panic::CatchPanicLayer, trace::TraceLayer};
 use uuid::Uuid;
 use validate::validate_config;
@@ -85,6 +86,8 @@ struct AppState {
     cache: Arc<cache::ResponseCache>,
     session: Arc<session::SessionTracker>,
     auth: Arc<auth::AuthManager>,
+    auth_attempts: Arc<request_auth::AttemptLimit>,
+    metrics_key: Option<String>,
     quotas: Arc<auth::QuotaEnforcer>,
     usage: Arc<usage::UsageLedger>,
     metrics: Arc<metrics::Metrics>,
@@ -175,6 +178,23 @@ async fn main() -> anyhow::Result<()> {
     });
     if admin_key.trim().is_empty() {
         admin_key.clear();
+    } else if admin_key.trim().len() < request_auth::MIN_OPERATOR_KEY_BYTES {
+        anyhow::bail!(
+            "the configured gateway admin key must be at least {} bytes",
+            request_auth::MIN_OPERATOR_KEY_BYTES
+        );
+    }
+    let metrics_key = std::env::var("MISER_METRICS_KEY")
+        .ok()
+        .filter(|key| !key.trim().is_empty());
+    if metrics_key
+        .as_ref()
+        .is_some_and(|key| key.trim().len() < request_auth::MIN_OPERATOR_KEY_BYTES)
+    {
+        anyhow::bail!(
+            "MISER_METRICS_KEY must be at least {} bytes",
+            request_auth::MIN_OPERATOR_KEY_BYTES
+        );
     }
     let auth_path =
         std::env::var("MISER_KEYS_FILE").unwrap_or_else(|_| "/etc/miser/keys.json".to_string());
@@ -252,6 +272,8 @@ async fn main() -> anyhow::Result<()> {
             config.session.ttl_seconds,
         )),
         auth: Arc::new(auth),
+        auth_attempts: Default::default(),
+        metrics_key,
         quotas: Arc::new(auth::QuotaEnforcer::new()),
         usage: Arc::new(usage::UsageLedger::new(std::path::PathBuf::from(
             std::env::var("MISER_USAGE_FILE")
@@ -293,9 +315,12 @@ async fn main() -> anyhow::Result<()> {
     let listener = TcpListener::bind(&address).await?;
     let bound_address = listener.local_addr()?;
     tracing::info!(address = %bound_address, "miser gateway listening");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     tracing::info!("miser gateway shutdown complete");
     Ok(())
 }
@@ -632,7 +657,7 @@ impl AppState {
     /// fingerprint.
     fn admin_actor(&self, headers: &axum::http::HeaderMap) -> String {
         if let Some(bearer) = auth::extract_bearer(headers) {
-            if let Ok(key) = self.auth.validate(&bearer) {
+            if let Ok(key) = self.auth.validate(bearer) {
                 return format!("key:{}", key.id);
             }
             if auth::admin_auth(headers, &self.admin_key) && !self.admin_key.is_empty() {
@@ -972,7 +997,29 @@ fn build_router(state: AppState) -> Router {
         .unwrap_or(DEFAULT_CONCURRENCY_LIMIT as u64) as usize;
     let request_timeout = request_timeout(&state.config);
     let state = Arc::new(state);
-    let dlp_admin = Router::new()
+    use request_auth::Access;
+    let concurrency = GlobalConcurrencyLimitLayer::new(concurrency_limit);
+    let protect = |routes: Router<Arc<AppState>>, access| {
+        routes
+            .route_layer(concurrency.clone())
+            .route_layer(axum::middleware::from_fn_with_state(
+                (Arc::clone(&state), access),
+                request_auth::require,
+            ))
+    };
+    let admin = Router::new()
+        .route("/admin/keys", post(create_key).get(list_keys))
+        .route(
+            "/admin/keys/{id}",
+            get(get_key).patch(update_key).delete(delete_key),
+        )
+        .route("/admin/audit/verify", get(verify_audit))
+        .route("/admin/keys/{id}/rotate", post(rotate_key))
+        .route("/admin/usage/summary", get(usage_summary))
+        .route("/admin/usage/keys/{id}", get(usage_key_detail))
+        .route("/admin/usage/clients", get(usage_clients))
+        .route("/admin/catalog", get(catalog_status))
+        .route("/admin/catalog/refresh", post(refresh_catalog))
         .route("/admin/dlp", get(get_dlp).put(replace_dlp).patch(patch_dlp))
         .route(
             "/admin/dlp/policies/{name}",
@@ -983,52 +1030,35 @@ fn build_router(state: AppState) -> Router {
         .route("/admin/dlp/reload", post(reload_dlp))
         .route("/admin/dlp/rollback", post(rollback_dlp))
         .route("/admin/dlp/versions", get(list_dlp_versions))
-        .route("/admin/dlp/simulate", post(simulate_dlp))
-        .route_layer(axum::middleware::from_fn_with_state(
-            Arc::clone(&state),
-            require_dlp_admin,
-        ));
+        .route("/admin/dlp/simulate", post(simulate_dlp));
     let dlp_proposals = Router::new()
         .route("/admin/dlp/proposals", post(propose_dlp))
-        .route("/admin/dlp/proposals/rollback", post(propose_dlp_rollback))
-        .route_layer(axum::middleware::from_fn_with_state(
-            Arc::clone(&state),
-            require_dlp_proposer,
-        ));
+        .route("/admin/dlp/proposals/rollback", post(propose_dlp_rollback));
     let dlp_approvals = Router::new()
         .route("/admin/dlp/proposals/{id}", get(preview_dlp_proposal))
-        .route("/admin/dlp/proposals/{id}/approve", post(approve_dlp))
-        .route_layer(axum::middleware::from_fn_with_state(
-            Arc::clone(&state),
-            require_dlp_approver,
-        ));
+        .route("/admin/dlp/proposals/{id}/approve", post(approve_dlp));
     Router::new()
         .route("/health/live", get(live))
         .route("/health/ready", get(ready))
-        .route("/metrics", get(metrics_endpoint))
-        .route("/v1/models", get(models))
-        .route("/v1/chat/completions", post(completions))
-        .route("/admin/keys", post(create_key))
-        .route("/admin/keys", get(list_keys))
-        .route("/admin/keys/{id}", get(get_key))
-        .route("/admin/keys/{id}", patch(update_key))
-        .route("/admin/audit/verify", get(verify_audit))
-        .route("/admin/keys/{id}", delete(delete_key))
-        .route("/admin/keys/{id}/rotate", post(rotate_key))
-        .route("/admin/usage/summary", get(usage_summary))
-        .route("/admin/usage/keys/{id}", get(usage_key_detail))
-        .route("/admin/usage/clients", get(usage_clients))
-        .route("/admin/catalog", get(catalog_status))
-        .route("/admin/catalog/refresh", post(refresh_catalog))
-        .merge(dlp_admin)
-        .merge(dlp_proposals)
-        .merge(dlp_approvals)
+        .merge(protect(
+            Router::new().route("/metrics", get(metrics_endpoint)),
+            Access::Metrics,
+        ))
+        .merge(protect(
+            Router::new().route("/v1/models", get(models)),
+            Access::Models,
+        ))
+        .merge(protect(
+            Router::new().route("/v1/chat/completions", post(completions)),
+            Access::Completion,
+        ))
+        .merge(protect(admin, Access::Admin))
+        .merge(protect(dlp_proposals, Access::DlpProposer))
+        .merge(protect(dlp_approvals, Access::DlpApprover))
         .with_state(state)
         .layer(CatchPanicLayer::new())
         .layer(TraceLayer::new_for_http())
-        .layer(ConcurrencyLimitLayer::new(concurrency_limit))
-        // The timeout sits outside the concurrency limit, so the deadline
-        // covers both waiting for a permit and handling the request.
+        // Include authentication, waiting for a permit, and handling.
         .layer(
             ServiceBuilder::new()
                 .layer(HandleErrorLayer::new(|error: axum::BoxError| async {
@@ -1083,76 +1113,15 @@ async fn metrics_endpoint(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
-/// Wraps the completions handler so every outcome — success or typed
-/// error — is counted by route/status and observed in the latency
-/// histogram.
 async fn completions(
     State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
-    request: Json<ChatCompletionRequest>,
-) -> Result<Response, (StatusCode, Json<Value>)> {
-    let start = Instant::now();
-    let result = completions_inner(State(state.clone()), headers, request).await;
-    let status = match &result {
-        Ok(response) => response.status(),
-        Err((status, _)) => *status,
-    };
-    state
-        .metrics
-        .requests_total
-        .with_label_values(&[metrics::COMPLETIONS_ROUTE, &status.as_u16().to_string()])
-        .inc();
-    state
-        .metrics
-        .request_duration_seconds
-        .with_label_values(&[metrics::COMPLETIONS_ROUTE])
-        .observe(start.elapsed().as_secs_f64());
-    result
-}
-
-async fn completions_inner(
-    State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
+    Extension(identity): Extension<request_auth::CompletionIdentity>,
     Json(mut request): Json<ChatCompletionRequest>,
 ) -> Result<Response, (StatusCode, Json<Value>)> {
     let started = Instant::now();
-    let bearer = auth::extract_bearer(&headers).unwrap_or_default();
-    let (authenticated_key, dlp_engine, dlp_generation) = {
-        let _bindings = state.dlp_bindings.read().unwrap_or_else(|e| e.into_inner());
-        let authenticated_key = match state.auth.validate(&bearer) {
-            Ok(api_key) => api_key,
-            Err(auth::AuthError::Inactive) => {
-                return Err(auth::json_error("API key inactive", StatusCode::FORBIDDEN));
-            }
-            Err(auth::AuthError::Expired) => {
-                return Err(auth::json_error("API key expired", StatusCode::FORBIDDEN));
-            }
-            Err(_) if auth::admin_auth(&headers, &state.admin_key) => {
-                // Attribute operator smoke tests to the admin key in usage reports.
-                auth::ApiKey {
-                    id: ADMIN_KEY_ATTRIBUTION_ID.to_owned(),
-                    key_hash: String::new(),
-                    owner: "admin-key".to_owned(),
-                    client: "admin-key".to_owned(),
-                    created_at: unix_now(),
-                    active: true,
-                    allowed_tiers: Vec::new(),
-                    rate_limit_rpm: None,
-                    monthly_budget_usd: None,
-                    expires_at: None,
-                    dlp_policy: None,
-                }
-            }
-            Err(_) => {
-                return Err(auth::json_error(
-                    "invalid API key",
-                    StatusCode::UNAUTHORIZED,
-                ));
-            }
-        };
-        let (engine, generation) = state.dlp.snapshot_with_generation();
-        (Some(authenticated_key), engine, generation)
-    };
+    let authenticated_key = Some(identity.key);
+    let dlp_engine = identity.engine;
+    let dlp_generation = identity.generation;
     if let Some(key) = &authenticated_key {
         if let Some(rpm) = key.rate_limit_rpm {
             if !state.quotas.check_rate_limit(&key.id, rpm) {
@@ -2532,21 +2501,6 @@ fn internal<E: std::fmt::Display>(error: E) -> (StatusCode, Json<Value>) {
     )
 }
 
-async fn require_dlp_admin(
-    State(state): State<Arc<AppState>>,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Result<Response, (StatusCode, Json<Value>)> {
-    if auth::admin_auth(request.headers(), &state.admin_key) {
-        Ok(next.run(request).await)
-    } else {
-        Err(auth::json_error(
-            "admin access required",
-            StatusCode::UNAUTHORIZED,
-        ))
-    }
-}
-
 fn dlp_change_error(error: DlpChangeError) -> (StatusCode, Json<Value>) {
     let (message, status) = match error {
         DlpChangeError::Invalid(message) => (message, StatusCode::BAD_REQUEST),
@@ -2579,35 +2533,7 @@ fn dlp_change_error(error: DlpChangeError) -> (StatusCode, Json<Value>) {
 }
 
 fn dlp_role_bearer(headers: &axum::http::HeaderMap) -> &str {
-    headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|header| header.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .unwrap_or_default()
-}
-
-async fn require_dlp_proposer(
-    State(state): State<Arc<AppState>>,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Result<Response, (StatusCode, Json<Value>)> {
-    state
-        .dlp
-        .authorize_proposer(dlp_role_bearer(request.headers()))
-        .map_err(dlp_change_error)?;
-    Ok(next.run(request).await)
-}
-
-async fn require_dlp_approver(
-    State(state): State<Arc<AppState>>,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Result<Response, (StatusCode, Json<Value>)> {
-    state
-        .dlp
-        .authorize_approver(dlp_role_bearer(request.headers()))
-        .map_err(dlp_change_error)?;
-    Ok(next.run(request).await)
+    auth::extract_bearer(headers).unwrap_or_default()
 }
 
 fn propose_response(
@@ -3199,12 +3125,6 @@ async fn create_key(
     headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if !auth::admin_auth(&headers, &state.admin_key) {
-        return Err(auth::json_error(
-            "admin access required",
-            StatusCode::UNAUTHORIZED,
-        ));
-    }
     // Parsed with `patch_field`, the same helper `update_key` uses, rather
     // than `Value::as_*`. Those return `None` for a wrong-typed value, which
     // for a quota field reads as "no restriction" -- so a client that
@@ -3301,14 +3221,7 @@ async fn create_key(
 
 async fn list_keys(
     State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if !auth::admin_auth(&headers, &state.admin_key) {
-        return Err(auth::json_error(
-            "admin access required",
-            StatusCode::UNAUTHORIZED,
-        ));
-    }
     match state.auth.list_keys() {
         Ok(keys) => {
             // Attach a 30-day usage rollup per key (OpenRouter-style).
@@ -3342,15 +3255,8 @@ async fn list_keys(
 
 async fn get_key(
     State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if !auth::admin_auth(&headers, &state.admin_key) {
-        return Err(auth::json_error(
-            "admin access required",
-            StatusCode::UNAUTHORIZED,
-        ));
-    }
     match state.auth.list_keys() {
         Ok(keys) => {
             if let Some(key) = keys.into_iter().find(|k| k.id == id) {
@@ -3395,16 +3301,9 @@ where
 
 async fn update_key(
     State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if !auth::admin_auth(&headers, &state.admin_key) {
-        return Err(auth::json_error(
-            "admin access required",
-            StatusCode::UNAUTHORIZED,
-        ));
-    }
     // An explicit null clears the allowlist, which the completions path reads
     // as "every tier allowed" -- the same state an empty array denotes.
     let allowed_tiers = patch_field::<Vec<String>>(&body, "allowed_tiers")
@@ -3471,14 +3370,7 @@ async fn update_key(
 /// Verify the admin audit hash chain.
 async fn verify_audit(
     State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if !auth::admin_auth(&headers, &state.admin_key) {
-        return Err(auth::json_error(
-            "admin access required",
-            StatusCode::UNAUTHORIZED,
-        ));
-    }
     match state.audit.verify_chain() {
         Ok(count) => Ok(Json(json!({"valid": true, "entries": count}))),
         Err(e) => Ok(Json(json!({"valid": false, "error": e}))),
@@ -3490,12 +3382,6 @@ async fn delete_key(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if !auth::admin_auth(&headers, &state.admin_key) {
-        return Err(auth::json_error(
-            "admin access required",
-            StatusCode::UNAUTHORIZED,
-        ));
-    }
     match state.auth.delete_key(&id) {
         Ok(_) => {
             // The key is gone, so its rate-limit window and accumulated spend
@@ -3524,12 +3410,6 @@ async fn rotate_key(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if !auth::admin_auth(&headers, &state.admin_key) {
-        return Err(auth::json_error(
-            "admin access required",
-            StatusCode::UNAUTHORIZED,
-        ));
-    }
     match state.auth.rotate_key(&id) {
         Ok(raw_key) => {
             let actor = state.admin_actor(&headers);
@@ -3555,15 +3435,8 @@ async fn rotate_key(
 /// Query: `window=24h|7d|30d|all` (default 30d), optional `client=`.
 async fn usage_summary(
     State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if !auth::admin_auth(&headers, &state.admin_key) {
-        return Err(auth::json_error(
-            "admin access required",
-            StatusCode::UNAUTHORIZED,
-        ));
-    }
     let since = window_since(params.get("window").map(String::as_str));
     // The one endpoint most in need of the blocking hop: with no `key_id`
     // filter it can aggregate the entire never-rotated ledger.
@@ -3577,16 +3450,9 @@ async fn usage_summary(
 /// Per-key usage detail: summary filtered to one key over a window.
 async fn usage_key_detail(
     State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
     Path(id): Path<String>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if !auth::admin_auth(&headers, &state.admin_key) {
-        return Err(auth::json_error(
-            "admin access required",
-            StatusCode::UNAUTHORIZED,
-        ));
-    }
     let known = state
         .auth
         .list_keys()
@@ -3606,15 +3472,8 @@ async fn usage_key_detail(
 /// Per-client attribution rollup — which client/app consumed what.
 async fn usage_clients(
     State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if !auth::admin_auth(&headers, &state.admin_key) {
-        return Err(auth::json_error(
-            "admin access required",
-            StatusCode::UNAUTHORIZED,
-        ));
-    }
     let since = window_since(params.get("window").map(String::as_str));
     let summary = state.usage.summarize_blocking(since, None, None).await;
     let clients: Vec<Value> = summary
@@ -3639,14 +3498,7 @@ async fn usage_clients(
 /// models, failure counters, and the full model→tier split counts.
 async fn catalog_status(
     State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if !auth::admin_auth(&headers, &state.admin_key) {
-        return Err(auth::json_error(
-            "admin access required",
-            StatusCode::UNAUTHORIZED,
-        ));
-    }
     Ok(Json(state.catalog.summary_json()))
 }
 
@@ -3656,12 +3508,6 @@ async fn refresh_catalog(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if !auth::admin_auth(&headers, &state.admin_key) {
-        return Err(auth::json_error(
-            "admin access required",
-            StatusCode::UNAUTHORIZED,
-        ));
-    }
     let actor = state.admin_actor(&headers);
     match state
         .catalog
@@ -3807,6 +3653,8 @@ mod integration_tests {
             cache: Arc::new(cache::ResponseCache::new(100, 60)),
             session: Arc::new(session::SessionTracker::new(100, 60)),
             auth: Arc::new(auth::AuthManager::new(keys_file).expect("fresh test key store loads")),
+            auth_attempts: Default::default(),
+            metrics_key: None,
             quotas: Arc::new(auth::QuotaEnforcer::new()),
             usage: Arc::new(usage::UsageLedger::new(usage_file)),
             metrics,
@@ -3863,10 +3711,16 @@ mod integration_tests {
 
     /// Like [`send`] but returns the raw response for non-JSON
     /// endpoints such as `/metrics`.
-    async fn send_text(app: Router, method: &str, uri: &str) -> (StatusCode, String, String) {
+    async fn send_text(
+        app: Router,
+        method: &str,
+        uri: &str,
+        bearer: &str,
+    ) -> (StatusCode, String, String) {
         let request = axum::http::Request::builder()
             .method(method)
             .uri(uri)
+            .header("Authorization", format!("Bearer {bearer}"))
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(request).await.unwrap();
@@ -4843,7 +4697,9 @@ mod integration_tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 
-        let (_, _, metrics) = send_raw(app, "GET", "/metrics", None, None).await;
+        let (status, _, metrics) =
+            send_raw(app, "GET", "/metrics", Some(TEST_COMPLETION_ADMIN), None).await;
+        assert_eq!(status, StatusCode::OK);
         let metrics = String::from_utf8_lossy(&metrics);
         assert!(
             metrics.contains("miser_tier_floors_total 1"),
@@ -6890,15 +6746,44 @@ mod integration_tests {
         );
     }
 
-    /// The `/v1/models` endpoint relays the upstream model list.
     #[tokio::test]
-    async fn models_endpoint_relays_upstream_catalog() {
-        let upstream =
-            spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
-        let app = build_router(test_state_with_upstream("", upstream.base_url.clone()));
-        let (status, body) = send(app, "GET", "/v1/models", None, None).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["data"][0]["id"], "mock-a", "{body}");
+    async fn models_endpoint_requires_a_client_or_admin_key_before_upstream() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let upstream = Router::new().route(
+            "/models",
+            get({
+                let calls = Arc::clone(&calls);
+                move || {
+                    let calls = Arc::clone(&calls);
+                    async move {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        Json(json!({"data":[{"id":"mock-a"}]}))
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let state = test_state_with_upstream("secret-admin", format!("http://{address}"));
+        let key = state
+            .auth
+            .create_key_with_quotas("discovery", "-", vec![], None, None, None)
+            .unwrap();
+        let app = build_router(state);
+        for bearer in [None, Some("wrong")] {
+            let (status, _) = send(app.clone(), "GET", "/v1/models", bearer, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        for bearer in [&key[..], "secret-admin"] {
+            let (status, body) = send(app.clone(), "GET", "/v1/models", Some(bearer), None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["data"][0]["id"], "mock-a", "{body}");
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        server.abort();
     }
 
     /// Drift guard: the shipped `config/miser.toml` must keep parsing
@@ -6918,15 +6803,19 @@ mod integration_tests {
 
     #[tokio::test]
     async fn metrics_endpoint_renders_and_counters_increment() {
-        let state = test_state("");
-        // Seed one key so the gateway enforces authentication instead of
-        // falling back to open access.
-        state
+        let mut state = test_state("secret-admin");
+        state.metrics_key = Some("separate-scrape-key".into());
+        let key = state
             .auth
-            .create_key_with_quotas("metrics", "-", vec![], None, None, None)
+            .create_key_with_quotas("client", "-", vec![], None, None, None)
             .unwrap();
         let app = build_router(state);
-        let (status, content_type, body) = send_text(app.clone(), "GET", "/metrics").await;
+        for bearer in [None, Some(key.as_str())] {
+            let (status, _) = send(app.clone(), "GET", "/metrics", bearer, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let (status, content_type, body) =
+            send_text(app.clone(), "GET", "/metrics", "separate-scrape-key").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(content_type, "text/plain; version=0.0.4");
         // Scalar families always render; vector families appear once used.
@@ -6948,7 +6837,7 @@ mod integration_tests {
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-        let (status, _, body) = send_text(app, "GET", "/metrics").await;
+        let (status, _, body) = send_text(app, "GET", "/metrics", "secret-admin").await;
         assert_eq!(status, StatusCode::OK);
         assert!(
             body.contains(concat!(
@@ -6961,6 +6850,42 @@ mod integration_tests {
             body.contains("# HELP miser_request_duration_seconds"),
             "{body}"
         );
+    }
+
+    #[tokio::test]
+    async fn admin_failures_throttle_before_body_parsing_without_blocking_other_peers() {
+        use axum::extract::ConnectInfo;
+        use std::net::SocketAddr;
+        let app = build_router(test_state("secret-admin"));
+        let attempt = |peer: SocketAddr, bearer: &str| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/admin/keys")
+                .extension(ConnectInfo(peer))
+                .header("Authorization", format!("Bearer {bearer}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from("{"))
+                .unwrap()
+        };
+        let peer = "192.0.2.1:1000".parse().unwrap();
+        for _ in 0..request_auth::PEER_ATTEMPTS {
+            let response = app.clone().oneshot(attempt(peer, "wrong")).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let same_ip_new_port = "192.0.2.1:2000".parse().unwrap();
+        let limited = app
+            .clone()
+            .oneshot(attempt(same_ip_new_port, "wrong"))
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(limited.headers()["retry-after"], "60");
+        let second_peer = "192.0.2.2:1000".parse().unwrap();
+        let parsed = app
+            .oneshot(attempt(second_peer, "secret-admin"))
+            .await
+            .unwrap();
+        assert_eq!(parsed.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

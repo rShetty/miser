@@ -18,8 +18,33 @@ async fn shipped_config_requires_gateway_credentials_before_binding() {
         {"id":"expired","key_hash":"fixture","owner":"test","client":"test","created_at":0,"active":true,"expires_at":0}
     ]});
     let mut outputs = Vec::new();
-    for keys in [None, Some(json!({"keys":[]})), Some(unavailable_keys)] {
-        let has_store = keys.is_some();
+    for (keys, admin, metrics, expected) in [
+        (None, None, None, "gateway authentication is required"),
+        (
+            Some(json!({"keys":[]})),
+            Some("  "),
+            None,
+            "gateway authentication is required",
+        ),
+        (
+            Some(unavailable_keys),
+            None,
+            None,
+            "gateway authentication is required",
+        ),
+        (
+            None,
+            Some("too-short"),
+            None,
+            "configured gateway admin key must be at least 32 bytes",
+        ),
+        (
+            None,
+            Some("fixture-admin-key-not-a-real-secret"),
+            Some("too-short"),
+            "MISER_METRICS_KEY must be at least 32 bytes",
+        ),
+    ] {
         if let Some(keys) = keys {
             fs::write(&keys_path, keys.to_string()).unwrap();
         }
@@ -32,23 +57,26 @@ async fn shipped_config_requires_gateway_credentials_before_binding() {
             .arg("--config")
             .arg(&config_path)
             .kill_on_drop(true);
-        if has_store {
-            cmd.env("MISER_ADMIN_KEY", "  ");
+        if let Some(admin) = admin {
+            cmd.env("MISER_ADMIN_KEY", admin);
         }
-        outputs.push(tokio::time::timeout(Duration::from_secs(5), cmd.output()).await);
+        if let Some(metrics) = metrics {
+            cmd.env("MISER_METRICS_KEY", metrics);
+        }
+        outputs.push((
+            tokio::time::timeout(Duration::from_secs(5), cmd.output()).await,
+            expected,
+        ));
     }
     fs::remove_dir_all(&dir).unwrap();
 
-    for output in outputs {
+    for (output, expected) in outputs {
         let output = output
             .expect("gateway stayed running without a usable credential")
             .unwrap();
         assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("gateway authentication is required"),
-            "{stderr}"
-        );
+        assert!(stderr.contains(expected), "{stderr}");
         assert!(!String::from_utf8_lossy(&output.stdout).contains("miser gateway listening"));
     }
 }
