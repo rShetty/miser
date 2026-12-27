@@ -108,14 +108,14 @@ impl Metrics {
         let judge_calls_total = IntCounterVec::new(
             Opts::new(
                 "miser_judge_calls_total",
-                "Remote judge calls by purpose and outcome.",
+                "Remote Jev evaluations (classification, verification, quality and equivalence) by purpose and outcome.",
             ),
             &["kind", "outcome"],
         )?;
         let judge_skips_total = IntCounterVec::new(
             Opts::new(
                 "miser_judge_skips_total",
-                "Undispatched judge calls by purpose and reason.",
+                "Skipped Jev evaluations by purpose and reason.",
             ),
             &["kind", "outcome"],
         )?;

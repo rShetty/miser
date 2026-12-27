@@ -52,7 +52,7 @@
 {"detector": "aadhaar_india", "text": "aadhaar 2341 2341 2346", "expected": true}
 {"detector": "aadhaar_india", "text": "Order checked. आधार नंबर: 2341-2341-2346", "expected": true}
 {"detector": "aadhaar_india", "text": "Verification UIDAI no. 234123412346", "expected": true}
-{"detector": "aadhaar_india", "text": "234123412346", "expected": true}
+{"detector": "aadhaar_india", "text": "234123412346", "expected": false}
 {"detector": "aadhaar_india", "text": "aadhaar 2341 2341 2340", "expected": false}
 {"detector": "aadhaar_india", "text": "Aadhaar 9999 9999 9999", "expected": false}
 {"detector": "aadhaar_india", "text": "UTR 770099874600", "expected": false}

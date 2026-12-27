@@ -134,6 +134,9 @@ pub struct ShadowFinding {
 
 pub type Redactor<'a> = dyn FnMut(&str, &str, &str) -> Result<String, DlpError> + 'a;
 
+const DEFAULT_MAX_CONTEXT_BYTES: usize = 64 * 1024;
+const MAX_CONTEXT_BYTES: usize = 1024 * 1024;
+
 /// Per-policy aggregate limits, shared across all fields in an inspection.
 #[derive(Default)]
 struct ScanWork {
@@ -162,8 +165,8 @@ impl ScanWork {
             bytes.saturating_mul(policy.rules.len()),
             64 * 1024 * 1024,
         )?;
-        if policy.has_entities {
-            Self::charge(&mut self.context_bytes, bytes, 64 * 1024)?;
+        if let Some(limit) = policy.context_limit {
+            Self::charge(&mut self.context_bytes, bytes, limit)?;
         }
         Ok(())
     }
@@ -227,16 +230,15 @@ struct CompiledRule {
 }
 
 #[derive(Clone, Copy)]
-enum AadhaarContext {
-    RejectReferences,
-    RequireLabel,
+struct AadhaarContext {
+    threshold: u8,
 }
 
 struct CompiledPolicy {
     direction: DlpDirection,
     destinations: Vec<DlpDestination>,
     rules: Vec<CompiledRule>,
-    has_entities: bool,
+    context_limit: Option<usize>,
     nlp_entities: NlpEntities,
     allowlist: Vec<Regex>,
     /// Single-pass prefilter over every rule regex. Clean fields avoid running
@@ -365,12 +367,18 @@ fn compile_rule(
     }
     let builtin = rule.pattern.is_none();
     let builtin_aadhaar = builtin && name == "aadhaar_india";
-    let aadhaar_context = match validate {
-        Some("aadhaar_context") => Some(AadhaarContext::RequireLabel),
-        Some("verhoeff") => None,
-        _ if builtin_aadhaar => Some(AadhaarContext::RejectReferences),
-        _ => None,
-    };
+    let uses_aadhaar_context =
+        validate == Some("aadhaar_context") || (builtin_aadhaar && validate != Some("verhoeff"));
+    if let Some(threshold) = rule.aadhaar_context_threshold {
+        if !uses_aadhaar_context || !matches!(threshold, 1 | 2) {
+            return Err(format!(
+                "DLP rule '{name}': aadhaar_context_threshold must be 1 or 2 and requires Aadhaar context validation"
+            ));
+        }
+    }
+    let aadhaar_context = uses_aadhaar_context.then_some(AadhaarContext {
+        threshold: rule.aadhaar_context_threshold.unwrap_or(2),
+    });
     Ok(CompiledRule {
         name: name.to_string(),
         qualified: (policy.qualify_redactions == Some(true))
@@ -393,6 +401,7 @@ fn compile_policy(
     name: &str,
     policy: &DlpPolicyConfig,
     route: &DlpRouteConfig,
+    max_context_bytes: usize,
 ) -> Result<CompiledPolicy, String> {
     let mut nlp_entities = NlpEntities::default();
     if policy.nlp_fallback
@@ -460,7 +469,10 @@ fn compile_policy(
     Ok(CompiledPolicy {
         direction: route.direction,
         destinations: route.destinations.clone(),
-        has_entities: rules.iter().any(|rule| rule.contextual),
+        context_limit: rules
+            .iter()
+            .any(|rule| rule.contextual)
+            .then_some(max_context_bytes),
         nlp_entities,
         rules,
         allowlist,
@@ -473,6 +485,14 @@ fn policy_routes(
     policy: &DlpPolicyConfig,
     global: DlpMode,
 ) -> Result<PolicyRoutes, String> {
+    let max_context_bytes = policy
+        .max_context_bytes
+        .unwrap_or(DEFAULT_MAX_CONTEXT_BYTES);
+    if !(1..=MAX_CONTEXT_BYTES).contains(&max_context_bytes) {
+        return Err(format!(
+            "DLP policy '{name}' max_context_bytes must be between 1 and {MAX_CONTEXT_BYTES}"
+        ));
+    }
     let mode = if policy.enabled == Some(false) {
         DlpMode::Off
     } else {
@@ -532,7 +552,7 @@ fn policy_routes(
     }
     let routes: Vec<_> = routes
         .iter()
-        .map(|route| compile_policy(name, policy, route))
+        .map(|route| compile_policy(name, policy, route, max_context_bytes))
         .collect::<Result<_, _>>()?;
     if policy.pdf_ocr && !policy.pdf_attachments {
         return Err(format!(
@@ -716,7 +736,7 @@ impl DlpEngine {
             || !selected.shadows.is_empty()
             || selected.restore.is_some()
             || !route.allowlist.is_empty()
-            || route.has_entities
+            || route.context_limit.is_some()
         {
             return None;
         }
@@ -944,7 +964,7 @@ impl DlpEngine {
         }
         let has_zero_width = text.chars().any(is_zero_width);
         let has_base64 = BASE64.is_match(text);
-        if !policy.has_entities
+        if policy.context_limit.is_none()
             && (policy.nlp_entities.is_empty() || annotations.is_empty())
             && !policy.prefilter.is_match(text)
             && !has_zero_width
@@ -1008,7 +1028,9 @@ impl DlpEngine {
                 )?;
                 if let Some(decoded) = decode_base64(token.as_str()) {
                     if let Ok(decoded_text) = std::str::from_utf8(&decoded) {
-                        if !policy.has_entities && !policy.prefilter.is_match(decoded_text) {
+                        if policy.context_limit.is_none()
+                            && !policy.prefilter.is_match(decoded_text)
+                        {
                             continue;
                         }
                         work.scan(policy, decoded_text.len())?;
@@ -1201,8 +1223,6 @@ fn ssn_valid(value: &str) -> bool {
 
 impl AadhaarContext {
     fn accepts(self, text: &str, start: usize, end: usize) -> bool {
-        // Inspect only the local label, not keywords elsewhere in a message or
-        // on another line. The introducing label beats a trailing annotation.
         const WINDOW: usize = 96;
         let mut left = start.saturating_sub(WINDOW);
         while !text.is_char_boundary(left) {
@@ -1212,30 +1232,92 @@ impl AadhaarContext {
         while !text.is_char_boundary(right) {
             right -= 1;
         }
-        let (before, after) = &*AADHAAR_LABELS;
-        let label = before
-            .captures(&text[left..start])
-            .or_else(|| after.captures(&text[end..right]));
-        label.map_or(matches!(self, Self::RejectReferences), |label| {
-            label.name("aadhaar").is_some()
-        })
+        aadhaar_evidence(&text[left..start], true, left != 0)
+            .chain(aadhaar_evidence(
+                &text[end..right],
+                false,
+                right != text.len(),
+            ))
+            // Compare the intervening bytes, not the label lengths. A decoy
+            // wins a tie so ambiguous context never enforces Aadhaar.
+            .min_by_key(|&(distance, positive, _)| (distance, positive))
+            .is_some_and(|(_, positive, score)| positive && score >= self.threshold)
     }
 }
 
-static AADHAAR_LABELS: LazyLock<(Regex, Regex)> = LazyLock::new(|| {
-    let label = concat!(
-        r"(?:(?P<aadhaar>aadhaar|aadhar|uidai|uid|आधार|kyc)",
+fn aadhaar_evidence(
+    window: &str,
+    preceding: bool,
+    clipped: bool,
+) -> impl Iterator<Item = (usize, bool, u8)> + '_ {
+    let (labels, before, after) = &*AADHAAR_LABELS;
+    labels.captures_iter(window).filter_map(move |captures| {
+        let label = captures.get(0)?;
+        // A byte window edge is not necessarily an actual word boundary.
+        let mut gap = if preceding {
+            if clipped && label.start() == 0 {
+                return None;
+            }
+            &window[label.end()..]
+        } else {
+            if clipped && label.end() == window.len() {
+                return None;
+            }
+            &window[..label.start()]
+        };
+        if preceding
+            && gap.starts_with('.')
+            && label
+                .as_str()
+                .get(label.len().saturating_sub(2)..)
+                .is_some_and(|suffix| suffix.eq_ignore_ascii_case("no"))
+        {
+            gap = &gap[1..];
+        }
+        // Do not borrow a label across another number, line, or clause.
+        if gap.chars().any(|ch| {
+            ch.is_ascii_digit()
+                || matches!(
+                    ch,
+                    '\n' | '\r'
+                        | '\u{85}'
+                        | '\u{2028}'
+                        | '\u{2029}'
+                        | ';'
+                        | ','
+                        | '.'
+                        | '!'
+                        | '?'
+                        | '|'
+                        | '।'
+                        | '॥'
+                )
+        }) {
+            return None;
+        }
+        let direct = (if preceding { before } else { after }).is_match(gap);
+        Some((
+            gap.len(),
+            captures.name("aadhaar").is_some(),
+            if direct { 2 } else { 1 },
+        ))
+    })
+}
+
+static AADHAAR_LABELS: LazyLock<(Regex, Regex, Regex)> = LazyLock::new(|| {
+    let labels = Regex::new(concat!(
+        r"(?ix)(?:\b|_)(?:(?P<aadhaar>aadhaar|aadhar|uidai|uid|आधार|kyc)",
         r"|utr|booking|order|awb|txn|transaction|ref(?:erence)?|roll|invoice|tracking)",
-    );
-    let before = Regex::new(&format!(
-        r#"(?ix)(?:\b|_){label}(?:[\p{{Zs}}\t_-]*(?:number|num|no\.?|id|card|code|ref(?:erence)?|is|ka|नंबर|संख्या|है))*[\p{{Zs}}\t"'`:=\x23.\-(\[]*\z"#,
+        r"(?:[\p{Zs}\t_-]*(?:number|num|no|id|card|code|is|ka|नंबर|संख्या|है))*\b",
     ))
-    .expect("Aadhaar introducing label regex");
-    let after = Regex::new(&format!(
-        r"(?ix)\A[\p{{Zs}}\t]*(?:\([\p{{Zs}}\t]*|is[\p{{Zs}}\t]+(?:(?:my|the|an?)[\p{{Zs}}\t]+)?){label}\b",
-    ))
-    .expect("Aadhaar trailing annotation regex");
-    (before, after)
+    .expect("Aadhaar context labels regex");
+    let before = Regex::new(r#"\A[\p{Zs}\t"'`:=\x23*\-(\[]*\z"#)
+        .expect("Aadhaar introducing label connector regex");
+    let after = Regex::new(
+        r"(?i)\A[\p{Zs}\t]*(?:\([\p{Zs}\t]*|is[\p{Zs}\t]+(?:(?:my|the|an?)[\p{Zs}\t]+)?)\z",
+    )
+    .expect("Aadhaar trailing annotation connector regex");
+    (labels, before, after)
 });
 
 fn strip_zero_width(text: &str) -> Option<(String, Vec<usize>)> {
@@ -1470,6 +1552,36 @@ mod tests {
                 .findings
                 .iter()
                 .any(|finding| finding.rule == "dlp_scan_limit_exceeded")
+        );
+    }
+
+    #[test]
+    fn contextual_budget_counts_fields_and_normalized_views_together() {
+        let text = "safe context for the draft file.";
+        let mut config = policy(DlpDirection::Input, json!(["person_name"]));
+        let contextual = config.policies.get_mut("standard").unwrap();
+        contextual.experimental_pii = Some(true);
+        contextual.max_context_bytes = Some(2 * text.len());
+        let engine = engine(DlpMode::Enforce, config);
+
+        let mut at_limit = json!({"messages":[{"content":text},{"content":text}]});
+        assert!(
+            engine
+                .inspect_request("standard", &mut at_limit)
+                .unwrap()
+                .is_clean()
+        );
+        let mut over_limit = json!({"messages":[{"content":text},{"content":format!("{text}!")}]});
+        assert_eq!(
+            engine.inspect_request("standard", &mut over_limit),
+            Err(DlpError::WorkLimit)
+        );
+
+        // Neither the original nor the stripped view exceeds the cap alone.
+        let mut normalized = json!({"messages":[{"content":format!("{text}\u{200b}")}]});
+        assert_eq!(
+            engine.inspect_request("standard", &mut normalized),
+            Err(DlpError::WorkLimit)
         );
     }
 
@@ -1987,8 +2099,6 @@ mod tests {
             ("pan_india", ["abcpd", "1234", "f"].concat()),
             ("ifsc_india", ["HDFC", "0", "001234"].concat()),
             ("upi_india", ["payee", "@", "okhdfcbank"].concat()),
-            ("aadhaar_india", ["2341", "2341", "2346"].concat()),
-            ("aadhaar_india", ["2341", " ", "2341", " ", "2346"].concat()),
         ];
         for (detector, sample) in cases {
             let engine = detector_engine(detector);
@@ -2002,7 +2112,7 @@ mod tests {
         }
 
         let aadhaar = detector_engine("aadhaar_india");
-        let bad_checksum = ["2341", "2341", "2340"].concat();
+        let bad_checksum = ["UID: ", "2341", "2341", "2340"].concat();
         let mut body = json!({"messages": [{"role": "user", "content": bad_checksum}]});
         assert!(
             aadhaar
@@ -2011,7 +2121,7 @@ mod tests {
                 .is_clean()
         );
 
-        let repeated = ["9999", "9999", "9999"].concat();
+        let repeated = ["Aadhaar: ", "9999", "9999", "9999"].concat();
         let mut body = json!({"messages": [{"role": "user", "content": repeated}]});
         assert!(
             aadhaar
@@ -2047,6 +2157,94 @@ mod tests {
             text,
             "BookingId: 234123412346; आधार: [REDACTED:aadhaar_india]"
         );
+    }
+
+    #[test]
+    fn aadhaar_default_does_not_enforce_bare_or_decoy_values() {
+        let value = ["2341", "2341", "2346"].concat();
+        let unrelated = "शब्द ".repeat(32);
+        let cases = [
+            value.clone(),
+            format!("Aadhaar check in progress, UTR: {value}"),
+            format!("KYC BookingId: {value}"),
+            format!("AWB: {value} (Aadhaar)"),
+            format!("Aadhaar verification pending for roll number: {value}"),
+            format!("Aadhaar entered earlier\n{value}"),
+            format!("UID: {unrelated}{value}"),
+        ];
+        for action in ["block", "redact"] {
+            let engine = engine(
+                DlpMode::Enforce,
+                policy(
+                    DlpDirection::Input,
+                    json!({"aadhaar_india": {"action": action}}),
+                ),
+            );
+            for sample in &cases {
+                let mut body = json!({"messages": [{"role": "user", "content": sample}]});
+                let outcome = engine.inspect_request("standard", &mut body).unwrap();
+                assert!(!outcome.is_blocked() && !outcome.changed, "{sample}");
+                assert_eq!(body["messages"][0]["content"], sample.as_str());
+            }
+            let mut body =
+                json!({"messages": [{"role": "user", "content": format!("KYC: {value}")}]});
+            let outcome = engine.inspect_request("standard", &mut body).unwrap();
+            assert_eq!(outcome.action.as_str(), action);
+        }
+    }
+
+    #[test]
+    fn aadhaar_context_threshold_allows_nearby_evidence_without_overriding_decoys() {
+        let value = ["2341", "2341", "2346"].concat();
+        for (rule, nearby_redacted) in [
+            (json!({}), false),
+            (json!({"aadhaar_context_threshold": 1}), true),
+        ] {
+            let engine = engine(
+                DlpMode::Enforce,
+                policy(DlpDirection::Input, json!({"aadhaar_india": rule})),
+            );
+            let mut text = format!(
+                "UIDAI no. {value}; Aadhaar supplied by user {value}; KYC confirmed for roll number {value}; Aadhaar verification {value} (UTR); Roll form asks for UID: {value}; {value} is my Aadhaar; Aadhaar। {value}; UID\u{2028}{value}"
+            );
+            let outcome = engine
+                .inspect_text_for(
+                    "standard",
+                    DlpDirection::Input,
+                    DlpDestination::External,
+                    "content",
+                    &mut text,
+                )
+                .unwrap();
+            let redacted = "[REDACTED:aadhaar_india]";
+            let nearby = if nearby_redacted { redacted } else { &value };
+            assert_eq!(outcome.action, DlpAction::Redact);
+            assert_eq!(
+                text,
+                format!(
+                    "UIDAI no. {redacted}; Aadhaar supplied by user {nearby}; KYC confirmed for roll number {value}; Aadhaar verification {value} (UTR); Roll form asks for UID: {redacted}; {redacted} is my Aadhaar; Aadhaar। {value}; UID\u{2028}{value}"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn aadhaar_context_threshold_requires_context_validation() {
+        for rule in [
+            json!({"aadhaar_context_threshold": 0}),
+            json!({"aadhaar_context_threshold": 3}),
+            json!({"validate": "verhoeff", "aadhaar_context_threshold": 1}),
+            json!({"pattern": "[0-9]{12}", "aadhaar_context_threshold": 1}),
+        ] {
+            let config = serde_json::from_value(json!({
+                "mode": "enforce",
+                "default_policy": "standard",
+                "policies": {"standard": {"rules": {"aadhaar_india": rule}}}
+            }))
+            .unwrap();
+            let error = DlpEngine::compile(&config).err().unwrap();
+            assert!(error.contains("aadhaar_context_threshold"), "{error}");
+        }
     }
 
     #[test]

@@ -130,11 +130,18 @@ finding does not change the verdict. Blocked responses carry `blocked`.
 - `max_scan_bytes` (default 1,048,576) counts bytes of scanned field text per
   request/response. Exceeding it returns `413 dlp_scan_limit_exceeded`
   (fail-closed).
-- In addition to the byte cap, each scanned policy has bounded secondary work:
-  1,024 base64 candidates, 256 KiB estimated decoded bytes, 64 KiB of text for
-  contextual scoring, and 4,096 match candidates retained across fields and
-  normalization passes. Enforce mode returns `413 dlp_scan_limit_exceeded`
-  for exhausted work budgets; monitor mode records an inspection-limit finding.
+- In addition to the byte cap, each scanned policy has bounded work:
+  1,024 base64 candidates, 256 KiB estimated decoded bytes, 64 MiB of rule-bytes
+  (text bytes × rules on full rule scans), and 4,096 retained match candidates.
+  Enforce mode returns `413 dlp_scan_limit_exceeded` for exhausted work budgets;
+  monitor mode records an inspection-limit finding.
+- Policies with experimental contextual rules can set `max_context_bytes` to
+  an integer from 1 to 1,048,576 (1 MiB). The default remains 65,536 (64 KiB).
+  It counts aggregate UTF-8 bytes across all fields scored by that policy,
+  including additional zero-width-stripped and decoded views when needed. The
+  scanner inspects complete fields, never just the beginning or end. The
+  global `max_scan_bytes`, other work limits, and local NLP analyzer limits
+  still apply independently.
 - The gateway runs DLP inspection on a fixed number of blocking worker slots
   with a four-second deadline. When required work cannot run, it returns
   `503 dlp_scan_unavailable` before forwarding, or terminates a bounded stream
@@ -143,6 +150,18 @@ finding does not change the verdict. Blocked responses carry `blocked`.
 - `direction` per policy: `input`, `output`, or `both`.
 - A policy with no rules produces no findings. A custom rule with neither a
   built-in detector name nor an explicit pattern is rejected at configuration time.
+
+For example, to allow up to 256 KiB of contextual scoring on an input policy:
+
+```toml
+[dlp.policies.long_context]
+mode = "enforce"
+direction = "input"
+on_match = "redact"
+experimental_pii = true
+max_context_bytes = 262144
+rules = ["person_name", "postal_address"]
+```
 
 ---
 
@@ -430,14 +449,37 @@ correlation, plus Miser's `entropy_secret`.
 | `jwt` | JWS compact serialization | none |
 | `entropy_secret` | generic 32+ char base64/url-safe/hex candidate | `entropy` (auto when built-in pattern used) |
 | `pan_india` | Indian PAN (`AAAAA9999A`) | none |
-| `aadhaar_india` | 12-digit Aadhaar (optional spaces/hyphens) | `verhoeff` (auto when built-in pattern used; rejects repeated digits) |
+| `aadhaar_india` | 12-digit Aadhaar (optional spaces/hyphens) | `aadhaar_context` (checksum and nearby label by default) |
 | `ifsc_india` | Indian IFSC bank branch code (`AAAA0XXXXXX`) | none |
 | `upi_india` | UPI VPA with a known bank handle (e.g. `@ybl`, `@okaxis`) | none |
 
 Rules may override `pattern` and `validate`. `validate` accepts `luhn`,
-`entropy`, or `verhoeff`; an unknown validator is a config error. A custom rule
-name must provide `pattern` unless it shares a built-in name. Supplying a custom
-`pattern` disables the automatic validator unless `validate` is explicit.
+`entropy`, `verhoeff`, or `aadhaar_context`; an unknown validator is a config
+error. A custom rule name must provide `pattern` unless it shares a built-in
+name. Supplying a custom `pattern` disables the automatic validator unless
+`validate` is explicit.
+
+### Aadhaar context validation (`aadhaar_india`)
+
+The built-in detector verifies the Verhoeff checksum, rejects repeated digits,
+then looks for the closest label on either side, up to 96 bytes away. Labels
+across another number, line, or clause do not count. Aadhaar, UID, UIDAI, आधार,
+and KYC are positive evidence; UTR, booking, order, AWB, transaction, reference,
+roll, invoice, and tracking labels are decoys. A closer or equally close decoy
+wins over a positive label.
+
+- `aadhaar_context_threshold = 2` (default) requires a directly associated label,
+  as in `Aadhaar number: …` or `… (Aadhaar)`.
+- `aadhaar_context_threshold = 1` also accepts a nearby positive label with
+  intervening words, as in `Aadhaar supplied by user …`. Review false positives
+  in monitor mode before enforcing this setting.
+- Both thresholds leave bare checksum-valid numbers alone. To detect those
+  without blocking or redacting, set `validate = "verhoeff"` and `action = "tag"`.
+  Explicit `validate = "verhoeff"` ignores all labels, including decoys.
+
+Set the threshold under `dlp.policies.<name>.rules.aadhaar_india`. It is valid
+only with Aadhaar context validation. To use context validation with a custom
+pattern, set `validate = "aadhaar_context"` explicitly.
 
 ### Luhn validation
 
@@ -553,8 +595,9 @@ Field reference:
 - `policies.<name>`: `direction`, `on_match`, `rules`, optional `allowlist`,
   per-policy `mode`, and `shadow_policies`. See [policy v2](DLP_POLICY_V2.md)
   for destination routing and [Presidio](#local-presidio-analysis) for `nlp_entities`.
-- `rules.<name>`: optional `action`, `severity` (default `medium`), optional
-  `pattern`, optional `validate`; unknown rule with no pattern is rejected.
+- `rules.<name>`: optional `action`, `severity` (default `medium`), `pattern`,
+  and `validate`; unknown rule with no pattern is rejected. Aadhaar context
+  rules also accept `aadhaar_context_threshold` (see §6).
 - `sentiel`: see §9. Sink configuration is startup-only; admin reloads keep
   the running sink.
 
@@ -935,24 +978,37 @@ cargo test -p miser-gateway --test dlp_e2e -- --nocapture
 
 ### Latency benchmark
 
-`crates/miser-dlp/examples/bench_dlp.rs` measures the full input scan for
-benign 4 KiB and 64 KiB prompts with the common built-in detector set. It uses
-a single-pass `RegexSet` prefilter so clean fields avoid running each rule's
-`find_iter`; only fields with at least one regex match pay per-rule scans and
-validators.
+`crates/miser-dlp/examples/bench_dlp.rs` runs two input-scan benchmarks. The
+standard 4 KiB and 64 KiB prompts exercise the clean fast path with common
+built-in rules (500 serial scans per size). The contextual load adds both
+`person_name` and `postal_address` to those rules, enables experimental
+contextual scoring, and uses synthetic reports with non-sensitive names of
+projects and street-like references. It mixes 64 KiB, 256 KiB, and 1 MiB
+prompts with 100 scans per size after warm-up. Two workers share the compiled
+engine, run at most one scan each, and start at most 25 requests per second
+per worker (50 RPS total). Slow scans lower the achieved rate rather than
+queueing requests or triggering a catch-up burst.
 
 ```bash
-cargo run --release -p miser-dlp --example bench_dlp
-# sample (Apple arm64, 500 iterations):
-# input=4KiB p50=2.3us/KiB p99=2.7us/KiB
-# input=64KiB p50=1.9us/KiB p99=3.6us/KiB
+cargo run --locked --release -p miser-dlp --example bench_dlp -- --check
 ```
 
-The **DLP latency budget** CI job runs the same release benchmark with
-`-- --check`. The budgets are **12/24 µs per KiB (p50/p99)** at 4 KiB and
-**10/20 µs per KiB** at 64 KiB. These are regression limits for clean input
-scanning, not gateway latency objectives. Rerun on the deployment hardware
-before capacity planning.
+The **DLP latency budget** CI job runs this command and fails on a budget
+regression. Drop `-- --check` to report latency and achieved load without
+applying the thresholds.
+
+| Workload | Input | p50 limit | p99 limit |
+| --- | --- | --- | --- |
+| Standard | 4 KiB | 12 µs/KiB | 24 µs/KiB |
+| Standard | 64 KiB | 10 µs/KiB | 20 µs/KiB |
+| Contextual load | 64 KiB | 5 ms | 15 ms |
+| Contextual load | 256 KiB | 15 ms | 45 ms |
+| Contextual load | 1 MiB | 40 ms | 120 ms |
+
+These limits measure the full in-process DLP scan without HTTP, gateway
+queueing, parsing, or a local NLP analyzer. They are regression limits, not
+end-to-end gateway latency objectives. Rerun on deployment hardware before
+capacity planning.
 
 ### Labelled detector corpus
 
@@ -979,27 +1035,41 @@ and checks the holder-type character. `github_token` recognizes both legacy
 and fine-grained personal access tokens, not the prefix by itself. `ssn`
 rejects invalid area, group, and serial values; a match is not proof of issuance.
 
-`aadhaar_india` requires a valid checksum and suppresses matches associated
-with nearby reference-number labels. Unlabelled checksum-valid numbers can
-still match. Use `validate = "aadhaar_context"` to require a nearby Aadhaar
-label as well, trading away recall for unlabelled numbers. Set
-`validate = "verhoeff"` for checksum-only behavior. Explicit custom patterns
-do not implicitly activate a built-in validator.
+#### Aadhaar held-out accuracy
 
-On the frozen [Obscura India synthetic held-out set](https://github.com/devesh-narang/obscura-india),
-300 documents per detector, the Aadhaar threshold trade-off was:
+CI evaluates Aadhaar enforcement on all 300 documents in the frozen
+[Obscura India synthetic held-out set](https://github.com/devesh-narang/obscura-india/blob/a3ea8b38fd5ea350c74efbb238d2b5b93820220b/data/test_heldout.jsonl).
+The upstream data is synthetic and used only for evaluation, not for choosing
+labels or thresholds. A document is positive if it has an Aadhaar annotation;
+only enforcement counts as a prediction, not tagging. The evaluator prints
+aggregate counts, not document text or values.
 
-| Aadhaar policy | True positives | False positives | Misses | Precision | Recall |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Checksum only | 72 | 78 | 0 | 0.480 | 1.000 |
-| Built-in default | 72 | 23 | 0 | 0.758 | 1.000 |
-| Require a nearby Aadhaar label | 64 | 0 | 8 | 1.000 | 0.889 |
+| Aadhaar policy | True positives | False positives | Misses | True negatives | Precision | Recall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default (`aadhaar_context_threshold = 2`) | 60 | 0 | 12 | 228 | 1.000 | 0.833 |
+| Nearby label (`aadhaar_context_threshold = 1`) | 64 | 0 | 8 | 228 | 1.000 | 0.889 |
+| Checksum only (`validate = "verhoeff"`) | 72 | 78 | 0 | 150 | 0.480 | 1.000 |
 
-Neither setting meets both 0.90 precision and 0.95 recall on this set.
-Use the label requirement when blocking false matches is costlier than missing
-unlabelled values. The same run measured phone precision/recall of 0.987/0.670
-and PAN precision/recall of 1.000/1.000. These are document-level scores on
-synthetic held-out fixtures, not accuracy estimates for production traffic.
+No setting meets both the original 0.90 precision and 0.95 recall target on
+this set. The default requires a direct label to avoid enforcing at mere
+mentions, at the cost of missing some Aadhaar values. CI requires precision
+≥ 0.90 for both context thresholds and recall ≥ 0.83 for the default or ≥ 0.88
+for threshold 1. The checksum-only comparison is reported, not gated. Use
+threshold 1 for more recall while still requiring evidence, or use checksum-only
+with `action = "tag"` to monitor otherwise unlabelled candidates. These are
+synthetic document-level scores, not estimates for production traffic.
+Earlier phone and PAN results on the same corpus were 0.987/0.670 and
+1.000/1.000 precision/recall respectively.
+
+To reproduce, fetch and verify the pinned file once, then run the evaluator
+against that local copy (no network is needed to read the data during evaluation):
+
+```bash
+corpus="${TMPDIR:-/tmp}/obscura-india-heldout.jsonl"
+curl -fsSL -o "$corpus" https://raw.githubusercontent.com/devesh-narang/obscura-india/a3ea8b38fd5ea350c74efbb238d2b5b93820220b/data/test_heldout.jsonl
+printf '%s  %s\n' 1a4625a2934a3bf022ecce81070066b37ee621f348095fba4429539ac8bee097 "$corpus" | shasum -a 256 --check -
+cargo run --locked --quiet -p miser-evals -- --dlp-aadhaar-heldout "$corpus"
+```
 
 ### Lean 4 formal verification (`formal/lean`)
 

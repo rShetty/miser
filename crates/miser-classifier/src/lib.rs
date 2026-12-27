@@ -9,7 +9,9 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 pub mod blood;
+pub mod jev;
 pub use blood::BloodClassifier;
+use jev::{Failure as JevFailure, endpoint_url};
 use std::time::Instant;
 use thiserror::Error;
 
@@ -21,6 +23,8 @@ pub enum ClassifierError {
     Parse(#[from] serde_json::Error),
     #[error("classifier endpoint is disabled or misconfigured")]
     Config,
+    #[error("classifier evaluation was not admitted by gateway accounting")]
+    EvaluationNotAdmitted,
     #[error("classifier response had an unexpected format")]
     Format,
     #[error("invalid classifier pattern: {0}")]
@@ -233,33 +237,6 @@ fn default_confidence() -> f32 {
     0.7
 }
 
-/// Resolve an endpoint's full URL from its `base_url` and optional `path`.
-///
-/// One function, because two call sites used to read this contract
-/// differently and the cascade's copy did not tolerate what `jev`'s did: with
-/// `base_url = "https://api.typesafe.ai/v1"` and `path = "systemone"`, `jev`
-/// built `.../v1/systemone` while the cascade built `.../v1systemone` — a URL
-/// that reaches nothing, so the verification request never happened and the
-/// traffic silently stayed on the unverified cheap tier. An absent or empty
-/// path means `/evaluate`, matching the Jev contract.
-fn endpoint_url(endpoint: &miser_types::ClassifierEndpointConfig) -> String {
-    let path = match endpoint.path.as_deref() {
-        Some("") | None => "/evaluate",
-        Some(path) => path,
-    };
-    if path.starts_with("http://") || path.starts_with("https://") {
-        return path.to_string();
-    }
-    // Tolerate a missing leading slash rather than silently mis-joining onto
-    // the base URL.
-    let path = if path.starts_with('/') {
-        path.to_string()
-    } else {
-        format!("/{path}")
-    };
-    format!("{}{}", endpoint.base_url.trim_end_matches('/'), path)
-}
-
 // The tier pattern sets are compiled once per process, not once per
 // Classifier. Compiling five RegexSets costs ~80ms, and the proptest suites
 // construct a Classifier per generated case (512 cases in parsers.rs alone),
@@ -419,6 +396,14 @@ impl Classifier {
         &self,
         request: &ChatCompletionRequest,
     ) -> Result<ClassificationResult, ClassifierError> {
+        self.classify_inner(request, None).await
+    }
+
+    async fn classify_inner(
+        &self,
+        request: &ChatCompletionRequest,
+        mut meter: Option<&mut dyn JevMeter>,
+    ) -> Result<ClassificationResult, ClassifierError> {
         let started = Instant::now();
         let text = request_text(request);
         if let Some((tier, reason)) = override_tier(request) {
@@ -447,7 +432,7 @@ impl Classifier {
                 .llm(&text, &self.config.cloud_llm, "cloud_llm", started)
                 .await
                 .or(Ok(heuristic)),
-            ClassifierMode::Jev => match self.jev(request, &text, started).await {
+            ClassifierMode::Jev => match self.jev(request, &text, started, &mut meter).await {
                 Ok(result) => Ok(result),
                 // A refusal is a decision, not a failure. Falling back to the
                 // heuristic here would route exactly the traffic the operator
@@ -542,7 +527,7 @@ impl Classifier {
         let mut decided = decided?;
         // A successful Jev classification doesn't need another model decision.
         if decided.classifier != "jev" {
-            decided = self.cascade(request, &text, decided).await?;
+            decided = self.cascade(request, &text, decided, &mut meter).await?;
         }
         decided.latency_ms = started.elapsed().as_millis() as u64;
         Ok(decided)
@@ -739,26 +724,19 @@ impl Classifier {
         ))
     }
 
-    /// Ask Jev whether `tier` is the right minimum capability tier.
-    async fn verification_answers(
+    /// Prepare the question asking whether `tier` is the right minimum capability tier.
+    fn verification_query(
         &self,
         request: &ChatCompletionRequest,
         text: &str,
         tier: ComplexityTier,
-    ) -> Result<Value, ClassifierError> {
-        let endpoint = &self.config.jev;
-        if !endpoint.enabled || endpoint.base_url.is_empty() || endpoint.model.is_empty() {
-            return Err(ClassifierError::Config);
-        }
-        if endpoint.api_key.as_deref().unwrap_or_default().is_empty() {
-            return Err(ClassifierError::Config);
-        }
+    ) -> Value {
         let tool_names = tool_names_of(request);
         // The question names the tier being checked, so a verifier that agrees
         // is confirming a specific claim rather than re-deriving a tier and
         // being compared afterwards.
-        let body = json!({
-            "model": endpoint.model,
+        self.with_security_question(json!({
+            "model": self.config.jev.model,
             "state": {
                 "request": text,
                 "tools": tool_names,
@@ -780,9 +758,7 @@ impl Classifier {
                     }
                 }
             }
-        });
-        self.post_and_parse(&self.with_security_question(body), endpoint)
-            .await
+        }))
     }
 
     /// A verifier below the confidence threshold cannot justify escalation.
@@ -872,27 +848,77 @@ impl Classifier {
         }
     }
 
-    /// POST a Jev body and parse the payload, recovering from a fenced body.
-    async fn post_and_parse(
+    async fn evaluate_jev<T>(
         &self,
-        body: &serde_json::Value,
-        endpoint: &miser_types::ClassifierEndpointConfig,
-    ) -> Result<serde_json::Value, ClassifierError> {
+        kind: &'static str,
+        meter: &mut Option<&mut dyn JevMeter>,
+        prepare: impl FnOnce() -> Value,
+        parse: impl FnOnce(&Value) -> Result<T, ClassifierError>,
+    ) -> Result<T, ClassifierError> {
+        let endpoint = &self.config.jev;
+        let key = endpoint
+            .api_key
+            .as_deref()
+            .filter(|key| !key.trim().is_empty());
+        let unavailable =
+            if !endpoint.enabled || endpoint.base_url.is_empty() || endpoint.model.is_empty() {
+                Some("invalid_config")
+            } else if key.is_none() {
+                Some("missing_key")
+            } else {
+                None
+            };
+        if let Some(reason) = unavailable {
+            if let Some(meter) = meter.as_deref_mut() {
+                meter.skip(kind, reason);
+            }
+            return Err(ClassifierError::Config);
+        }
+        let body = serde_json::to_vec(&prepare())?;
+        let mut call = JevCall(None);
+        if let Some(meter) = meter.as_deref_mut() {
+            // One token per serialized byte is a conservative input bound.
+            if !meter.reserve(kind, body.len() as u64) {
+                return Err(ClassifierError::EvaluationNotAdmitted);
+            }
+            call.0 = Some(meter);
+        }
+
         let url = endpoint_url(endpoint);
-        let raw = self
-            .client
-            .post(&url)
-            .timeout(std::time::Duration::from_millis(endpoint.timeout_ms))
-            .json(body)
-            .bearer_auth(endpoint.api_key.as_deref().unwrap_or_default())
-            .send()
-            .await?
-            .error_for_status()?
-            .text()
-            .await?;
-        serde_json::from_str(raw.trim())
-            .or_else(|_| serde_json::from_str(strip_code_fence(&raw).trim()))
-            .map_err(|_| ClassifierError::Format)
+        let reply = jev::send(&url, key.unwrap_or_default(), endpoint.timeout_ms, body).await;
+        let payload = reply.payload.as_ref().ok();
+        let result = if let Some(status) = reply.status.filter(|status| !status.is_success()) {
+            Err(ClassifierError::Backend(format!(
+                "Jev returned HTTP {status}"
+            )))
+        } else {
+            reply
+                .payload
+                .as_ref()
+                .map_err(JevFailure::classifier_error)
+                .and_then(parse)
+        };
+        let outcome = if reply.status.is_some_and(|status| !status.is_success()) {
+            JevFailure::HttpError.label()
+        } else if let Err(error) = &reply.payload {
+            error.label()
+        } else {
+            match &result {
+                Err(ClassifierError::SecurityRefused { .. }) => "ok",
+                Err(_) => "invalid_response",
+                Ok(_)
+                    if self.config.security.enabled
+                        && payload
+                            .and_then(|body| body["answers"]["security"]["noul"].as_f64())
+                            .is_none() =>
+                {
+                    "invalid_response"
+                }
+                Ok(_) => "ok",
+            }
+        };
+        call.finish(outcome, reply.status, payload);
+        result
     }
 
     /// Classify through Jev and record its reasoning-effort recommendation in one call.
@@ -901,19 +927,23 @@ impl Classifier {
         request: &ChatCompletionRequest,
         text: &str,
         started: Instant,
+        meter: &mut Option<&mut dyn JevMeter>,
     ) -> Result<ClassificationResult, ClassifierError> {
-        let endpoint = &self.config.jev;
-        if !endpoint.enabled || endpoint.base_url.is_empty() || endpoint.model.is_empty() {
-            return Err(ClassifierError::Config);
-        }
-        if endpoint.api_key.as_deref().unwrap_or_default().is_empty() {
-            return Err(ClassifierError::Config);
-        }
+        self.evaluate_jev(
+            "classification",
+            meter,
+            || self.classification_query(request, text),
+            |payload| self.parse_classification(payload, started),
+        )
+        .await
+    }
+
+    fn classification_query(&self, request: &ChatCompletionRequest, text: &str) -> Value {
         // Tool context is part of the request envelope, not the prompt text:
         // without it Jev cannot apply the agentic capability floors.
         let tool_names = tool_names_of(request);
-        let body = json!({
-            "model": endpoint.model,
+        self.with_security_question(json!({
+            "model": self.config.jev.model,
             "state": {
                 "request": text,
                 "tools": tool_names,
@@ -951,12 +981,16 @@ impl Classifier {
                     }
                 }
             }
-        });
-        let payload = self
-            .post_and_parse(&self.with_security_question(body), endpoint)
-            .await?;
+        }))
+    }
+
+    fn parse_classification(
+        &self,
+        payload: &Value,
+        started: Instant,
+    ) -> Result<ClassificationResult, ClassifierError> {
         // A valid refusal is binding even if the independent tier answer is unusable.
-        let security_probability = self.security_probability(&payload)?;
+        let security_probability = self.security_probability(payload)?;
         let answers = &payload["answers"];
         let tier_str = answers["tier"]["choice"].as_str().unwrap_or_default();
         let tier = match tier_str {
@@ -1009,14 +1043,11 @@ impl Classifier {
         Ok(classification)
     }
 
-    fn record_jev_metadata(&self, decision: &mut ClassificationResult, payload: Value) {
-        let Value::Object(mut fields) = payload else {
-            return;
-        };
-        if let Some(Value::String(model)) = fields.remove("model") {
-            decision.jev_model = Some(model);
+    fn record_jev_metadata(&self, decision: &mut ClassificationResult, payload: &Value) {
+        if let Some(model) = payload["model"].as_str() {
+            decision.jev_model = Some(model.to_owned());
         }
-        if let Some(usage) = fields.remove("usage").filter(|usage| !usage.is_null()) {
+        if let Some(usage) = payload.get("usage").filter(|usage| !usage.is_null()) {
             // Jev reports token counts; classifier pricing is configured locally.
             if self.config.cost.enabled {
                 let tokens = |key| usage[key].as_f64().filter(|count| *count >= 0.0);
@@ -1029,7 +1060,7 @@ impl Classifier {
                     );
                 }
             }
-            decision.extra.insert("usage".into(), usage);
+            decision.extra.insert("usage".into(), usage.clone());
         }
     }
 }
@@ -1047,6 +1078,7 @@ impl Classifier {
         request: &ChatCompletionRequest,
         text: &str,
         mut decision: ClassificationResult,
+        meter: &mut Option<&mut dyn JevMeter>,
     ) -> Result<ClassificationResult, ClassifierError> {
         if !self.config.cascade.enabled {
             return Ok(decision);
@@ -1056,22 +1088,28 @@ impl Classifier {
             return Ok(decision);
         }
 
-        let verification = match self
-            .verification_answers(request, text, decision.tier)
-            .await
-        {
-            Ok(payload) => {
-                let probability = self.security_probability(&payload)?;
-                self.record_security(&mut decision, probability);
-                let verification = self.verification_agrees(&payload);
-                self.record_jev_metadata(&mut decision, payload);
-                verification
-            }
-            Err(error) => {
-                self.record_security(&mut decision, None);
-                Err(error)
-            }
-        };
+        let tier = decision.tier;
+        let mut received_payload = false;
+        let verification = self
+            .evaluate_jev(
+                "verification",
+                meter,
+                || self.verification_query(request, text, tier),
+                |payload| {
+                    received_payload = true;
+                    let probability = self.security_probability(payload)?;
+                    self.record_security(&mut decision, probability);
+                    self.record_jev_metadata(&mut decision, payload);
+                    self.verification_agrees(payload)
+                },
+            )
+            .await;
+        if let Err(ClassifierError::SecurityRefused { risk }) = verification {
+            return Err(ClassifierError::SecurityRefused { risk });
+        }
+        if !received_payload {
+            self.record_security(&mut decision, None);
+        }
         decision.cascade = Some("local-verified".into());
         match verification {
             Ok(Some(true)) => {}
@@ -1397,6 +1435,43 @@ fn result(
     }
 }
 
+/// Gateway accounting hooks for the individual evaluation requests, including
+/// the optional verification cascade. At most one call is pending at a time.
+pub trait JevMeter: Send {
+    fn skip(&mut self, kind: &'static str, reason: &'static str);
+    fn reserve(&mut self, kind: &'static str, input_tokens: u64) -> bool;
+    fn finish(
+        &mut self,
+        outcome: &'static str,
+        status: Option<reqwest::StatusCode>,
+        body: Option<&Value>,
+    );
+    fn cancel(&mut self);
+}
+
+struct JevCall<'a>(Option<&'a mut dyn JevMeter>);
+
+impl JevCall<'_> {
+    fn finish(
+        mut self,
+        outcome: &'static str,
+        status: Option<reqwest::StatusCode>,
+        body: Option<&Value>,
+    ) {
+        if let Some(meter) = self.0.take() {
+            meter.finish(outcome, status, body);
+        }
+    }
+}
+
+impl Drop for JevCall<'_> {
+    fn drop(&mut self) {
+        if let Some(meter) = self.0.take() {
+            meter.cancel();
+        }
+    }
+}
+
 /// Engine-agnostic classifier interface. Both the Rust classifier and the
 /// Blood classifier implement it with the same config and result contract.
 #[async_trait]
@@ -1404,6 +1479,13 @@ pub trait ClassifierBackend: Send + Sync {
     async fn classify(
         &self,
         request: &ChatCompletionRequest,
+    ) -> Result<ClassificationResult, ClassifierError>;
+
+    /// Gateway entry point: remote Jev calls require per-request admission.
+    async fn classify_metered(
+        &self,
+        request: &ChatCompletionRequest,
+        meter: &mut dyn JevMeter,
     ) -> Result<ClassificationResult, ClassifierError>;
 
     /// Stable wire name of the configured classification mode.
@@ -1420,6 +1502,14 @@ impl ClassifierBackend for Classifier {
         request: &ChatCompletionRequest,
     ) -> Result<ClassificationResult, ClassifierError> {
         Classifier::classify(self, request).await
+    }
+
+    async fn classify_metered(
+        &self,
+        request: &ChatCompletionRequest,
+        meter: &mut dyn JevMeter,
+    ) -> Result<ClassificationResult, ClassifierError> {
+        self.classify_inner(request, Some(meter)).await
     }
 
     fn mode_name(&self) -> &'static str {
@@ -2739,7 +2829,7 @@ mod tests {
         config.jev.api_key = Some("k".into());
         let classifier = Classifier::new(config).unwrap();
         let err = classifier
-            .jev(&request("hello"), "hello", Instant::now())
+            .jev(&request("hello"), "hello", Instant::now(), &mut None)
             .await
             .expect_err("disabled endpoint must not be called");
         assert!(matches!(err, ClassifierError::Config), "got {err:?}");
@@ -3167,16 +3257,22 @@ mod tests {
                 matches!(err, ClassifierError::Config),
                 "llm {label}: got {err:?}"
             );
-            let err = classifier
-                .verification_answers(&request("hello"), "hello", ComplexityTier::Simple)
+            let mut cascade_config = classifier.config.clone();
+            cascade_config.mode = ClassifierMode::Heuristic;
+            cascade_config.cascade.enabled = true;
+            cascade_config.cascade.verify_below = 1.0;
+            let decision = Classifier::new(cascade_config)
+                .unwrap()
+                .classify(&request("hello"))
                 .await
-                .expect_err("verify_tier guard must reject");
-            assert!(
-                matches!(err, ClassifierError::Config),
-                "verify_tier {label}: got {err:?}"
+                .expect("cascade retains its local decision");
+            assert_eq!(
+                decision.cascade.as_deref(),
+                Some("local-unverified"),
+                "{label}"
             );
             let err = classifier
-                .jev(&request("hello"), "hello", Instant::now())
+                .jev(&request("hello"), "hello", Instant::now(), &mut None)
                 .await
                 .expect_err("jev guard must reject");
             assert!(
@@ -3350,7 +3446,7 @@ mod tests {
         assert_eq!(decorated["questions"]["security"]["type"], "noul");
     }
 
-    /// `verify_tier` agreement, concentration and request shape.
+    /// Verification agreement, concentration, and request shape.
     ///
     /// A `noul` near 0.5 is the verifier saying "no idea" and must
     /// come back `None`, however it leans; concentration exactly at
@@ -3360,6 +3456,23 @@ mod tests {
     /// the cascade thinks it asked.
     #[tokio::test]
     async fn verify_tier_agreement_concentration_and_request_shape() {
+        async fn verify(classifier: &Classifier) -> Result<Option<bool>, ClassifierError> {
+            classifier
+                .evaluate_jev(
+                    "verification",
+                    &mut None,
+                    || {
+                        classifier.verification_query(
+                            &request("hello"),
+                            "hello",
+                            ComplexityTier::Simple,
+                        )
+                    },
+                    |payload| classifier.verification_agrees(payload),
+                )
+                .await
+        }
+
         let noul_answer = |noul: f64| json!({"answers": {"tier_is_right": {"noul": noul}}});
         let (base_url, seen, server) = spawn_mock(vec![
             MockHttpResponse {
@@ -3424,33 +3537,18 @@ mod tests {
             (0.79, None),
             (0.21, None),
         ] {
-            let payload = classifier
-                .verification_answers(&request("hello"), "hello", ComplexityTier::Simple)
-                .await
-                .unwrap();
-            let verdict = classifier.verification_agrees(&payload).unwrap();
+            let verdict = verify(&classifier).await.unwrap();
             assert_eq!(verdict, expected, "noul {noul}");
         }
 
         // At a 0.5 threshold a coin-flip `noul` is believed, and
         // 0.5 itself counts as agreement (`>=`, not `>`).
         classifier.config.cascade.verify_confidence = 0.5;
-        let payload = classifier
-            .verification_answers(&request("hello"), "hello", ComplexityTier::Simple)
-            .await
-            .unwrap();
-        assert_eq!(
-            classifier.verification_agrees(&payload).unwrap(),
-            Some(true)
-        );
+        assert_eq!(verify(&classifier).await.unwrap(), Some(true));
 
         // No `noul` at all is a format error, not agreement.
-        let payload = classifier
-            .verification_answers(&request("hello"), "hello", ComplexityTier::Simple)
+        let err = verify(&classifier)
             .await
-            .unwrap();
-        let err = classifier
-            .verification_agrees(&payload)
             .expect_err("missing noul must be an error");
         assert!(matches!(err, ClassifierError::Format), "got {err:?}");
 
@@ -3459,8 +3557,7 @@ mod tests {
         let calls_so_far = seen.lock().await.len();
         for key in [None, Some(String::new())] {
             classifier.config.jev.api_key = key;
-            let err = classifier
-                .verification_answers(&request("hello"), "hello", ComplexityTier::Simple)
+            let err = verify(&classifier)
                 .await
                 .expect_err("missing api key must be an error");
             assert!(matches!(err, ClassifierError::Config), "got {err:?}");
@@ -3579,7 +3676,7 @@ mod tests {
         // Refuse: an error carrying the risk, not a classification.
         classifier.config.security.on_detect = SecurityAction::Refuse;
         let err = classifier
-            .jev(&request("hello"), "hello", Instant::now())
+            .jev(&request("hello"), "hello", Instant::now(), &mut None)
             .await
             .expect_err("refuse must not classify");
         assert!(
@@ -3701,7 +3798,7 @@ mod tests {
 
         // Agreement: verified, unchanged.
         let out = classifier
-            .cascade(&request("hello"), "hello", decision())
+            .cascade(&request("hello"), "hello", decision(), &mut None)
             .await
             .unwrap();
         assert_eq!(out.tier, ComplexityTier::Standard);
@@ -3710,7 +3807,7 @@ mod tests {
 
         // Confident disagreement: escalated to Hard.
         let out = classifier
-            .cascade(&request("hello"), "hello", decision())
+            .cascade(&request("hello"), "hello", decision(), &mut None)
             .await
             .unwrap();
         assert_eq!(out.tier, ComplexityTier::Hard);
@@ -3719,7 +3816,7 @@ mod tests {
 
         // Unsure verifier: inconclusive, unchanged.
         let out = classifier
-            .cascade(&request("hello"), "hello", decision())
+            .cascade(&request("hello"), "hello", decision(), &mut None)
             .await
             .unwrap();
         assert_eq!(out.tier, ComplexityTier::Standard);
@@ -3728,7 +3825,7 @@ mod tests {
 
         // Unreachable verifier: unverified, unchanged.
         let out = classifier
-            .cascade(&request("hello"), "hello", decision())
+            .cascade(&request("hello"), "hello", decision(), &mut None)
             .await
             .unwrap();
         assert_eq!(out.tier, ComplexityTier::Standard);
@@ -3738,7 +3835,7 @@ mod tests {
         // Disagreement with the Accept action: recorded, not raised.
         classifier.config.cascade.on_unverified = CascadeAction::Accept;
         let out = classifier
-            .cascade(&request("hello"), "hello", decision())
+            .cascade(&request("hello"), "hello", decision(), &mut None)
             .await
             .unwrap();
         assert_eq!(out.tier, ComplexityTier::Standard);
@@ -3760,7 +3857,7 @@ mod tests {
             None,
         );
         let out = classifier
-            .cascade(&request("hello"), "hello", at_threshold)
+            .cascade(&request("hello"), "hello", at_threshold, &mut None)
             .await
             .unwrap();
         assert_eq!(out.cascade.as_deref(), Some("local-verified"));
@@ -3776,7 +3873,7 @@ mod tests {
             None,
         );
         let out = classifier
-            .cascade(&request("hello"), "hello", hard)
+            .cascade(&request("hello"), "hello", hard, &mut None)
             .await
             .unwrap();
         assert_eq!(out.tier, ComplexityTier::Hard);
@@ -3794,7 +3891,7 @@ mod tests {
             None,
         );
         let out = classifier
-            .cascade(&request("hello"), "hello", reasoning)
+            .cascade(&request("hello"), "hello", reasoning, &mut None)
             .await
             .unwrap();
         assert_eq!(out.tier, ComplexityTier::Reasoning);
@@ -3812,13 +3909,13 @@ mod tests {
             None,
         );
         let out = classifier
-            .cascade(&request("hello"), "hello", confident)
+            .cascade(&request("hello"), "hello", confident, &mut None)
             .await
             .unwrap();
         assert_eq!(out.cascade, None);
         classifier.config.cascade.enabled = false;
         let out = classifier
-            .cascade(&request("hello"), "hello", decision())
+            .cascade(&request("hello"), "hello", decision(), &mut None)
             .await
             .unwrap();
         assert_eq!(out.cascade, None);

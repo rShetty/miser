@@ -1,15 +1,14 @@
 //! Prepared Jev quality and semantic cache questions, with a shared transport.
 
-use std::{borrow::Cow, fmt, time::Duration};
+use std::{borrow::Cow, fmt};
 
-use bytes::{Bytes, BytesMut};
+use miser_classifier::jev::{self, Failure};
 use miser_types::{ChatCompletionRequest, ClassifierEndpointConfig, MessageContent};
-use reqwest::{StatusCode, header::CONTENT_TYPE};
+use reqwest::StatusCode;
 use serde::Serialize;
 use serde_json::Value;
 
 const MAX_INPUT_CHARS: usize = 3000;
-const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
 const CRITERIA: [&str; 5] = [
     "Completely wrong, irrelevant, or empty - fails to address the prompt at all",
@@ -25,7 +24,7 @@ const EQUIVALENCE_INSTRUCTIONS: &str = "Decide whether both requests ask for the
 
 #[derive(Clone)]
 pub struct QualityJudge {
-    http: Result<reqwest::Client, Failure>,
+    timeout_ms: u64,
     url: String,
     model: String,
     api_key: String,
@@ -47,45 +46,6 @@ pub(super) struct Reply<T> {
     pub(super) result: Result<T, Failure>,
     pub(super) http_status: Option<StatusCode>,
     pub(super) body: Option<Value>,
-}
-
-impl<T> Reply<T> {
-    fn failed(failure: Failure, http_status: Option<StatusCode>) -> Self {
-        Self {
-            result: Err(failure),
-            http_status,
-            body: None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Failure {
-    Timeout,
-    Transport,
-    HttpError,
-    InvalidResponse,
-    ResponseLimit,
-}
-
-impl Failure {
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Timeout => "timeout",
-            Self::Transport => "transport",
-            Self::HttpError => "http_error",
-            Self::InvalidResponse => "invalid_response",
-            Self::ResponseLimit => "response_limit",
-        }
-    }
-
-    fn from_request_error(error: reqwest::Error) -> Self {
-        if error.is_timeout() {
-            Self::Timeout
-        } else {
-            Self::Transport
-        }
-    }
 }
 
 #[derive(Serialize)]
@@ -127,24 +87,9 @@ struct EquivalenceCriteria {
 
 impl QualityJudge {
     pub fn new(endpoint: &ClassifierEndpointConfig, api_key: String) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_millis(endpoint.timeout_ms))
-            // Do not replay judge inputs to an endpoint other than the one configured.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(Failure::from_request_error);
-        let base_url = endpoint.base_url.trim_end_matches('/');
-        let url = match endpoint.path.as_deref() {
-            Some("") | None => format!("{base_url}/evaluate"),
-            Some(path) if path.starts_with("http://") || path.starts_with("https://") => {
-                path.to_owned()
-            }
-            Some(path) if path.starts_with('/') => format!("{base_url}{path}"),
-            Some(path) => format!("{base_url}/{path}"),
-        };
         Self {
-            http,
-            url,
+            timeout_ms: endpoint.timeout_ms,
+            url: jev::endpoint_url(endpoint),
             model: endpoint.model.clone(),
             api_key,
         }
@@ -155,7 +100,7 @@ impl QualityJudge {
     }
 
     pub(super) fn has_key(&self) -> bool {
-        !self.api_key.is_empty()
+        !self.api_key.trim().is_empty()
     }
 
     pub(super) fn score_query(&self, prompt: &str, response: &str) -> Option<Query<f32>> {
@@ -217,36 +162,19 @@ impl QualityJudge {
     }
 
     pub(super) async fn send<T>(&self, query: Query<T>) -> Reply<T> {
-        let http = match &self.http {
-            Ok(http) => http,
-            Err(failure) => return Reply::failed(*failure, None),
-        };
-        let response = match http
-            .post(&self.url)
-            .header(CONTENT_TYPE, "application/json")
-            .bearer_auth(&self.api_key)
-            .body(query.body)
-            .send()
-            .await
-        {
-            Ok(response) => response,
-            Err(error) => return Reply::failed(Failure::from_request_error(error), None),
-        };
-        let status = response.status();
-        if !status.is_success() {
-            return Reply::failed(Failure::HttpError, Some(status));
-        }
-        let bytes = match read_body(response).await {
-            Ok(bytes) => bytes,
-            Err(failure) => return Reply::failed(failure, Some(status)),
-        };
-        let Ok(body) = serde_json::from_slice(&bytes) else {
-            return Reply::failed(Failure::InvalidResponse, Some(status));
+        let reply = jev::send(&self.url, &self.api_key, self.timeout_ms, query.body).await;
+        let result = if reply.status.is_some_and(|status| !status.is_success()) {
+            Err(Failure::HttpError)
+        } else {
+            match &reply.payload {
+                Ok(body) => (query.parse)(body).ok_or(Failure::InvalidResponse),
+                Err(failure) => Err(*failure),
+            }
         };
         Reply {
-            result: (query.parse)(&body).ok_or(Failure::InvalidResponse),
-            http_status: Some(status),
-            body: Some(body),
+            result,
+            http_status: reply.status,
+            body: reply.payload.ok(),
         }
     }
 }
@@ -258,45 +186,6 @@ fn overflow_index(text: &str) -> Option<usize> {
     text.char_indices()
         .nth(MAX_INPUT_CHARS)
         .map(|(index, _)| index)
-}
-
-async fn read_body(mut response: reqwest::Response) -> Result<Bytes, Failure> {
-    if response
-        .content_length()
-        .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
-    {
-        return Err(Failure::ResponseLimit);
-    }
-    let first = response
-        .chunk()
-        .await
-        .map_err(Failure::from_request_error)?
-        .ok_or(Failure::InvalidResponse)?;
-    if first.len() > MAX_RESPONSE_BYTES {
-        return Err(Failure::ResponseLimit);
-    }
-    let Some(mut chunk) = response
-        .chunk()
-        .await
-        .map_err(Failure::from_request_error)?
-    else {
-        return Ok(first);
-    };
-    let mut bytes = BytesMut::from(first);
-    loop {
-        if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
-            return Err(Failure::ResponseLimit);
-        }
-        bytes.extend_from_slice(&chunk);
-        match response
-            .chunk()
-            .await
-            .map_err(Failure::from_request_error)?
-        {
-            Some(next) => chunk = next,
-            None => return Ok(bytes.freeze()),
-        }
-    }
 }
 
 fn parse_score(body: &Value) -> Option<f32> {
