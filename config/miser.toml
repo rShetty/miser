@@ -32,6 +32,11 @@ output_usd_per_million = 1.60
 input_usd_per_million = 0.45
 output_usd_per_million = 2.00
 
+# Standard TypeSafe direct judge rate, excluding temporary discounts.
+[model_prices."jev-latest"]
+input_usd_per_million = 0.042
+output_usd_per_million = 0.0
+
 [classifier]
 # Which implementation runs classification: "rust" (default) or "blood"
 # (experiments/blood-classifier). Both use the same settings and result
@@ -73,7 +78,8 @@ minimum_score = 0.65
 escalate_on_failure = true
 # Jev (TypeSafe System One) as quality judge. Scores non-streaming responses
 # for correctness, completeness, and relevance using a typed score question.
-# Falls back to deterministic checks on failure. Key from JEV_API_KEY.
+# Falls back to deterministic checks with x-miser-judge: degraded on failure.
+# Key from JEV_API_KEY; reserve against the matching model_prices entry.
 [quality.judge]
 enabled = true
 model = "jev-latest"

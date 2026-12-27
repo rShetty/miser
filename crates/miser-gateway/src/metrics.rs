@@ -30,6 +30,8 @@ pub struct Metrics {
     /// Responses the Jev quality gate rejected, which were then retried one
     /// tier up. Counts only real gate escalations, so it measures the judge.
     pub quality_escalations_total: IntCounter,
+    pub judge_calls_total: IntCounterVec,
+    pub judge_skips_total: IntCounterVec,
     /// Requests whose tier was raised above the classifier's tier by a
     /// pre-flight floor (tools, low confidence, structured output, agentic
     /// task, tool history). No quality check runs for these, so they are
@@ -101,6 +103,20 @@ impl Metrics {
         let quality_escalations_total = IntCounter::new(
             "miser_quality_escalations_total",
             "Responses the Jev quality gate rejected, which were then retried one tier up.",
+        )?;
+        let judge_calls_total = IntCounterVec::new(
+            Opts::new(
+                "miser_judge_calls_total",
+                "Remote judge calls by purpose and outcome.",
+            ),
+            &["kind", "outcome"],
+        )?;
+        let judge_skips_total = IntCounterVec::new(
+            Opts::new(
+                "miser_judge_skips_total",
+                "Undispatched judge calls by purpose and reason.",
+            ),
+            &["kind", "outcome"],
         )?;
         let tier_floors_total = IntCounter::new(
             "miser_tier_floors_total",
@@ -185,6 +201,8 @@ impl Metrics {
         registry.register(Box::new(cache_misses_total.clone()))?;
         registry.register(Box::new(semantic_hits_total.clone()))?;
         registry.register(Box::new(quality_escalations_total.clone()))?;
+        registry.register(Box::new(judge_calls_total.clone()))?;
+        registry.register(Box::new(judge_skips_total.clone()))?;
         registry.register(Box::new(tier_floors_total.clone()))?;
         registry.register(Box::new(upstream_errors_total.clone()))?;
         registry.register(Box::new(dlp_findings_total.clone()))?;
@@ -210,6 +228,8 @@ impl Metrics {
             cache_misses_total,
             semantic_hits_total,
             quality_escalations_total,
+            judge_calls_total,
+            judge_skips_total,
             tier_floors_total,
             upstream_errors_total,
             catalog_failovers_total,

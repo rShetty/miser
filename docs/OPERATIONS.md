@@ -37,6 +37,8 @@ curl -fsS -H "Authorization: Bearer $MISER_METRICS_KEY" http://127.0.0.1:8787/me
 | `miser_tier_requests_total` | `tier` | Requests served per effective classification tier |
 | `miser_cache_hits_total` / `miser_cache_misses_total` | — | Exact-match response cache outcomes |
 | `miser_quality_escalations_total` | — | Quality-gate escalations, separate from pre-flight floor changes |
+| `miser_judge_calls_total` | `kind`, `outcome` | Dispatched quality and equivalence calls, including failures and cancellations |
+| `miser_judge_skips_total` | `kind`, `outcome` | Configured judge calls skipped for missing key, input limit, missing price, or budget |
 | `miser_tier_floors_total` | — | Initial tiers raised by pre-flight floors (tools, low confidence, structured output, agentic task, tool history) |
 | `miser_upstream_errors_total` | — | Failed or errored upstream provider responses |
 
@@ -93,6 +95,25 @@ quality retry reserves and settles separately.
 Reservations are refunded on upstream rejection or failure before response
 headers. A restart resets the cap counter; the persistent usage ledger is for
 reporting, not enforcement. The cap is not a provider-side spending limit.
+
+### Quality judge accounting
+
+A configured judge reserves against the same key budget as generation. Use
+`model_prices` (USD per million tokens) for the judge model or the optional
+blended fallback. The shipped [`jev-latest` rate](https://typesafe.ai/pricing)
+is for TypeSafe direct; check the rate for other endpoints. Judge usage settles
+using reported cost when available, or token usage and the configured rates.
+`judge_calls` in `/admin/usage/summary` and its rollups counts calls separately
+from completions. Token and cost totals include judge work, even when a judge
+validated a semantic cache hit and no generation was needed.
+
+`x-miser-judge: judged` indicates a remote verdict, not necessarily a passing
+score. `degraded` means at least one intended remote verdict was unavailable or
+skipped. Quality scoring then uses local checks; equivalence fails as a cache
+miss. The header is absent when no remote verdict was needed. Prompts over
+3,000 characters are not sent to the judge. Check the call and skip counters
+to distinguish provider failures from local limits. If a dispatched call is
+cancelled or its outcome is unknown, its estimate remains charged.
 
 ## Request extensions
 

@@ -107,8 +107,10 @@ and retains the better result when a successful retry improves the score.
 The configured Jev judge uses a typed `score` question. Five-level probabilities
 are converted to 0–1 by dividing the weighted mean of the 0–4 indices by four;
 a supported explicit score can also be parsed. Deterministic checks are used
-when a judge score is unavailable. Tool-only responses are not sent to the judge
-as if they were empty prose answers.
+when a judge score is unavailable. The response reports `x-miser-judge: degraded`
+in that case, not a passing remote verdict. Tool-only responses are not sent to
+the judge. Semantic cache hits that require remote equivalence are not served
+without a positive verdict.
 
 ## Provider adapter
 
