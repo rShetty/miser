@@ -1,3 +1,5 @@
+use std::io::{self, Write};
+
 use miser_types::{
     ChatCompletionRequest, ClientRequestExtension, ContentPart, KnownContentPart, MessageContent,
 };
@@ -105,22 +107,59 @@ fn pdf_parser_plugin(value: &Value) -> bool {
         )
 }
 
-/// A four-bytes-per-token approximation, including JSON structure around
-/// messages, tool definitions, and requested structured output. It is not a
-/// provider tokenizer or a guarantee about the eventual bill.
+const PROMPT_FIELDS: [&str; 5] = [
+    "messages",
+    "tools",
+    "functions",
+    "response_format",
+    "prediction",
+];
+
+/// A four-bytes-per-token approximation for uncapped usage reporting.
 pub(super) fn prompt_tokens(body: &Value) -> u64 {
-    [
-        "messages",
-        "tools",
-        "functions",
-        "response_format",
-        "prediction",
-    ]
-    .into_iter()
-    .filter_map(|name| body.get(name))
-    .map(estimated_bytes)
-    .sum::<u64>()
-    .div_ceil(4)
+    PROMPT_FIELDS
+        .into_iter()
+        .filter_map(|name| body.get(name))
+        .map(estimated_bytes)
+        .sum::<u64>()
+        .div_ceil(4)
+}
+
+/// Reserve one token per UTF-8 JSON byte (including escapes), with headroom
+/// for chat templates. This is conservative for ordinary byte-based text
+/// tokenization, not a provider guarantee. Media and plugins cannot use it.
+pub(super) fn budget_prompt_tokens(body: &Value) -> u64 {
+    let mut bytes = ByteCount::default();
+    for field in PROMPT_FIELDS
+        .into_iter()
+        .chain(["tool_choice", "function_call"])
+    {
+        if let Some(value) = body.get(field) {
+            serde_json::to_writer(&mut bytes, value).expect("counting JSON bytes cannot fail");
+        }
+    }
+    let entries = ["messages", "tools", "functions"]
+        .into_iter()
+        .filter_map(|field| body.get(field).and_then(Value::as_array))
+        .map(|items| items.len() as u64)
+        .sum::<u64>();
+    const REQUEST_FRAMING: u64 = 32;
+    const ENTRY_FRAMING: u64 = 16;
+    bytes.0 + REQUEST_FRAMING + ENTRY_FRAMING * entries
+}
+
+#[derive(Default)]
+struct ByteCount(u64);
+
+impl Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 fn estimated_bytes(value: &Value) -> u64 {

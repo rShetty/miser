@@ -59,6 +59,9 @@ struct Args {
     /// Run a labelled DLP detector corpus and report precision/recall per detector.
     #[arg(long)]
     dlp_eval: Option<String>,
+    /// Evaluate Aadhaar enforcement on the pinned Obscura India synthetic JSONL.
+    #[arg(long, conflicts_with_all = ["dlp", "dlp_eval", "dlp_entities_eval", "quality"])]
+    dlp_aadhaar_heldout: Option<String>,
     /// Compare candidate-only and contextual DLP entity detection on a labelled span corpus.
     #[arg(long, conflicts_with_all = ["dlp", "dlp_eval", "quality"])]
     dlp_entities_eval: Option<String>,
@@ -113,6 +116,9 @@ struct Case {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    if let Some(path) = args.dlp_aadhaar_heldout.as_deref() {
+        return dlp::run_aadhaar_heldout(path);
+    }
     if let Some(path) = args.dlp_entities_eval.as_deref() {
         return dlp_entities::run(path, args.dlp_entities_samples);
     }

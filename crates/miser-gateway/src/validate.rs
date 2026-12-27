@@ -1,4 +1,7 @@
-use miser_types::{ClassifierEndpointConfig, ComplexityTier, GatewayConfig};
+use miser_types::{
+    ClassifierConfig, ClassifierEndpointConfig, ClassifierEngine, ClassifierMode, ComplexityTier,
+    GatewayConfig,
+};
 
 /// Classifier stages the gateway knows how to execute. Anything else is a
 /// config typo that would silently disable part of the pipeline.
@@ -100,9 +103,22 @@ pub fn validate_config(config: &GatewayConfig) -> Result<(), String> {
         &config.classifier.cloud_llm,
         &mut errors,
     );
-    validate_endpoint("classifier.jev", &config.classifier.jev, &mut errors);
+    let classifier_jev = uses_classifier_jev(&config.classifier);
+    validate_evaluation(
+        "classifier.jev",
+        &config.classifier.jev,
+        classifier_jev,
+        config,
+        &mut errors,
+    );
+    if classifier_jev
+        && config.classifier.jev.enabled
+        && config.classifier.engine == ClassifierEngine::Blood
+    {
+        errors.push("gateway Jev metering requires classifier.engine = 'rust'; otherwise disable the classifier Jev mode and verification cascade".into());
+    }
     if let Some(judge) = &config.quality.judge {
-        validate_endpoint("quality.judge", judge, &mut errors);
+        validate_evaluation("quality.judge", judge, true, config, &mut errors);
     }
 
     for (field, value) in [
@@ -187,6 +203,47 @@ pub fn validate_config(config: &GatewayConfig) -> Result<(), String> {
             "invalid configuration:\n  - {}",
             errors.join("\n  - ")
         ))
+    }
+}
+
+pub(super) fn uses_classifier_jev(classifier: &ClassifierConfig) -> bool {
+    classifier.mode == ClassifierMode::Jev || classifier.cascade.enabled
+}
+
+fn validate_evaluation(
+    prefix: &str,
+    endpoint: &ClassifierEndpointConfig,
+    selected: bool,
+    config: &GatewayConfig,
+    errors: &mut Vec<String>,
+) {
+    validate_endpoint(prefix, endpoint, errors);
+    if !endpoint.enabled {
+        return;
+    }
+    if let Some(path) = endpoint.path.as_deref() {
+        let field = format!("{prefix}.path");
+        if path.starts_with("http://") || path.starts_with("https://") {
+            validate_base_url(&field, path, true, errors);
+        } else if path.starts_with("//")
+            || path.contains(['?', '#', '\\'])
+            || path.contains("://")
+            || path.chars().any(char::is_whitespace)
+        {
+            errors.push(format!(
+                "{field} must be a relative path or an HTTP(S) URL, without a query or fragment"
+            ));
+        }
+    }
+    if selected
+        && !endpoint.model.trim().is_empty()
+        && config.price_per_1k_usd.is_none()
+        && !config.model_prices.contains_key(&endpoint.model)
+    {
+        errors.push(format!(
+            "{prefix}.model has no price; configure model_prices for {:?} or set price_per_1k_usd",
+            endpoint.model
+        ));
     }
 }
 
@@ -297,6 +354,25 @@ mod tests {
                     .contains("model_prices.test/trivial")
             );
         }
+    }
+
+    #[test]
+    fn blood_is_rejected_only_when_gateway_config_enables_jev_dispatch() {
+        let mut config = base_config();
+        config.classifier.engine = ClassifierEngine::Blood;
+        config.classifier.jev.enabled = true;
+        config.classifier.jev.base_url = "https://example.com/v1".into();
+        config.classifier.jev.model = "test/jev".into();
+        config.price_per_1k_usd = Some(0.001);
+        assert_eq!(validate_config(&config), Ok(()));
+        config.classifier.cascade.enabled = true;
+        assert!(
+            validate_config(&config)
+                .unwrap_err()
+                .contains("requires classifier.engine = 'rust'")
+        );
+        config.classifier.jev.enabled = false;
+        assert_eq!(validate_config(&config), Ok(()));
     }
 
     #[test]

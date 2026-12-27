@@ -15,7 +15,7 @@ use miser_types::{ChatCompletionRequest, ClassificationResult, ClassifierConfig,
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
-use crate::{ClassifierBackend, ClassifierError};
+use crate::{ClassifierBackend, ClassifierError, JevMeter};
 
 const EXPORT_NAME: &[u8] = b"miser_blood_classify\0";
 const OUTPUT_CAPACITY: usize = 256 * 1024;
@@ -247,6 +247,21 @@ impl ClassifierBackend for BloodClassifier {
             })
         })
         .await?
+    }
+
+    async fn classify_metered(
+        &self,
+        request: &ChatCompletionRequest,
+        _meter: &mut dyn JevMeter,
+    ) -> Result<ClassificationResult, ClassifierError> {
+        if self.config.jev.enabled
+            && (self.config.mode == ClassifierMode::Jev || self.config.cascade.enabled)
+        {
+            return Err(ClassifierError::Backend(
+                "gateway Jev metering requires classifier.engine = 'rust'".into(),
+            ));
+        }
+        self.classify(request).await
     }
 
     fn mode_name(&self) -> &'static str {

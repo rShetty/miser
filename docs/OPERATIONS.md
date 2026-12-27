@@ -14,8 +14,8 @@ curl -fsS http://127.0.0.1:8787/health/ready
 
 Miser's default classifier is Jev, TypeSafe's System One evaluation model, reached at `https://api.typesafe.ai/v1/systemone` with model `jev-latest` (config: `[classifier.jev]`). Operationally it behaves like a dependency of the request path:
 
-- **Key**: `JEV_API_KEY` comes from the service environment. Rotate it in the TypeSafe Console, update the env file, and restart `miser`. Missing, empty or invalid credentials cause fallback to the heuristic and a warning in the logs.
-- **Detecting fallback**: check `x-miser-classifier` on fresh completions and the gateway log. `heuristic` in Jev mode can indicate a disabled endpoint, bad or missing credentials, a timeout, or a failed or malformed provider response.
+- **Key**: set `classifier.jev.api_key` or `JEV_API_KEY` in the service environment. Rotate the key in the TypeSafe Console, update the configuration or env file, and restart `miser`. Without a credential, the gateway logs what to set and falls back to the heuristic. A malformed credential fails startup; a well-formed credential rejected by the endpoint causes fallback and a warning when first used.
+- **Detecting fallback**: check `x-miser-judge` on every chat completion response, `x-miser-classifier` on fresh completions, and the gateway log. `heuristic` in Jev mode can indicate a disabled endpoint, bad or missing credentials, insufficient remaining budget, a timeout, or a failed or malformed provider response.
 - **Timeout**: `[classifier.jev].timeout_ms` is 3000 in the shipped config. Measure classifier-only latency with the evaluator and compare it with request and upstream latency. The gateway does not expose a per-stage timing header.
 - **Cost**: the evaluator estimates `classification_cost_usd` from provider token counts and its `--price-in` / `--price-out` settings. Estimates are not an invoice and exclude any separate quality or equivalence judge calls.
 
@@ -83,37 +83,60 @@ without a table entry, including catalog failover models. If no prices are
 configured, the admin API rejects new budget settings. A capped key cannot
 forward to an unpriced model: it receives `503 budget_pricing_unavailable`.
 
-For each attempt, Miser reserves estimated prompt cost plus the cost of the
-effective output limit for every choice. If the projected charge, including
-in-flight reservations, does not fit, Miser returns `402` without forwarding.
+For each generation attempt, Miser reserves one input token per UTF-8 JSON
+byte of the prompt and schemas, plus chat-template headroom, and the effective
+output limit for every choice. Attachments (including image URLs) and plugins
+are rejected for capped keys because their billed tokens cannot be inferred
+from the request bytes. If the projected charge, including in-flight
+reservations, does not fit, Miser returns `402` without forwarding. A quality
+retry reserves and settles separately.
+
 [OpenRouter's `usage.cost`](https://openrouter.ai/docs/cookbook/administration/usage-accounting)
-then sets the charge in both the budget and usage report, including in streams.
-If cost is absent, Miser uses the configured rates and falls back to estimates
-only for missing token counts. Actual charges can exceed the reservation; a
-quality retry reserves and settles separately.
+sets the settled charge in both the budget and usage report, including in
+streams. If cost is absent, Miser uses the configured rates and falls back to
+the reservation counts only for missing token counts. The text reservation is
+conservative, not a provider guarantee. If a provider bills more than reserved,
+new admissions stop while settled charges plus pending reservations are at or
+above the cap. Within a process, the excess can grow only by the unreserved
+portion of costs for attempts admitted before the cap was crossed, including
+the attempt that crossed it. The global concurrency limit bounds how many
+attempts are in flight; it cannot bound how much the provider charges for an
+individual attempt.
 
 Reservations are refunded on upstream rejection or failure before response
 headers. A restart resets the cap counter; the persistent usage ledger is for
 reporting, not enforcement. The cap is not a provider-side spending limit.
 
-### Quality judge accounting
+### Jev judge accounting
 
-A configured judge reserves against the same key budget as generation. Use
-`model_prices` (USD per million tokens) for the judge model or the optional
-blended fallback. The shipped [`jev-latest` rate](https://typesafe.ai/pricing)
-is for TypeSafe direct; check the rate for other endpoints. Judge usage settles
-using reported cost when available, or token usage and the configured rates.
-`judge_calls` in `/admin/usage/summary` and its rollups counts calls separately
-from completions. Token and cost totals include judge work, even when a judge
-validated a semantic cache hit and no generation was needed.
+Every gateway Jev call, including classification, cascade verification,
+quality scoring and semantic equivalence, reserves against the same key budget
+as generation. Configure `model_prices` (USD per million tokens) for each active
+Jev model or set `price_per_1k_usd`; the gateway rejects active unpriced Jev
+configuration at startup. The shipped [`jev-latest` rate](https://typesafe.ai/pricing)
+is for TypeSafe direct; check the rate for other endpoints. Remote gateway Jev
+classification and verification require `classifier.engine = "rust"`.
 
-`x-miser-judge: judged` indicates a remote verdict, not necessarily a passing
-score. `degraded` means at least one intended remote verdict was unavailable or
-skipped. Quality scoring then uses local checks; equivalence fails as a cache
-miss. The header is absent when no remote verdict was needed. Prompts over
-3,000 characters are not sent to the judge. Check the call and skip counters
-to distinguish provider failures from local limits. If a dispatched call is
-cancelled or its outcome is unknown, its estimate remains charged.
+Usage settles against the provider's reported cost, or token usage and the
+configured rates. A provider rejection with no reported usage releases the
+reservation. A cancellation, unknown call outcome, or successful reply without
+usage keeps the estimate. `judge_calls` in `/admin/usage/summary` counts each
+individual call separately from completions; token and cost totals include
+judges even if generation fails or is not needed.
+
+Every chat completion response, including stream headers, cache hits, errors
+and DLP blocks, carries `x-miser-judge`:
+
+- `judged`: a remote verdict was received; it need not be a passing verdict.
+- `degraded`: at least one intended verdict was unavailable or skipped. The
+  classifier or quality gate uses local checks, and unavailable semantic
+  equivalence is treated as a cache miss.
+- `not-run`: no remote verdict was needed or reached, as with an exact cache
+  hit or an input blocked before evaluation.
+
+Prompts over 3,000 characters are not sent for quality scoring or equivalence.
+Check judge call and skip counters to distinguish provider failures from local
+limits.
 
 ## Availability limits
 

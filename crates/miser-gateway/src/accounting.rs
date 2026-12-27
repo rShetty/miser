@@ -70,9 +70,15 @@ impl Estimate {
             .unwrap_or_else(|| self.estimated_usage())
     }
 
-    pub(super) fn read_evaluation(self, body: Option<&Value>) -> Usage {
+    pub(super) fn read_evaluation(self, body: Option<&Value>, rejected: bool) -> Usage {
         body.and_then(|body| self.reported_usage(body, ["input_tokens", "output_tokens"]))
-            .unwrap_or_else(|| self.estimated_usage())
+            .unwrap_or_else(|| {
+                if rejected {
+                    Usage::default()
+                } else {
+                    self.estimated_usage()
+                }
+            })
     }
 
     pub(super) fn read_response(self, content_type: &str, body: &[u8]) -> Usage {

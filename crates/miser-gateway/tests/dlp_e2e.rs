@@ -2219,6 +2219,93 @@ async fn dlp_v2_routes_shadow_and_local_entities() {
     harness.shutdown().await;
 }
 
+#[tokio::test]
+async fn dlp_large_context_respects_policy_limits_and_scans_the_entire_prompt() {
+    const STRICT_LIMIT: usize = 48 * 1024;
+    const DEFAULT_LIMIT: usize = 64 * 1024;
+    const LARGE_LIMIT: usize = 192 * 1024;
+    let harness = Harness::start().await;
+    let policy = json!({
+        "mode": "enforce", "direction": "input", "experimental_pii": true,
+        "on_match": "redact", "rules": ["person_name"]
+    });
+    for (name, limit) in [
+        ("contextual-default", None),
+        ("contextual-strict", Some(STRICT_LIMIT)),
+        ("contextual-large", Some(LARGE_LIMIT)),
+    ] {
+        let mut body = policy.clone();
+        if let Some(limit) = limit {
+            body["max_context_bytes"] = json!(limit);
+        }
+        let (status, response) = harness
+            .admin_json("PUT", &format!("/admin/dlp/policies/{name}"), body)
+            .await;
+        assert_eq!(status, StatusCode::OK, "policy update failed: {response}");
+    }
+    for limit in [0, 1_048_577] {
+        let mut invalid = policy.clone();
+        invalid["max_context_bytes"] = json!(limit);
+        let (status, _) = harness
+            .admin_json("PUT", "/admin/dlp/policies/contextual-large", invalid)
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let default = harness.create_key(Some("contextual-default")).await;
+    let strict = harness.create_key(Some("contextual-strict")).await;
+    let large = harness.create_key(Some("contextual-large")).await;
+
+    let line = "ordinary review notes and draft text.\n";
+    let mut prompt = line.repeat(LARGE_LIMIT.div_ceil(line.len()));
+    prompt.truncate(LARGE_LIMIT);
+    let clean = harness.chat(&large, &prompt, false).await;
+    assert_eq!(clean.status(), StatusCode::OK);
+    assert_eq!(header(&clean, "x-miser-dlp"), Some("clean"));
+    assert_eq!(harness.last_upstream_content().await, prompt);
+
+    prompt.push('!');
+    for (key, text) in [
+        (&strict, &prompt[..STRICT_LIMIT + 1]),
+        (&default, &prompt[..DEFAULT_LIMIT + 1]),
+        (&large, prompt.as_str()),
+    ] {
+        let denied = harness.chat(key, text, false).await;
+        assert_eq!(denied.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            denied.json::<Value>().await.unwrap()["error"]["code"],
+            "dlp_scan_limit_exceeded"
+        );
+    }
+    assert_eq!(harness.upstream_count().await, 1);
+    prompt.pop();
+
+    // One synthetic entity spans the old 64 KiB boundary; the other is far
+    // into the document with more than 16 KiB of ordinary text after it.
+    let marker = "\npatient: Alvina Testvale.\n";
+    for offset in [DEFAULT_LIMIT - "\npatient: Alvina ".len(), 175 * 1024] {
+        prompt.replace_range(offset..offset + marker.len(), marker);
+    }
+    let redacted = harness.chat(&large, &prompt, false).await;
+    assert_eq!(redacted.status(), StatusCode::OK);
+    assert_eq!(header(&redacted, "x-miser-dlp"), Some("redacted"));
+    assert_eq!(
+        harness.last_upstream_content().await,
+        prompt.replace("Alvina Testvale", "[REDACTED:person_name]")
+    );
+
+    harness
+        .patch_dlp(json!({"max_scan_bytes": 128 * 1024}))
+        .await;
+    let denied = harness.chat(&large, &prompt, false).await;
+    assert_eq!(denied.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        denied.json::<Value>().await.unwrap()["error"]["code"],
+        "dlp_scan_limit_exceeded"
+    );
+    assert_eq!(harness.upstream_count().await, 2);
+    harness.shutdown().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn dlp_nlp_batches_labels_and_keeps_enforcement_fail_closed() {

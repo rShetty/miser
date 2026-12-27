@@ -874,6 +874,10 @@ pub struct DlpPolicyConfig {
     pub bounded_stream: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub experimental_pii: Option<bool>,
+    /// Aggregate UTF-8 bytes for experimental contextual scoring, including
+    /// normalized and decoded text. The engine defaults to 64 KiB.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_context_bytes: Option<usize>,
     /// Legacy shorthand for the built-in person-name fallback.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub nlp_fallback: bool,
@@ -954,6 +958,9 @@ pub struct DlpRuleConfig {
     pub pattern: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validate: Option<String>,
+    /// Minimum positive Aadhaar context score: 1 for nearby, 2 for directly associated (default).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aadhaar_context_threshold: Option<u8>,
 }
 
 impl DlpSeverity {

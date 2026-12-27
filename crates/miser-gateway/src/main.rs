@@ -223,36 +223,8 @@ async fn main() -> anyhow::Result<()> {
             "budgeted API keys cannot use unpriced routes; configure model_prices or price_per_1k_usd"
         );
     }
-    let mut classifier_config = config.classifier.clone();
-    if classifier_config
-        .jev
-        .api_key
-        .as_deref()
-        .unwrap_or_default()
-        .is_empty()
-    {
-        if let Ok(jev_key) = std::env::var("JEV_API_KEY") {
-            if !jev_key.is_empty() {
-                classifier_config.jev.api_key = Some(jev_key);
-            }
-        }
-    }
-    if classifier_config.mode == miser_types::ClassifierMode::Jev
-        && classifier_config
-            .jev
-            .api_key
-            .as_deref()
-            .unwrap_or_default()
-            .is_empty()
-    {
-        tracing::warn!(
-            "classifier.mode is 'jev' but no JEV_API_KEY is configured; \
-             every classification will fall back to the heuristic until a key is set"
-        );
-    }
-    // The quality judge shares the Jev evaluation endpoint; when the
-    // quality config has no key of its own, fall back to the classifier's
-    // (env-resolved) key rather than silently disabling the judge.
+    let (classifier_config, quality_judge) =
+        judge_runtime::configure(&config, std::env::var("JEV_API_KEY").ok().as_deref())?;
     let metrics = Arc::new(metrics::Metrics::new()?);
     let approval =
         dlp_approval::DlpApprovalConfig::from_env(&admin_key).map_err(anyhow::Error::msg)?;
@@ -260,25 +232,6 @@ async fn main() -> anyhow::Result<()> {
         DlpRuntime::new_with_approval(config.dlp.clone(), Arc::clone(&metrics), approval)
             .map_err(anyhow::Error::msg)?,
     );
-    let quality_judge = config
-        .quality
-        .judge
-        .as_ref()
-        .filter(|judge| judge.enabled && !judge.base_url.is_empty() && !judge.model.is_empty())
-        .map(|judge| {
-            let api_key = judge
-                .api_key
-                .clone()
-                .filter(|key| !key.trim().is_empty())
-                .or_else(|| classifier_config.jev.api_key.clone())
-                .unwrap_or_default();
-            judge::QualityJudge::new(judge, api_key)
-        });
-    if quality_judge.as_ref().is_some_and(|judge| !judge.has_key()) {
-        tracing::warn!(
-            "quality judge configured without a credential; remote judging is unavailable"
-        );
-    }
     let state = AppState {
         config_path: Some(config_path),
         classifier: create_classifier(classifier_config)?,
@@ -1066,6 +1019,7 @@ fn build_router(state: AppState) -> Router {
                 }))
                 .layer(TimeoutLayer::new(request_timeout)),
         )
+        .layer(axum::middleware::from_fn(judge_runtime::report))
 }
 
 /// Turns tower layer errors (per-request timeouts) into JSON responses.
@@ -1117,6 +1071,7 @@ async fn completions(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<request_auth::CompletionIdentity>,
     Extension(limits): Extension<Arc<request_limits::RequestLimits>>,
+    Extension(judge_status): Extension<Arc<judge_runtime::ResponseStatus>>,
     Json(mut request): Json<ChatCompletionRequest>,
 ) -> Result<Response, (StatusCode, Json<Value>)> {
     let started = Instant::now();
@@ -1141,12 +1096,13 @@ async fn completions(
             }
         }
     }
+    let budgeted = authenticated_key
+        .as_ref()
+        .is_some_and(|key| key.monthly_budget_usd.is_some());
     let choices = request_controls::constrain(
         &mut request,
         &state.config.provider.allowed_client_extensions,
-        authenticated_key
-            .as_ref()
-            .is_some_and(|key| key.monthly_budget_usd.is_some()),
+        budgeted,
     )
     .map_err(|message| auth::json_error(message, StatusCode::BAD_REQUEST))?;
     let request_id = Uuid::new_v4().to_string();
@@ -1365,6 +1321,7 @@ async fn completions(
         authenticated_key.as_ref().expect("completion identity"),
         &requested_model,
         &request_id,
+        &judge_status,
     );
     if let Some((prompt, partition, embedding)) = &semantic_request {
         if let Some(hit) = state
@@ -1428,9 +1385,6 @@ async fn completions(
                 }
                 if dlp_enabled {
                     response = response.header("x-miser-dlp", dlp_verdict.as_str());
-                }
-                if let Some(outcome) = judge.header() {
-                    response = response.header("x-miser-judge", outcome);
                 }
                 return response
                     .header(
@@ -1505,7 +1459,7 @@ async fn completions(
         vault_deadline,
         state
             .classifier
-            .classify(classifier_copy.as_ref().unwrap_or(&request)),
+            .classify_metered(classifier_copy.as_ref().unwrap_or(&request), &mut judge),
     )
     .await?
     .map_err(|error| match error {
@@ -1568,7 +1522,7 @@ async fn completions(
     let estimate = accounting::Estimate::for_model(
         &state.config,
         &route.model,
-        apply_route(&mut body, &request, &route, choices),
+        apply_route(&mut body, &request, &route, choices, budgeted),
     );
     let key = authenticated_key.as_ref();
     let (upstream, reservation) = before_vault_expiry(
@@ -1672,7 +1626,7 @@ async fn completions(
                             let estimate = accounting::Estimate::for_model(
                                 &state.config,
                                 model,
-                                apply_route(&mut body, &request, &next_route, choices),
+                                apply_route(&mut body, &request, &next_route, choices, budgeted),
                             );
                             if let Ok((retry, reservation)) = state
                                 .forward_completion(body, escalated_tier, model, key, estimate)
@@ -1836,9 +1790,6 @@ async fn completions(
         if dlp_enabled {
             response = response.header("x-miser-dlp", dlp_verdict.as_str());
         }
-        if let Some(outcome) = judge.header() {
-            response = response.header("x-miser-judge", outcome);
-        }
         return classification_headers(response, &classification, classified_tier, tier_floor)
             .header(
                 "x-miser-request-id",
@@ -1860,6 +1811,8 @@ async fn completions(
             .body(axum::body::Body::from(payload))
             .map_err(internal);
     }
+    // Streaming owns the key and attribution; no more judge calls run here.
+    drop(judge);
     let status = upstream.status();
     let safe_headers = safe_response_headers(upstream.headers());
     let content_type = safe_headers
@@ -2307,6 +2260,7 @@ fn apply_route(
     request: &ChatCompletionRequest,
     route: &miser_types::TierModelRouteConfig,
     choices: u64,
+    budgeted: bool,
 ) -> (u64, u64) {
     body["model"] = Value::String(route.model.clone());
     let requested_limit = request.max_completion_tokens.or(request.max_tokens);
@@ -2339,10 +2293,12 @@ fn apply_route(
             body["temperature"] = json!(temperature);
         }
     }
-    (
-        request_controls::prompt_tokens(body),
-        u64::from(limit) * choices,
-    )
+    let prompt = if budgeted {
+        request_controls::budget_prompt_tokens(body)
+    } else {
+        request_controls::prompt_tokens(body)
+    };
+    (prompt, u64::from(limit) * choices)
 }
 
 #[derive(Clone, Copy)]
@@ -4797,7 +4753,8 @@ mod integration_tests {
     {
         let upstream =
             spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
-        let result = json!({"answers":{"equivalence":{"choice":"equivalent"}}, "usage":{"input_tokens":30,"output_tokens":2,"cost":0.00095}});
+        let judge_cost = 0.00085;
+        let result = json!({"answers":{"equivalence":{"choice":"equivalent"}}, "usage":{"input_tokens":30,"output_tokens":2,"cost":judge_cost}});
         let remote = spawn_mock_upstream(
             Duration::ZERO,
             StatusCode::OK,
@@ -4813,13 +4770,21 @@ mod integration_tests {
                 config.price_per_1k_usd = Some(0.001);
             });
         attach_mock_judge(&mut state, &remote, "fixture-judge-key");
+        // Leave enough balance for the conservative chat reservation, but
+        // not a third remote equivalence check after the billed cache hit.
+        state
+            .config
+            .model_prices
+            .get_mut("test/judge")
+            .unwrap()
+            .input_usd_per_million = 0.25;
         let (id, key) = state
             .auth
             .create_key_full("tenant", "cli", vec![], None, Some(0.001), None)
             .unwrap();
         let app = build_router(state);
         for (separator, cache, judge) in [
-            (" ", "miss", None),
+            (" ", "miss", Some("not-run")),
             ("  ", "hit-semantic", Some("judged")),
             ("   ", "miss", Some("degraded")),
         ] {
@@ -4854,9 +4819,333 @@ mod integration_tests {
         assert_eq!(summary["by_key"][id.as_str()]["judge_calls"], 1);
         let judge = &summary["by_model"]["test/judge"];
         assert_eq!(judge["requests"], 0);
-        assert_eq!(judge["cost_usd"], 0.00095);
+        assert_eq!(judge["cost_usd"], judge_cost);
         assert_eq!(judge["prompt_tokens"], 30);
         assert_eq!(judge["completion_tokens"], 2);
+    }
+
+    fn attach_classifier_jev(config: &mut GatewayConfig, remote: &MockUpstream) {
+        config.classifier.mode = miser_types::ClassifierMode::Jev;
+        config.classifier.jev = miser_types::ClassifierEndpointConfig {
+            enabled: true,
+            model: "test/jev-classifier".into(),
+            base_url: remote.base_url.clone(),
+            api_key: Some("fixture-jev-key".into()),
+            path: Some("/chat/completions".into()),
+            timeout_ms: 1000,
+            extra: Default::default(),
+        };
+        config.model_prices.insert(
+            config.classifier.jev.model.clone(),
+            miser_types::ModelPrice {
+                input_usd_per_million: 0.10,
+                output_usd_per_million: 0.0,
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn classifier_jev_charges_the_key_once_and_skips_when_its_budget_is_insufficient() {
+        let upstream =
+            spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
+        let billed = 0.004;
+        let reply = json!({
+            "answers": {"tier": {"choice": "simple", "confidence": 0.95}},
+            "usage": {"input_tokens": 40, "output_tokens": 6, "cost": billed}
+        });
+        let remote = spawn_mock_upstream(
+            Duration::ZERO,
+            StatusCode::OK,
+            "application/json",
+            Some(reply.to_string()),
+        )
+        .await;
+        let state = test_state_with(TEST_COMPLETION_ADMIN, upstream.base_url.clone(), |config| {
+            attach_classifier_jev(config, &remote);
+            config.cache.enabled = true;
+            config.cache.semantic_enabled = false;
+            config.quality.enabled = false;
+            config.price_per_1k_usd = Some(0.001);
+        });
+        let (id, key) = state
+            .auth
+            .create_key_full("tenant", "cli", vec![], None, Some(0.0042), None)
+            .unwrap();
+        let app = build_router(state);
+        for (prompt, cache, judge, classifier) in [
+            ("hello", "miss", "judged", Some("jev")),
+            ("hello", "hit-exact", "not-run", None),
+            ("hi", "miss", "degraded", Some("heuristic")),
+        ] {
+            let mut request = user_prompt(prompt);
+            request["max_tokens"] = json!(8);
+            let (status, headers, body) = send_raw(
+                app.clone(),
+                "POST",
+                metrics::COMPLETIONS_ROUTE,
+                Some(&key),
+                Some(request),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            assert_eq!(response_header(&headers, "x-miser-cache"), Some(cache));
+            assert_eq!(response_header(&headers, "x-miser-judge"), Some(judge));
+            assert_eq!(response_header(&headers, "x-miser-classifier"), classifier);
+        }
+        assert_eq!(remote.requests().await.len(), 1);
+        assert_eq!(upstream.requests().await.len(), 2);
+        let (status, summary) = send(
+            app.clone(),
+            "GET",
+            "/admin/usage/summary",
+            Some(TEST_COMPLETION_ADMIN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(summary["requests"], 3);
+        assert_eq!(summary["judge_calls"], 1);
+        assert_eq!(summary["by_key"][id.as_str()]["judge_calls"], 1);
+        let classifier = &summary["by_model"]["test/jev-classifier"];
+        assert_eq!(classifier["cost_usd"], billed);
+        assert_eq!(classifier["prompt_tokens"], 40);
+        assert_eq!(classifier["completion_tokens"], 6);
+        let (_, _, metrics) = send_text(app, "GET", "/metrics", TEST_COMPLETION_ADMIN).await;
+        assert!(
+            metrics
+                .contains("miser_judge_skips_total{kind=\"classification\",outcome=\"budget\"} 1")
+        );
+    }
+
+    #[tokio::test]
+    async fn each_classifier_attempt_settles_even_when_generation_fails() {
+        let upstream = spawn_mock_upstream(
+            Duration::ZERO,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "application/json",
+            None,
+        )
+        .await;
+        let remote = spawn_mock_upstream(
+            Duration::ZERO, StatusCode::OK, "application/json",
+            Some(json!({"answers":{"tier_is_right":{"noul":0.99}},"usage":{"input_tokens":30,"output_tokens":2}}).to_string()),
+        ).await;
+        let state = test_state_with(TEST_COMPLETION_ADMIN, upstream.base_url.clone(), |config| {
+            attach_classifier_jev(config, &remote);
+            config.classifier.cascade.enabled = true;
+            config.classifier.cascade.verify_below = 1.0;
+            config.cache.enabled = false;
+            config.price_per_1k_usd = Some(0.001);
+        });
+        let (id, key) = state
+            .auth
+            .create_key_full("tenant", "cli", vec![], None, Some(1.0), None)
+            .unwrap();
+        let app = build_router(state);
+        let (status, headers, _) = send_raw(
+            app.clone(),
+            "POST",
+            metrics::COMPLETIONS_ROUTE,
+            Some(&key),
+            Some(user_prompt("hello")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        // The primary evaluation had no tier verdict; subsequent verification
+        // was valid, but cannot hide the earlier degradation.
+        assert_eq!(response_header(&headers, "x-miser-judge"), Some("degraded"));
+        let calls = remote.requests().await;
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0]["questions"].get("tier").is_some());
+        assert!(calls[1]["questions"].get("tier_is_right").is_some());
+        let (status, summary) = send(
+            app.clone(),
+            "GET",
+            "/admin/usage/summary",
+            Some(TEST_COMPLETION_ADMIN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(summary["by_key"][id.as_str()]["judge_calls"], 2);
+        let classifier = &summary["by_model"]["test/jev-classifier"];
+        assert_eq!(classifier["prompt_tokens"], 60);
+        assert_eq!(classifier["completion_tokens"], 4);
+        assert!((classifier["cost_usd"].as_f64().unwrap() - 6e-6).abs() < 1e-12);
+        let (_, _, metrics) = send_text(app, "GET", "/metrics", TEST_COMPLETION_ADMIN).await;
+        assert!(metrics.contains(
+            "miser_judge_calls_total{kind=\"classification\",outcome=\"invalid_response\"} 1"
+        ));
+        assert!(
+            metrics.contains("miser_judge_calls_total{kind=\"verification\",outcome=\"ok\"} 1")
+        );
+    }
+
+    #[tokio::test]
+    async fn judge_status_survives_streaming_and_dlp_short_circuits() {
+        let remote = spawn_mock_upstream(
+            Duration::ZERO,
+            StatusCode::UNAUTHORIZED,
+            "application/json",
+            Some(
+                json!({"error": {"message": "invalid test credential"}, "usage": {"cost": 0.001}})
+                    .to_string(),
+            ),
+        )
+        .await;
+        let secret = "SYNTHETIC-BLOCK-MARKER";
+        for blocked in [false, true] {
+            let sse = sse_chat_body(&[if blocked { secret } else { "mock reply" }]);
+            let upstream = spawn_mock_upstream(
+                Duration::ZERO,
+                StatusCode::OK,
+                "text/event-stream",
+                Some(sse),
+            )
+            .await;
+            let state = test_state_with(
+                TEST_COMPLETION_ADMIN,
+                upstream.base_url.clone(),
+                |config| {
+                    attach_classifier_jev(config, &remote);
+                    config.dlp = dlp_config(
+                        "enforce",
+                        "both",
+                        json!({
+                            "both": {
+                                "direction": "both",
+                                "on_match": "block",
+                                "rules": {"fixture": {"pattern": secret, "action": "block", "severity": "critical"}}
+                            }
+                        }),
+                    );
+                },
+            );
+            let ledger = Arc::clone(&state.usage);
+            let app = build_router(state);
+            let key = dlp_key(&app, TEST_COMPLETION_ADMIN, None).await;
+            let mut request = user_prompt("hello");
+            request["stream"] = json!(true);
+            let (status, headers, body) = send_raw(
+                app.clone(),
+                "POST",
+                metrics::COMPLETIONS_ROUTE,
+                Some(&key),
+                Some(request),
+            )
+            .await;
+            assert_eq!(response_header(&headers, "x-miser-judge"), Some("degraded"));
+            if blocked {
+                assert_eq!(status, StatusCode::FORBIDDEN);
+                assert_eq!(response_header(&headers, "x-miser-dlp"), Some("blocked"));
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["error"]["code"], "dlp_blocked_output");
+            } else {
+                assert_eq!(status, StatusCode::OK);
+                assert!(String::from_utf8_lossy(&body).contains("data: [DONE]"));
+                let (status, headers, _) = send_raw(
+                    app.clone(),
+                    "POST",
+                    metrics::COMPLETIONS_ROUTE,
+                    Some(&key),
+                    Some(user_prompt(secret)),
+                )
+                .await;
+                assert_eq!(status, StatusCode::FORBIDDEN);
+                assert_eq!(response_header(&headers, "x-miser-judge"), Some("not-run"));
+                let (status, headers, _) = send_raw(
+                    app,
+                    "POST",
+                    metrics::COMPLETIONS_ROUTE,
+                    None,
+                    Some(user_prompt("hello")),
+                )
+                .await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED);
+                assert_eq!(response_header(&headers, "x-miser-judge"), Some("not-run"));
+            }
+            assert_eq!(upstream.requests().await.len(), 1);
+            let usage = ledger.summarize(None, None, None);
+            assert_eq!(usage.judge_calls, 1);
+            assert_eq!(usage.by_model["test/jev-classifier"].cost_usd, 0.001);
+        }
+        assert_eq!(remote.requests().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn disconnect_during_classifier_jev_charges_the_pending_estimate() {
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let remote =
+            spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn({
+            let arrived = Arc::clone(&arrived);
+            async move {
+                let route = Router::new().route(
+                    "/evaluate",
+                    post(move |Json(_): Json<Value>| {
+                        let arrived = Arc::clone(&arrived);
+                        async move {
+                            arrived.notify_one();
+                            std::future::pending::<StatusCode>().await
+                        }
+                    }),
+                );
+                axum::serve(listener, route).await.unwrap();
+            }
+        });
+        let state = test_state_with(TEST_COMPLETION_ADMIN, remote.base_url.clone(), |config| {
+            attach_classifier_jev(config, &remote);
+            config.classifier.jev.base_url = format!("http://{address}");
+            config.classifier.jev.path = None;
+            config.classifier.jev.timeout_ms = 10_000;
+            config.cache.enabled = false;
+        });
+        let (id, key) = state
+            .auth
+            .create_key_full("tenant", "cli", vec![], None, Some(1.0), None)
+            .unwrap();
+        let quotas = Arc::clone(&state.quotas);
+        let app = build_router(state);
+        {
+            let call = send_raw(
+                app.clone(),
+                "POST",
+                metrics::COMPLETIONS_ROUTE,
+                Some(&key),
+                Some(user_prompt("hello")),
+            );
+            tokio::pin!(call);
+            tokio::select! {
+                result = tokio::time::timeout(Duration::from_secs(2), arrived.notified()) => result.expect("classifier evaluation reached the provider"),
+                _ = &mut call => panic!("completion returned before disconnect"),
+            }
+        }
+        server.abort();
+        let (status, summary) = send(
+            app.clone(),
+            "GET",
+            "/admin/usage/summary",
+            Some(TEST_COMPLETION_ADMIN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(summary["requests"], 0);
+        assert_eq!(summary["by_key"][id.as_str()]["judge_calls"], 1);
+        let usage = &summary["by_model"]["test/jev-classifier"];
+        let cost = usage["cost_usd"].as_f64().unwrap();
+        assert!(usage["prompt_tokens"].as_u64().unwrap() > 2_000);
+        assert!(cost > 0.0);
+        assert!(!quotas.check_budget(&id, cost / 2.0));
+        assert!(remote.requests().await.is_empty());
+        let (_, _, metrics) = send_text(app, "GET", "/metrics", TEST_COMPLETION_ADMIN).await;
+        assert!(
+            metrics.contains(
+                "miser_judge_calls_total{kind=\"classification\",outcome=\"cancelled\"} 1"
+            )
+        );
     }
 
     #[tokio::test]
@@ -4898,8 +5187,14 @@ mod integration_tests {
             .create_key_full("tenant", "cli", vec![], None, Some(1.0), None)
             .unwrap();
         let key = state.auth.validate(&raw).unwrap();
-        let mut judge =
-            judge_runtime::RequestJudge::new(&state, &key, "auto", "judge-cancellation");
+        let judge_status = judge_runtime::ResponseStatus::default();
+        let mut judge = judge_runtime::RequestJudge::new(
+            &state,
+            &key,
+            "auto",
+            "judge-cancellation",
+            &judge_status,
+        );
         {
             let call = judge.evaluate("quality", |judge| judge.score_query("question", "answer"));
             tokio::pin!(call);
@@ -5140,7 +5435,7 @@ mod integration_tests {
         });
         let key = state
             .auth
-            .create_key_with_quotas("budget", "-", vec![], None, Some(0.00017), None)
+            .create_key_with_quotas("budget", "-", vec![], None, Some(0.00040), None)
             .unwrap();
         let app = build_router(state);
         let mut body = json!({
@@ -5183,10 +5478,13 @@ mod integration_tests {
         let base = json!({"model":"auto","messages":[{"role":"user","content":"hello"}]});
         let mut pdf = base.clone();
         pdf["messages"][0]["content"] = json!([{"type":"file","file":{"filename":"fixture.pdf","file_data":"data:application/pdf;base64,JVBERg=="}}]);
+        let mut image = base.clone();
+        image["messages"][0]["content"] = json!([{"type":"image_url","image_url":{"url":"https://example.invalid/image.png","detail":"high"}}]);
         let mut other_plugin = base;
         other_plugin["plugins"] = json!([{"id":"web"}]);
         for (key, body) in [
             (&capped[..], pdf.clone()),
+            (&capped[..], image),
             (TEST_COMPLETION_ADMIN, other_plugin),
         ] {
             let (status, _) = send(
@@ -5217,70 +5515,84 @@ mod integration_tests {
 
     #[tokio::test]
     async fn prompt_cost_limits_parallel_stream_admission_until_settlement() {
-        let cap = 0.00013;
-        let upstream = spawn_mock_upstream(
-            Duration::ZERO,
-            StatusCode::OK,
-            "text/event-stream",
-            Some("data: {\"usage\":{\"prompt_tokens\":60,\"completion_tokens\":1},\"choices\":[]}\n\ndata: [DONE]\n\n".into()),
-        ).await;
-        let state = test_state_with("", upstream.base_url.clone(), |config| {
-            config.price_per_1k_usd = Some(0.001);
-        });
-        let key = state
-            .auth
-            .create_key_with_quotas("parallel", "-", vec![], None, Some(cap), None)
-            .unwrap();
-        let ledger = Arc::clone(&state.usage);
-        let app = build_router(state);
+        const ATTEMPTS: usize = 8;
+        let cap = 0.00074;
         let payload = |content: String| {
             json!({
                 "model":"auto", "stream":true, "max_tokens":1,
                 "messages":[{"role":"user", "content":content}],
             })
         };
-        let (status, _) = send(
-            app.clone(),
-            "POST",
-            "/v1/chat/completions",
-            Some(&key),
-            Some(payload("hello ".repeat(1024))),
-        )
-        .await;
-        assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
-        assert!(upstream.requests().await.is_empty());
-
-        let authorization = format!("Bearer {key}");
-        let body = payload("hello ".repeat(32)).to_string();
-        let responses = futures_util::future::join_all((0..4).map(|_| {
-            app.clone().oneshot(
-                axum::http::Request::builder()
-                    .method("POST")
-                    .uri("/v1/chat/completions")
-                    .header("Authorization", authorization.as_str())
-                    .header("Content-Type", "application/json")
-                    .body(Body::from(body.clone()))
-                    .unwrap(),
+        // Cost from the provider, not derived from the gateway estimator.
+        for (kind, prompt, prompt_tokens) in [
+            ("CJK", "界".repeat(96), 110),
+            ("code", "i+=1;\n".repeat(80), 325),
+        ] {
+            let usage =
+                json!({"usage":{"prompt_tokens":prompt_tokens,"completion_tokens":1},"choices":[]});
+            let upstream = spawn_mock_upstream(
+                Duration::ZERO,
+                StatusCode::OK,
+                "text/event-stream",
+                Some(format!("data: {usage}\n\ndata: [DONE]\n\n")),
             )
-        }))
-        .await;
-        // Keep all admitted response bodies unconsumed until every other request
-        // checks the budget, so these decisions must include pending reservations.
-        let mut admitted = 0;
-        for response in responses {
-            let response = response.unwrap();
-            match response.status() {
-                StatusCode::OK => admitted += 1,
-                StatusCode::PAYMENT_REQUIRED => (),
-                status => panic!("unexpected completion status: {status}"),
+            .await;
+            let state = test_state_with("", upstream.base_url.clone(), |config| {
+                config.price_per_1k_usd = Some(0.001);
+                config.max_streams_per_key = ATTEMPTS;
+            });
+            let key = state
+                .auth
+                .create_key_with_quotas("parallel", "-", vec![], None, Some(cap), None)
+                .unwrap();
+            let ledger = Arc::clone(&state.usage);
+            let app = build_router(state);
+            let (status, _) = send(
+                app.clone(),
+                "POST",
+                "/v1/chat/completions",
+                Some(&key),
+                Some(payload("hello ".repeat(1024))),
+            )
+            .await;
+            assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+            assert!(upstream.requests().await.is_empty());
+
+            let authorization = format!("Bearer {key}");
+            let body = payload(prompt).to_string();
+            let responses = futures_util::future::join_all((0..ATTEMPTS).map(|_| {
+                app.clone().oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions")
+                        .header("Authorization", authorization.as_str())
+                        .header("Content-Type", "application/json")
+                        .body(Body::from(body.clone()))
+                        .unwrap(),
+                )
+            }))
+            .await;
+            // Leave admitted bodies open until all admission decisions are made.
+            let mut admitted = 0;
+            for response in responses {
+                let response = response.unwrap();
+                match response.status() {
+                    StatusCode::OK => admitted += 1,
+                    StatusCode::PAYMENT_REQUIRED => (),
+                    status => panic!("{kind}: unexpected completion status: {status}"),
+                }
+                response.into_body().collect().await.unwrap();
             }
-            response.into_body().collect().await.unwrap();
+            assert!(admitted > 0, "{kind}: budget should admit affordable work");
+            assert_eq!(upstream.requests().await.len(), admitted);
+            let usage = ledger.summarize(None, None, None);
+            assert_eq!(usage.prompt_tokens, prompt_tokens * admitted as u64);
+            assert_eq!(usage.completion_tokens, admitted as u64);
+            assert!(
+                usage.cost_usd <= cap,
+                "{kind}: settled spend exceeded the cap"
+            );
         }
-        assert_eq!(admitted, 2);
-        assert_eq!(upstream.requests().await.len(), 2);
-        let usage = ledger.summarize(None, None, None);
-        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (120, 2));
-        assert!(usage.cost_usd <= cap, "settled spend exceeded the cap");
     }
 
     #[tokio::test]
@@ -5410,7 +5722,7 @@ mod integration_tests {
         state.config.price_per_1k_usd = Some(0.001);
         let raw = state
             .auth
-            .create_key_with_quotas("streaming", "-", vec![], None, Some(0.0001), None)
+            .create_key_with_quotas("streaming", "-", vec![], None, Some(0.00017), None)
             .unwrap();
         let app = build_router(state);
         let payload = json!({"model":"auto","stream":true,"max_tokens":70,"messages":[{"role":"user","content":"hi"}]});
@@ -5523,7 +5835,7 @@ mod integration_tests {
         state.config.price_per_1k_usd = Some(0.001);
         let raw = state
             .auth
-            .create_key_with_quotas("reconcile", "-", vec![], None, Some(0.00054), None)
+            .create_key_with_quotas("reconcile", "-", vec![], None, Some(0.00064), None)
             .unwrap();
         let app = build_router(state.clone());
         let payload = json!({
@@ -6660,7 +6972,7 @@ mod integration_tests {
         state.config.price_per_1k_usd = Some(0.001);
         let (_id, raw) = state
             .auth
-            .create_key_full("rejected", "-", vec![], None, Some(0.0001), None)
+            .create_key_full("rejected", "-", vec![], None, Some(0.00015), None)
             .unwrap();
         let quotas = Arc::clone(&state.quotas);
         let app = build_router(state);
@@ -6681,7 +6993,7 @@ mod integration_tests {
             );
         }
         assert!(
-            quotas.check_budget(&_id, 0.0001),
+            quotas.check_budget(&_id, 0.00015),
             "requests the provider rejected must not count against the budget"
         );
     }
@@ -6892,7 +7204,7 @@ mod integration_tests {
         let payload = json!({"model":"auto","messages":[{"role":"user","content":"hello"}]});
 
         let started = Instant::now();
-        let (status, _, bytes) = send_raw(
+        let (status, headers, bytes) = send_raw(
             app,
             "POST",
             "/v1/chat/completions",
@@ -6903,6 +7215,7 @@ mod integration_tests {
         let elapsed = started.elapsed();
 
         assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(response_header(&headers, "x-miser-judge"), Some("not-run"));
         assert!(
             elapsed < Duration::from_secs(3),
             "took {elapsed:?}; the timeout did not fire before the upstream replied"
@@ -7171,7 +7484,7 @@ mod integration_tests {
         state.config.price_per_1k_usd = Some(0.001);
         let raw = state
             .auth
-            .create_key_with_quotas("budgeted", "-", vec![], None, Some(0.000020), None)
+            .create_key_with_quotas("budgeted", "-", vec![], None, Some(0.000090), None)
             .unwrap();
         let app = build_router(state);
         let payload =
@@ -8742,7 +9055,7 @@ mod integration_tests {
             });
             let (id, key) = state
                 .auth
-                .create_key_full("metered", "-", vec![], None, Some(0.00003), None)
+                .create_key_full("metered", "-", vec![], None, Some(0.00010), None)
                 .unwrap();
             let usage_ledger = Arc::clone(&state.usage);
             let app = build_router(state);

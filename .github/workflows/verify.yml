@@ -180,8 +180,36 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: dlp-latency
-      - name: Check p50 and p99 on 4 KiB and 64 KiB prompts
+      - name: Check standard latency and paced contextual load through 1 MiB
         run: cargo run --locked --release -p miser-dlp --example bench_dlp -- --check
+
+  dlp-aadhaar-accuracy:
+    name: Aadhaar held-out accuracy floors
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: dlp-aadhaar-accuracy
+      - name: Fetch pinned synthetic evaluation data
+        run: |
+          corpus="$RUNNER_TEMP/obscura-india-heldout.jsonl"
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
+            --retry 2 --max-time 30 -o "$corpus" \
+            https://raw.githubusercontent.com/devesh-narang/obscura-india/a3ea8b38fd5ea350c74efbb238d2b5b93820220b/data/test_heldout.jsonl
+          echo "1a4625a2934a3bf022ecce81070066b37ee621f348095fba4429539ac8bee097  $corpus" | sha256sum --check -
+      - name: Check default and nearby-label accuracy
+        run: |
+          report="$RUNNER_TEMP/aadhaar-report.json"
+          cargo run --locked --quiet -p miser-evals -- \
+            --dlp-aadhaar-heldout "$RUNNER_TEMP/obscura-india-heldout.jsonl" > "$report"
+          cat "$report"
+          jq -e '
+            .cases == 300
+            and (.policies.default | .precision >= 0.90 and .recall >= 0.83)
+            and (.policies.nearby_label | .precision >= 0.90 and .recall >= 0.88)
+          ' "$report"
 
   dlp-analyzer:
     name: Local DLP analyzer

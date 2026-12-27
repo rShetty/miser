@@ -58,13 +58,75 @@ pub fn simulate_config(
     }))
 }
 
+fn detector_engine(detector: &str, rule: Value) -> anyhow::Result<DlpEngine> {
+    let config: DlpConfig = serde_json::from_value(json!({
+        "mode": "enforce",
+        "default_policy": "eval",
+        "max_scan_bytes": 1_048_576,
+        "policies": {
+            "eval": {
+                "direction": "input",
+                "on_match": "redact",
+                "rules": {detector: rule}
+            }
+        }
+    }))?;
+    DlpEngine::compile(&config).map_err(anyhow::Error::msg)
+}
+
+#[derive(Default)]
+struct Counts {
+    tp: u64,
+    fp: u64,
+    misses: u64,
+    tn: u64,
+}
+
+impl Counts {
+    fn record(&mut self, predicted: bool, expected: bool) {
+        *match (predicted, expected) {
+            (true, true) => &mut self.tp,
+            (true, false) => &mut self.fp,
+            (false, true) => &mut self.misses,
+            (false, false) => &mut self.tn,
+        } += 1;
+    }
+
+    fn precision(&self) -> f64 {
+        if self.tp + self.fp == 0 {
+            1.0
+        } else {
+            self.tp as f64 / (self.tp + self.fp) as f64
+        }
+    }
+
+    fn recall(&self) -> f64 {
+        if self.tp + self.misses == 0 {
+            1.0
+        } else {
+            self.tp as f64 / (self.tp + self.misses) as f64
+        }
+    }
+
+    fn metrics(&self) -> Value {
+        json!({
+            "tp": self.tp,
+            "fp": self.fp,
+            "fn": self.misses,
+            "tn": self.tn,
+            "precision": self.precision(),
+            "recall": self.recall(),
+        })
+    }
+}
+
 /// Evaluate a JSONL corpus of `{"detector","text","expected"}` cases by running
 /// each detector in isolation through the real DLP engine.
 pub fn evaluate_corpus(corpus: &str) -> anyhow::Result<Value> {
     use std::collections::{BTreeMap, HashMap};
 
     let mut engines: HashMap<String, DlpEngine> = HashMap::new();
-    let mut counts: BTreeMap<String, [u64; 4]> = BTreeMap::new();
+    let mut counts: BTreeMap<String, Counts> = BTreeMap::new();
     let mut cases = 0u64;
     for (line_number, line) in corpus.lines().enumerate() {
         let line = line.trim();
@@ -87,21 +149,7 @@ pub fn evaluate_corpus(corpus: &str) -> anyhow::Result<Value> {
             .ok_or_else(|| anyhow::anyhow!("corpus line {}: missing expected", line_number + 1))?;
 
         if !engines.contains_key(detector) {
-            let config: DlpConfig = serde_json::from_value(json!({
-                "mode": "enforce",
-                "default_policy": "eval",
-                "max_scan_bytes": 1_048_576,
-                "policies": {
-                    "eval": {
-                        "direction": "input",
-                        "on_match": "redact",
-                        "rules": {detector: {"action": "redact", "severity": "high"}}
-                    }
-                }
-            }))
-            .map_err(anyhow::Error::msg)?;
-            let engine = DlpEngine::compile(&config).map_err(anyhow::Error::msg)?;
-            engines.insert(detector.to_string(), engine);
+            engines.insert(detector.to_string(), detector_engine(detector, json!({}))?);
         }
         let mut body = json!({"messages": [{"role": "user", "content": text}]});
         let outcome = engines
@@ -113,43 +161,20 @@ pub fn evaluate_corpus(corpus: &str) -> anyhow::Result<Value> {
             .findings
             .iter()
             .any(|finding| finding.rule == detector);
-        let entry = counts.entry(detector.to_string()).or_insert([0; 4]);
-        match (predicted, expected) {
-            (true, true) => entry[0] += 1,
-            (true, false) => entry[1] += 1,
-            (false, true) => entry[2] += 1,
-            (false, false) => entry[3] += 1,
-        }
+        counts
+            .entry(detector.to_string())
+            .or_default()
+            .record(predicted, expected);
         cases += 1;
     }
     anyhow::ensure!(cases > 0, "DLP corpus contains no cases");
     let mut detectors = serde_json::Map::new();
     let mut min_precision = 1.0f64;
     let mut min_recall = 1.0f64;
-    for (detector, [tp, fp, fn_, tn]) in counts {
-        let precision = if tp + fp == 0 {
-            1.0
-        } else {
-            tp as f64 / (tp + fp) as f64
-        };
-        let recall = if tp + fn_ == 0 {
-            1.0
-        } else {
-            tp as f64 / (tp + fn_) as f64
-        };
-        min_precision = min_precision.min(precision);
-        min_recall = min_recall.min(recall);
-        detectors.insert(
-            detector,
-            json!({
-                "tp": tp,
-                "fp": fp,
-                "fn": fn_,
-                "tn": tn,
-                "precision": precision,
-                "recall": recall,
-            }),
-        );
+    for (detector, counts) in counts {
+        min_precision = min_precision.min(counts.precision());
+        min_recall = min_recall.min(counts.recall());
+        detectors.insert(detector, counts.metrics());
     }
     Ok(json!({
         "cases": cases,
@@ -162,6 +187,70 @@ pub fn evaluate_corpus(corpus: &str) -> anyhow::Result<Value> {
 pub fn run_eval(path: &str) -> anyhow::Result<()> {
     let corpus = std::fs::read_to_string(path)?;
     let result = evaluate_corpus(&corpus)?;
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}
+
+/// Evaluate the Obscura India JSONL format at document level. A positive has
+/// an AADHAAR annotation; a prediction requires enforcement, not just a tag.
+fn evaluate_aadhaar_heldout(corpus: &str) -> anyhow::Result<Value> {
+    #[derive(serde::Deserialize)]
+    struct Annotation {
+        #[serde(rename = "type")]
+        kind: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Document {
+        text: String,
+        entities: Vec<Annotation>,
+    }
+
+    let policies = [
+        ("default", json!({})),
+        ("nearby_label", json!({"aadhaar_context_threshold": 1})),
+        ("checksum_only", json!({"validate": "verhoeff"})),
+    ];
+    let mut engines = policies
+        .into_iter()
+        .map(|(name, rule)| {
+            Ok((
+                name,
+                detector_engine("aadhaar_india", rule)?,
+                Counts::default(),
+            ))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut cases = 0;
+    let mut positives = 0;
+    for (index, line) in corpus.lines().enumerate() {
+        let Document { text, entities } = serde_json::from_str(line)
+            .map_err(|_| anyhow::anyhow!("invalid Obscura India JSONL at line {}", index + 1))?;
+        let expected = entities.iter().any(|entity| entity.kind == "AADHAAR");
+        cases += 1;
+        positives += usize::from(expected);
+        for (_, engine, counts) in &mut engines {
+            let mut body = json!({"messages": [{"role": "user", "content": text}]});
+            let outcome = engine
+                .inspect_request("eval", &mut body)
+                .map_err(|_| anyhow::anyhow!("Aadhaar inspection failed at line {}", index + 1))?;
+            counts.record(outcome.is_redacted(), expected);
+        }
+    }
+    anyhow::ensure!(
+        positives > 0 && positives < cases,
+        "Aadhaar held-out corpus needs positive and negative documents"
+    );
+    let policies: serde_json::Map<String, Value> = engines
+        .into_iter()
+        .map(|(name, _, counts)| (name.to_string(), counts.metrics()))
+        .collect();
+    Ok(json!({"cases": cases, "policies": policies}))
+}
+
+pub fn run_aadhaar_heldout(path: &str) -> anyhow::Result<()> {
+    let corpus = std::fs::read_to_string(path)?;
+    let result = evaluate_aadhaar_heldout(&corpus)?;
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
 }
@@ -231,6 +320,20 @@ mod tests {
         assert_eq!(result["min_precision"], 1.0, "{result}");
         assert_eq!(result["min_recall"], 1.0, "{result}");
         assert_eq!(result["detectors"].as_object().unwrap().len(), 15);
+    }
+
+    #[test]
+    fn aadhaar_heldout_compares_enforcement_policies_without_emitting_text() {
+        let value = ["2341", "2341", "2346"].concat();
+        let labelled = json!({"text": format!("UID: {value}"), "entities": [{"type": "AADHAAR"}]});
+        let decoy = json!({"text": format!("UTR: {value}"), "entities": []});
+        let report = evaluate_aadhaar_heldout(&format!("{labelled}\n{decoy}\n")).unwrap();
+        let policies = &report["policies"];
+        assert_eq!(policies["default"]["tp"], 1);
+        assert_eq!(policies["default"]["fp"], 0);
+        assert_eq!(policies["checksum_only"]["precision"], 0.5);
+        assert!(!report.to_string().contains(&value));
+        assert!(evaluate_aadhaar_heldout(&labelled.to_string()).is_err());
     }
 
     #[test]
