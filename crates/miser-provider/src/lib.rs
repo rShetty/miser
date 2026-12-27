@@ -409,6 +409,37 @@ mod parse_tests {
         );
     }
 
+    /// The JSON response cap is exactly 8 MiB. Verify #260 mutants replaced
+    /// a `*` in `8 * 1024 * 1024` with `+`, shrinking the cap to ~2-9 KiB;
+    /// a large-but-legitimate catalog body must still parse, and a body one
+    /// byte over 8 MiB must be rejected naming that exact limit.
+    #[test]
+    fn json_response_cap_is_exactly_eight_mebibytes() {
+        let pad = |total: usize| {
+            // {"pad":"..."} is 10 bytes of framing around the padding.
+            format!("{{\"pad\":\"{}\"}}", "x".repeat(total - 10))
+        };
+        let parsed = block_on(parse_json_response(response(200, &pad(1024 * 1024))))
+            .expect("a 1 MiB catalog body is well under the cap");
+        assert_eq!(parsed["pad"].as_str().unwrap().len(), 1024 * 1024 - 10);
+
+        let at_cap = block_on(parse_json_response(response(200, &pad(8 * 1024 * 1024))))
+            .expect("a body exactly at the cap is accepted");
+        assert_eq!(at_cap["pad"].as_str().unwrap().len(), 8 * 1024 * 1024 - 10);
+
+        let over = block_on(parse_json_response(response(
+            200,
+            &pad(8 * 1024 * 1024 + 1),
+        )));
+        assert!(
+            matches!(
+                over,
+                Err(ProviderError::ResponseTooLarge { limit: 8_388_608 })
+            ),
+            "one byte over the cap must be rejected with the exact limit: {over:?}"
+        );
+    }
+
     #[test]
     fn list_models_actually_calls_the_upstream() {
         // Port 9 refuses instantly, so a real call errors; a stubbed
