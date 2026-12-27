@@ -404,12 +404,11 @@ pub fn normalize_client(client: &str) -> String {
     }
 }
 
-pub fn extract_bearer(headers: &axum::http::HeaderMap) -> Option<String> {
+pub fn extract_bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
     headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
-        .map(|s| s.to_string())
 }
 
 pub fn admin_auth(headers: &axum::http::HeaderMap, admin_key: &str) -> bool {
@@ -417,7 +416,7 @@ pub fn admin_auth(headers: &axum::http::HeaderMap, admin_key: &str) -> bool {
         return false;
     }
     extract_bearer(headers)
-        .map(|b| constant_time_eq(&b, admin_key))
+        .map(|b| constant_time_eq(b, admin_key))
         .unwrap_or(false)
 }
 

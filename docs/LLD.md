@@ -52,9 +52,10 @@ object `{"keys": [...]}`. An empty tier allowlist permits all tiers. See
 
 ## Gateway handler and controls
 
-**Identity:** Chat completions always require a client key or the admin key,
-which is reserved for administration and operator smoke tests. The
-`/v1/models` handler does not apply this check.
+**Identity:** Completions and model discovery always require a client or admin
+key. The gateway checks credentials before reading request bodies or acquiring
+an application concurrency permit. See the [authentication guide](./AUTH.md)
+for operator routes, health checks, and failure throttling.
 
 **Policy consistency:** Resolve the DLP policy from the authenticated key or
 default and use one engine generation for the request. Treat a cache hit as a

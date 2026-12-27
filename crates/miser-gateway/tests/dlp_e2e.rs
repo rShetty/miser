@@ -30,7 +30,7 @@ use futures_util::stream::unfold;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
-const ADMIN: &str = "e2e-admin-secret";
+const ADMIN: &str = "fixture-admin-key-not-a-real-secret";
 const PROPOSER: &str = "fixture-proposer-role-not-a-real-secret";
 const APPROVER: &str = "fixture-approver-role-not-a-real-secret";
 
@@ -1853,8 +1853,11 @@ async fn dlp_full_matrix_end_to_end() {
     let metrics = harness
         .client
         .get(format!("{}/metrics", harness.base))
+        .bearer_auth(ADMIN)
         .send()
         .await
+        .unwrap()
+        .error_for_status()
         .unwrap()
         .text()
         .await

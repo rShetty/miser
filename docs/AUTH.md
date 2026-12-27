@@ -11,9 +11,17 @@ even on loopback. Startup requires either a non-blank admin key or a store with
 an active, unexpired client key. Set `MISER_ADMIN_KEY` on a fresh install to
 create the first client key. If the last client key is revoked and no admin
 key is configured, completions remain locked until an operator provisions
-credentials. Admin routes require an admin key. `/v1/models`, `/health/*`,
-and `/metrics` are not gated by gateway authentication; restrict network access
-or use a reverse proxy.
+credentials. `/v1/models` accepts the same client or admin bearer key as
+completions. Admin routes require the admin key, except the dedicated DLP
+proposal roles. `/metrics` requires the [scrape key or admin key](./OPERATIONS.md#metrics);
+`/health/live` and `/health/ready` remain public.
+
+Authentication runs before request body parsing. For a given credential role,
+Miser limits failed or pending guesses to 16 per TCP peer IP and 256 across
+all peers per 60-second window. Exceeding the limit returns `429` with
+`Retry-After`. Miser does not trust forwarding headers; behind a reverse proxy,
+clients share its peer limit. Restrict operator routes at the proxy and apply
+per-client throttling there if needed.
 
 Keys are stored as SHA-256 hashes. Set `MISER_KEYS_FILE` to select the store;
 the standalone binary defaults to `/etc/miser/keys.json`, while the service
@@ -26,7 +34,8 @@ and its directory to create, rotate, or delete keys.
 
 ### Admin API
 
-Set `MISER_ADMIN_KEY` in `/etc/miser/miser.env`:
+Set `MISER_ADMIN_KEY` in `/etc/miser/miser.env`. Use a separate secret of at
+least 32 bytes; generate one with `openssl rand -hex 32`.
 
 ```bash
 MISER_ADMIN_KEY='replace-with-your-admin-secret'

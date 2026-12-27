@@ -215,6 +215,7 @@ without an override are classified by Jev in the shipped configuration.
 | `MISER_KEYS_FILE` is not set or does not exist | missing `.env` setting or missing store file | follow step 2; do not overwrite an existing store |
 | Gateway exits: "provider API key is required" | `OPENROUTER_API_KEY` not set | add it to `.env`, rerun `./start_server.sh` |
 | Gateway exits: "gateway authentication is required" | No admin key or active, unexpired client key | Set `MISER_ADMIN_KEY` in `.env` or restore the intended `MISER_KEYS_FILE` |
+| Gateway exits: configured admin or metrics key is too short | Operator credential is shorter than 32 bytes | Generate an independent replacement with `openssl rand -hex 32`, then update clients or scrapers |
 | Port 8787 already in use | previous instance | `kill $(cat server.pid) && rm server.pid`, rerun `./start_server.sh` |
 | 401 from typesafe.ai | key revoked or wrong surface | direct keys are TypeSafe Console keys; Vercel keys need `base_url = "https://ai-gateway.vercel.sh/v1"`, `path = "/evaluate"`, `model = "typesafe-ai/jev"` in `config/miser.toml` |
 
