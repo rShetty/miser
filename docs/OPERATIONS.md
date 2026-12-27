@@ -76,7 +76,9 @@ For a manual systemd deployment, install the binary at
 `/usr/local/bin/miser-gateway`, the config at `/etc/miser/miser.toml`, and the
 [unit](../deploy/miser.service) in the systemd unit directory. Use a mode-600
 `/etc/miser/miser.env` and a `/var/lib/miser` state directory writable by the
-`miser` service account. The service and container both run from
+`miser` service account. Set an independent `MISER_ADMIN_KEY` before the first
+boot; an upstream key by itself cannot start the gateway. For Docker, supply
+both keys with `--env-file` using a private file. The service and container run from
 `/var/lib/miser` and default `MISER_KEYS_FILE` to `keys.json` there. The
 relative catalog snapshot path is resolved from that directory;
 `MISER_CATALOG_FILE` can override it. For the container, mount a volume

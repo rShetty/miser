@@ -53,15 +53,16 @@ changing the endpoint settings as described in the install guide.
 ```bash
 export OPENROUTER_API_KEY='replace-with-your-openrouter-key'
 export JEV_API_KEY='replace-with-your-typesafe-key'
-# Use loopback while running without gateway authentication.
+export MISER_ADMIN_KEY="$(openssl rand -hex 32)"
+# Keep the local listener private.
 sed 's/^host = "0.0.0.0"/host = "127.0.0.1"/' config/miser.toml > miser.local.toml
 cargo run -p miser-gateway -- --config miser.local.toml
 ```
 
 In another terminal, run `curl -fsS http://127.0.0.1:8787/health/live`. The
-binary reads the process environment, not `.env` itself. For an authenticated
-setup or `./start_server.sh` (which sources `.env` and requires an existing
-key-store file), follow the install guide.
+binary reads the process environment, not `.env` itself. To persist credentials,
+issue client keys, or use `./start_server.sh` (which sources `.env` and requires
+an existing key-store file), follow the install guide.
 
 `classifier.mode = "heuristic"` needs no classifier key; OpenRouter still
 requires its provider key.

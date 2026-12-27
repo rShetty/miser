@@ -62,9 +62,9 @@ chmod 600 .env
 
 Edit `.env` to replace `OPENROUTER_API_KEY` and `JEV_API_KEY` with your keys.
 Set `host = "127.0.0.1"` at the top of `config/miser.toml` for local-only access;
-the shipped config listens on all IPv4 interfaces. A configured admin key
-protects `/admin/*` and disables unauthenticated completions. Use a separate
-client key for everyday requests (step 3b).
+the shipped config listens on all IPv4 interfaces. A fresh gateway refuses
+to start without `MISER_ADMIN_KEY`. Completions always require authentication;
+use a separate client key for everyday requests (step 3b).
 
 For **TypeSafe direct** and OpenRouter, check both keys (expect `200`):
 
@@ -214,6 +214,7 @@ without an override are classified by Jev in the shipped configuration.
 | OpenRouter key check prints `401` or sourcing `.env` reports a shell error | invalid credential or malformed assignment | check the key and assign it without a prefix in `.env`, re-source, re-check |
 | `MISER_KEYS_FILE` is not set or does not exist | missing `.env` setting or missing store file | follow step 2; do not overwrite an existing store |
 | Gateway exits: "provider API key is required" | `OPENROUTER_API_KEY` not set | add it to `.env`, rerun `./start_server.sh` |
+| Gateway exits: "gateway authentication is required" | No admin key or active, unexpired client key | Set `MISER_ADMIN_KEY` in `.env` or restore the intended `MISER_KEYS_FILE` |
 | Port 8787 already in use | previous instance | `kill $(cat server.pid) && rm server.pid`, rerun `./start_server.sh` |
 | 401 from typesafe.ai | key revoked or wrong surface | direct keys are TypeSafe Console keys; Vercel keys need `base_url = "https://ai-gateway.vercel.sh/v1"`, `path = "/evaluate"`, `model = "typesafe-ai/jev"` in `config/miser.toml` |
 
