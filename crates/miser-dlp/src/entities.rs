@@ -44,6 +44,12 @@ entity_regex!(
     NAME_WORD,
     r"\b(?:\p{Lu}[’']\p{Lu}[\p{Ll}\p{M}]{1,31}|\p{Lu}[\p{Ll}\p{M}]{1,31}(?:[-’']\p{Lu}[\p{Ll}\p{M}]{1,31}){0,2})\b"
 );
+// The same word grammar restricted to ASCII. Use it only when the entire
+// field is ASCII so word boundaries and eligible characters are identical.
+entity_regex!(
+    ASCII_NAME_WORD,
+    r"(?-u:\b(?:[A-Z]'[A-Z][a-z]{1,31}|[A-Z][a-z]{1,31}(?:[-'][A-Z][a-z]{1,31}){0,2})\b)"
+);
 entity_regex!(
     NAME_LABEL,
     r"(?ix)(?:\b(?: (?:my|your|his|her|their|the)[\x20\t]+name[\x20\t]+is | i[\x20\t]+am | i['’]m | dear )[\x20\t]+
@@ -192,7 +198,12 @@ fn name_boundary(word: &str) -> bool {
 }
 
 fn name_candidates(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
-    let mut words = NAME_WORD.find_iter(text).peekable();
+    let pattern = if text.is_ascii() {
+        &*ASCII_NAME_WORD
+    } else {
+        &*NAME_WORD
+    };
+    let mut words = pattern.find_iter(text).peekable();
     std::iter::from_fn(move || {
         while let Some(first) = words.next() {
             if name_boundary(first.as_str()) {
@@ -255,6 +266,16 @@ mod tests {
         let text = "🌿 Please contact Dr. Élodine O’Vesper; recipient: Neris Embervale.";
         let names: Vec<_> = find(text, PERSON_NAME).map(|span| &text[span]).collect();
         assert_eq!(names, ["Élodine O’Vesper", "Neris Embervale"]);
+    }
+
+    #[test]
+    fn ascii_name_scanning_preserves_word_boundaries_and_punctuation() {
+        let field = "Contact name: Neris O'Vesper; recipient: Elodie Ash-Quill; \
+                     project name: Cedar Pavilion; name: blocked_Neris Embervale.";
+        for text in [field.to_owned(), format!("🌿 {field}")] {
+            let names: Vec<_> = find(&text, PERSON_NAME).map(|span| &text[span]).collect();
+            assert_eq!(names, ["Neris O'Vesper", "Elodie Ash-Quill"]);
+        }
     }
 
     #[test]
