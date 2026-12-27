@@ -241,10 +241,18 @@ struct CompiledPolicy {
     context_limit: Option<usize>,
     nlp_entities: NlpEntities,
     allowlist: Vec<Regex>,
-    /// Single-pass prefilter over every rule regex. Clean fields avoid running
-    /// each rule's find_iter; any match falls through to the exact per-rule
-    /// scan (validators and allowlists are applied there).
+    /// Single-pass prefilter over every rule regex. A miss rules out regex
+    /// matches for this view, but not contextual detectors or NLP annotations.
     prefilter: RegexSet,
+}
+
+impl CompiledPolicy {
+    fn candidate_rules(&self, regex_match: bool) -> impl Iterator<Item = (usize, &CompiledRule)> {
+        self.rules
+            .iter()
+            .enumerate()
+            .filter(move |(_, rule)| regex_match || rule.contextual)
+    }
 }
 
 /// Controls which opted-in PDF policies receive a field or inspection failure.
@@ -962,11 +970,13 @@ impl DlpEngine {
         if work.bytes > self.max_scan_bytes {
             return Err(DlpError::TooLarge);
         }
-        let has_zero_width = text.chars().any(is_zero_width);
+        let has_zero_width = !text.is_ascii() && text.chars().any(is_zero_width);
         let has_base64 = BASE64.is_match(text);
+        let regex_match = policy.prefilter.is_match(text);
+        let has_annotations = !policy.nlp_entities.is_empty() && !annotations.is_empty();
         if policy.context_limit.is_none()
-            && (policy.nlp_entities.is_empty() || annotations.is_empty())
-            && !policy.prefilter.is_match(text)
+            && !has_annotations
+            && !regex_match
             && !has_zero_width
             && !has_base64
         {
@@ -981,7 +991,7 @@ impl DlpEngine {
 
         let mut hits: Vec<Hit> = Vec::new();
         work.scan(policy, text.len())?;
-        for (index, rule) in policy.rules.iter().enumerate() {
+        for (index, rule) in policy.candidate_rules(regex_match) {
             for span in match_spans(rule, text) {
                 work.hit()?;
                 hits.push(Hit {
@@ -997,7 +1007,7 @@ impl DlpEngine {
         if has_zero_width {
             if let Some((stripped, index_map)) = strip_zero_width(text) {
                 work.scan(policy, stripped.len())?;
-                for (index, rule) in policy.rules.iter().enumerate() {
+                for (index, rule) in policy.candidate_rules(policy.prefilter.is_match(&stripped)) {
                     for span in match_spans(rule, &stripped) {
                         work.hit()?;
                         if is_allowlisted(&policy.allowlist, &stripped[span.clone()]) {
@@ -1028,13 +1038,12 @@ impl DlpEngine {
                 )?;
                 if let Some(decoded) = decode_base64(token.as_str()) {
                     if let Ok(decoded_text) = std::str::from_utf8(&decoded) {
-                        if policy.context_limit.is_none()
-                            && !policy.prefilter.is_match(decoded_text)
-                        {
+                        let regex_match = policy.prefilter.is_match(decoded_text);
+                        if policy.context_limit.is_none() && !regex_match {
                             continue;
                         }
                         work.scan(policy, decoded_text.len())?;
-                        for (index, rule) in policy.rules.iter().enumerate() {
+                        for (index, rule) in policy.candidate_rules(regex_match) {
                             if match_spans(rule, decoded_text).next().is_some() {
                                 work.hit()?;
                                 hits.push(Hit {
@@ -1060,7 +1069,7 @@ impl DlpEngine {
             hits.retain(|hit| !is_allowlisted(&policy.allowlist, &text[hit.start..hit.end]));
         }
 
-        if !annotations.is_empty() && !policy.nlp_entities.is_empty() {
+        if has_annotations {
             let deterministic = hits.len();
             for span in annotations {
                 work.hit()?;
@@ -1088,6 +1097,9 @@ impl DlpEngine {
                 hits.sort_unstable_by_key(|hit| (hit.rule, hit.start, hit.end));
                 hits.dedup_by_key(|hit| (hit.rule, hit.start, hit.end));
             }
+        }
+        if hits.is_empty() {
+            return Ok(());
         }
         let mut counts = vec![0usize; policy.rules.len()];
         for hit in &hits {
@@ -1583,6 +1595,40 @@ mod tests {
             engine.inspect_request("standard", &mut normalized),
             Err(DlpError::WorkLimit)
         );
+    }
+
+    #[test]
+    fn mixed_policy_preserves_matches_in_every_text_view() {
+        let mut config = policy(DlpDirection::Input, json!(["person_name", "email"]));
+        config
+            .policies
+            .get_mut("standard")
+            .unwrap()
+            .experimental_pii = Some(true);
+        let engine = engine(DlpMode::Enforce, config);
+        for (input, expected) in [
+            (
+                "recipient: Neris Embervale",
+                "recipient: [REDACTED:person_name]",
+            ),
+            (
+                "recipient: Neris\u{2060} Embervale",
+                "recipient: [REDACTED:person_name]",
+            ),
+            (
+                "cmVjaXBpZW50OiBOZXJpcyBFbWJlcnZhbGU=",
+                "[REDACTED:person_name]",
+            ),
+            ("desk\u{2060}@example.test", "[REDACTED:email]"),
+            ("YWRhQGV4YW1wbGUuY29t", "[REDACTED:email]"),
+        ] {
+            let mut text = input.to_owned();
+            let outcome = engine
+                .inspect_text("standard", DlpDirection::Input, "content", &mut text)
+                .unwrap();
+            assert_eq!(outcome.action, DlpAction::Redact);
+            assert_eq!(text, expected);
+        }
     }
 
     #[test]
