@@ -170,6 +170,157 @@ fn extracts_text_drawn_through_form_xobjects() {
 }
 
 #[test]
+fn extracts_form_outline_structure_and_appearance_text() {
+    let (mut doc, catalog, pages) = text_pdf(b"BT /F1 12 Tf (Page) Tj ET");
+    let parent = doc.new_object_id();
+    let values = vec![
+        text_string("selected@example.test"),
+        text_string("Other option"),
+    ];
+    let choice = doc.add_object(dictionary! {
+        "FT" => "Ch", "T" => text_string("Options"), "Parent" => parent,
+        "Ff" => 1_i64 << 21, "V" => values.clone(), "Opt" => values,
+    });
+    doc.objects.insert(
+        parent,
+        dictionary! {
+            "T" => text_string("Group"), "Kids" => vec![Object::Reference(choice)],
+        }
+        .into(),
+    );
+    let widget = doc.add_object(dictionary! {
+        "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+        "T" => text_string("Label"), "V" => text_string("widget@example.test"),
+    });
+    doc.get_dictionary_mut(catalog).unwrap().set(
+        "AcroForm",
+        dictionary! { "Fields" => vec![Object::Reference(parent), Object::Reference(widget)] },
+    );
+    let nested = doc.add_object(dictionary! { "Title" => text_string("nested@example.test") });
+    let second = doc.add_object(dictionary! { "Title" => text_string("second@example.test") });
+    let first = doc.add_object(dictionary! {
+        "Title" => text_string("First bookmark"), "First" => nested, "Last" => nested, "Next" => second,
+    });
+    doc.get_dictionary_mut(catalog).unwrap().set(
+        "Outlines",
+        dictionary! { "First" => first, "Last" => second },
+    );
+    let leaf = doc.add_object(dictionary! {
+        "Type" => "StructElem", "S" => "Figure", "Alt" => text_string("alt@example.test"),
+        "ActualText" => text_string("actual@example.test"), "K" => 0,
+    });
+    doc.get_dictionary_mut(catalog).unwrap().set(
+        "StructTreeRoot",
+        dictionary! { "K" => vec![Object::Reference(leaf)] },
+    );
+    let normal = doc.add_object(Stream::new(
+        dictionary! { "Type" => "XObject", "Subtype" => "Form" },
+        b"BT /F1 12 Tf (Ordinary label) Tj ET".to_vec(),
+    ));
+    let other_state = doc.add_object(Stream::new(
+        dictionary! { "Type" => "XObject", "Subtype" => "Form" },
+        b"BT /F1 12 Tf (appearance@example.test) Tj ET".to_vec(),
+    ));
+    doc.get_dictionary_mut(pages[0]).unwrap().set("Annots", vec![widget.into(), dictionary! {
+        "Type" => "Annot", "Subtype" => "Stamp", "AS" => "Resting",
+        "AP" => dictionary! { "N" => dictionary! { "Resting" => normal, "Alternate" => other_state } },
+    }.into()]);
+
+    let extraction = serde_json::to_value(extract::extract(&save(doc), false).unwrap()).unwrap();
+    assert_eq!(extraction["text_complete"], true);
+    for (text, kind, page) in [
+        ("widget@example.test", "annotation", json!(0)),
+        ("selected@example.test", "metadata", json!(null)),
+        ("nested@example.test", "metadata", json!(null)),
+        ("second@example.test", "metadata", json!(null)),
+        ("alt@example.test", "metadata", json!(null)),
+        ("actual@example.test", "metadata", json!(null)),
+        ("appearance@example.test\n", "annotation", json!(0)),
+    ] {
+        assert_eq!(
+            extraction["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|field| {
+                    field["text"] == text && field["kind"] == kind && field["page"] == page
+                })
+                .count(),
+            1,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn unsupported_appearance_leaves_searchable_page_incomplete() {
+    let (mut doc, _, pages) = text_pdf(b"BT /F1 12 Tf (Page) Tj ET");
+    let form = doc.add_object(Stream::new(dictionary! {
+        "Subtype" => "Form", "Resources" => dictionary! { "Font" => dictionary! {
+            "F1" => dictionary! { "Type" => "Font", "Subtype" => "Type1", "Encoding" => "WinAnsiEncoding" },
+            "F2" => dictionary! { "Type" => "Font", "Subtype" => "Type0", "Encoding" => "Identity-H" },
+        } },
+    }, b"BT /F1 12 Tf (Before) Tj /F2 12 Tf <0001> Tj /F1 12 Tf (After) Tj ET".to_vec()));
+    doc.get_dictionary_mut(pages[0]).unwrap().set(
+        "Annots",
+        vec![
+            dictionary! {
+                "Type" => "Annot", "Subtype" => "Stamp", "AP" => dictionary! { "N" => form },
+            }
+            .into(),
+        ],
+    );
+    let input = save(doc);
+    assert_eq!(extract::extract(&input, false).unwrap_err(), Error::NoText);
+    assert_eq!(
+        serde_json::to_value(extract::extract(&input, true).unwrap()).unwrap(),
+        json!({
+            "page_count": 1,
+            "text_complete": false,
+            "fields": [
+                {"kind":"annotation", "page":0, "index":0, "text":"Before\nAfter\n"},
+                {"kind":"page", "page":0, "index":0, "text":"Page\n"},
+            ],
+        }),
+    );
+}
+
+#[test]
+fn structural_walk_rejects_cycles_and_depth_limits_even_with_ocr() {
+    let (mut doc, catalog, _) = text_pdf(b"BT /F1 12 Tf (Page) Tj ET");
+    let bookmark = doc.new_object_id();
+    doc.objects.insert(
+        bookmark,
+        dictionary! {
+            "Title" => text_string("Bookmark"), "Next" => bookmark,
+        }
+        .into(),
+    );
+    doc.get_dictionary_mut(catalog)
+        .unwrap()
+        .set("Outlines", dictionary! { "First" => bookmark });
+    assert_eq!(
+        extract::extract(&save(doc), true).unwrap_err(),
+        Error::Malformed
+    );
+
+    let (mut doc, catalog, _) = text_pdf(b"BT /F1 12 Tf (Page) Tj ET");
+    let mut kid = Object::Integer(0);
+    for _ in 0..64 {
+        kid = doc
+            .add_object(dictionary! { "Type" => "StructElem", "S" => "Div", "K" => kid })
+            .into();
+    }
+    doc.get_dictionary_mut(catalog)
+        .unwrap()
+        .set("StructTreeRoot", dictionary! { "K" => kid });
+    assert_eq!(
+        extract::extract(&save(doc), true).unwrap_err(),
+        Error::Limit
+    );
+}
+
+#[test]
 fn rejects_malformed_encrypted_and_unverified_pages() {
     assert_eq!(
         extract::extract(b"%PDF-1.7\n%%EOF\n", false).unwrap_err(),

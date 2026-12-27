@@ -8012,6 +8012,66 @@ mod integration_tests {
     }
 
     #[tokio::test]
+    async fn structured_request_text_is_enforced_before_forwarding() {
+        let upstream =
+            spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
+        let marker = "synthetic-private-reference";
+        let request = json!({"model":"auto","messages":[
+            {"role":"user","content":"Use the schema"},
+            {"role":"assistant","reasoning_content":marker,"content":[{"type":"refusal","refusal":marker}]}
+        ],"prediction":{"type":"content","content":marker},
+            "response_format":{"type":"json_schema","json_schema":{"name":"result","schema":{"description":marker}}},
+            "tools":[{"type":"function","function":{"name":"fixture","parameters":{"description":marker}}}]
+        });
+        for (action, expected) in [("block", StatusCode::FORBIDDEN), ("redact", StatusCode::OK)] {
+            let state = test_state_with("admin-secret", upstream.base_url.clone(), |config| {
+                config.dlp = dlp_config(
+                    "enforce",
+                    "standard",
+                    json!({"standard":{
+                        "direction":"input", "rules":{"fixture":{"pattern":marker,"action":action}}
+                    }}),
+                );
+            });
+            let app = build_router(state);
+            let key = dlp_key(&app, "admin-secret", None).await;
+            let (status, headers, body) = send_raw(
+                app,
+                "POST",
+                "/v1/chat/completions",
+                Some(&key),
+                Some(request.clone()),
+            )
+            .await;
+            assert_eq!(status, expected, "{}", String::from_utf8_lossy(&body));
+            assert_eq!(
+                response_header(&headers, "x-miser-dlp"),
+                Some(if action == "block" {
+                    "blocked"
+                } else {
+                    "redacted"
+                })
+            );
+            assert!(!String::from_utf8_lossy(&body).contains(marker));
+        }
+        let calls = upstream.requests().await;
+        assert_eq!(calls.len(), 1);
+        for path in [
+            "/messages/1/reasoning_content",
+            "/messages/1/content/0/refusal",
+            "/prediction/content",
+            "/response_format/json_schema/schema/description",
+            "/tools/0/function/parameters/description",
+        ] {
+            assert_eq!(
+                calls[0].pointer(path).and_then(Value::as_str),
+                Some("[REDACTED:fixture]"),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn dlp_enforce_redacts_input_before_upstream_and_cache() {
         let upstream =
             spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;

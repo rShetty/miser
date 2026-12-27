@@ -8,6 +8,8 @@ use super::{Error, Result};
 
 #[path = "ancillary.rs"]
 mod ancillary;
+#[path = "structures.rs"]
+mod structures;
 
 const MAX_PAGES: usize = 32;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
@@ -109,8 +111,13 @@ pub(super) fn extract(input: &[u8], allow_empty_pages: bool) -> Result<Extractio
 
     let mut fields = Fields::new();
     let mut embedded = ancillary::Embedded::default();
+    let mut remaining = MAX_FIELDS;
     for (number, page) in pages.iter().enumerate() {
-        embedded.annotations(&doc, page.dict, number, &mut fields)?;
+        let annotations = annotations(&doc, page.dict)?;
+        remaining = remaining
+            .checked_sub(annotations.len())
+            .ok_or(Error::Limit)?;
+        embedded.annotations(&doc, annotations, number, &mut fields)?;
     }
     embedded.names(&doc, catalog, &mut fields)?;
 
@@ -120,7 +127,15 @@ pub(super) fn extract(input: &[u8], allow_empty_pages: bool) -> Result<Extractio
     };
     ancillary::metadata(&doc, catalog, &mut streams, &mut fields)?;
     let mut encodings = HashMap::new();
-    let mut text_complete = true;
+    let mut text_complete = structures::extract(
+        &doc,
+        catalog,
+        &pages,
+        &mut streams,
+        &mut encodings,
+        &mut fields,
+        remaining,
+    )?;
     for (number, page) in pages.iter().enumerate() {
         let mut text = PageText {
             doc: &doc,
@@ -128,6 +143,7 @@ pub(super) fn extract(input: &[u8], allow_empty_pages: bool) -> Result<Extractio
             encodings: &mut encodings,
             text: String::new(),
             max: fields.remaining,
+            appearance_complete: None,
         };
         text.page(page)?;
         if !text
@@ -142,6 +158,9 @@ pub(super) fn extract(input: &[u8], allow_empty_pages: bool) -> Result<Extractio
         } else {
             fields.push(Kind::Page, Some(number), text.text)?;
         }
+    }
+    if !text_complete && !allow_empty_pages {
+        return Err(Error::NoText);
     }
     Ok(Extraction {
         fields: fields.fields,
@@ -218,6 +237,13 @@ fn optional<'a>(doc: &'a Document, dict: &'a Dictionary, key: &[u8]) -> Result<O
 
 fn dict<'a>(doc: &'a Document, parent: &'a Dictionary, key: &[u8]) -> Result<&'a Dictionary> {
     pdf(get(doc, parent, key)?.as_dict())
+}
+
+fn annotations<'a>(doc: &'a Document, page: &'a Dictionary) -> Result<&'a [Object]> {
+    match optional(doc, page, b"Annots")? {
+        Some(array) => Ok(pdf(array.as_array())?),
+        None => Ok(&[]),
+    }
 }
 
 struct Page<'a> {
@@ -316,9 +342,30 @@ struct PageText<'a, 'budget> {
     encodings: &'budget mut HashMap<*const Dictionary, Encoding<'a>>,
     text: String,
     max: usize,
+    appearance_complete: Option<bool>,
 }
 
 impl<'a> PageText<'a, '_> {
+    fn appearance(
+        &mut self,
+        stream: &'a Stream,
+        page_resources: Option<&'a Dictionary>,
+    ) -> Result<bool> {
+        self.streams.check(stream)?;
+        if let Some(subtype) = optional(self.doc, &stream.dict, b"Subtype")? {
+            if pdf(subtype.as_name())? != b"Form" {
+                return Ok(false);
+            }
+        }
+        let resources = optional(self.doc, &stream.dict, b"Resources")?
+            .map(|object| pdf(object.as_dict()))
+            .transpose()?
+            .or(page_resources);
+        let data = self.streams.read(stream)?;
+        self.appearance_complete = Some(optional(self.doc, &stream.dict, b"Ref")?.is_none());
+        self.content(&data, resources, None, 0)?;
+        Ok(self.appearance_complete == Some(true))
+    }
     fn page(&mut self, page: &Page<'a>) -> Result<()> {
         match optional(self.doc, page.dict, b"Contents")? {
             Some(Object::Array(items)) => {
@@ -403,16 +450,30 @@ impl<'a> PageText<'a, '_> {
                     let resources = resources.ok_or(Error::Malformed)?;
                     let objects = dict(self.doc, resources, b"XObject")?;
                     let stream = pdf(get(self.doc, objects, pdf(name.as_name())?)?.as_stream())?;
-                    if pdf(get(self.doc, &stream.dict, b"Subtype")?.as_name())? == b"Form" {
-                        let data = self.streams.read(stream)?;
-                        let local = optional(self.doc, &stream.dict, b"Resources")?
-                            .map(|obj| pdf(obj.as_dict()))
-                            .transpose()?
-                            .or(Some(resources));
-                        self.line();
-                        self.content(&data, local, font, depth + 1)?;
-                        self.line();
+                    match pdf(get(self.doc, &stream.dict, b"Subtype")?.as_name())? {
+                        b"Form" => {
+                            let data = self.streams.read(stream)?;
+                            let local = optional(self.doc, &stream.dict, b"Resources")?
+                                .map(|obj| pdf(obj.as_dict()))
+                                .transpose()?
+                                .or(Some(resources));
+                            self.line();
+                            if self.appearance_complete.is_some()
+                                && optional(self.doc, &stream.dict, b"Ref")?.is_some()
+                            {
+                                self.appearance_complete = Some(false);
+                            }
+                            self.content(&data, local, font, depth + 1)?;
+                            self.line();
+                        }
+                        b"Image" => {} // Binary image data is outside text inspection.
+                        _ if self.appearance_complete.is_some() => self.incomplete_appearance(),
+                        _ => {}
                     }
+                }
+                // Pattern streams can draw text, but are not part of this content parser.
+                ("scn" | "SCN", [.., Object::Name(_)]) if self.appearance_complete.is_some() => {
+                    self.incomplete_appearance();
                 }
                 // An inline image without an operand means lopdf could only guess where
                 // its data ended, so operations after it are not reliably extracted.
@@ -434,12 +495,38 @@ impl<'a> PageText<'a, '_> {
         }
     }
 
+    fn incomplete_appearance(&mut self) {
+        self.appearance_complete = Some(false);
+        self.line();
+    }
+
     fn show(&mut self, font: Option<&'a Dictionary>, value: &Object) -> Result<()> {
+        let start = self.text.len();
+        match self.show_text(font, value) {
+            Err(Error::NoText) if self.appearance_complete.is_some() => {
+                self.text.truncate(start);
+                self.incomplete_appearance();
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    fn show_text(&mut self, font: Option<&'a Dictionary>, value: &Object) -> Result<()> {
         let bytes = pdf(value.as_str())?;
         if bytes.is_empty() {
             return Ok(());
         }
         let font = font.ok_or(Error::Malformed)?;
+        if self.appearance_complete.is_some()
+            && optional(self.doc, font, b"Subtype")?
+                .map(|value| pdf(value.as_name()))
+                .transpose()?
+                == Some(b"Type3")
+        {
+            // Type 3 glyph programs can draw more text than their character mapping.
+            return Err(Error::NoText);
+        }
         let encoding = match self.encodings.entry(font) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {

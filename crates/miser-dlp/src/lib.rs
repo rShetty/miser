@@ -17,30 +17,38 @@ use regex::{Regex, RegexSet};
 use serde_json::Value;
 
 pub mod entities;
+mod fields;
 mod nlp;
+use fields::{visit_request_fields, visit_response_fields};
 use nlp::NlpEntities;
 pub use nlp::{NlpEntity, NlpField, NlpFindings, NlpPlan, NlpSpan};
 pub mod stream;
 pub mod vault;
 
-/// Built-in detectors, kept in lockstep with Sentiel's `load_default_patterns`.
-/// `entropy_secret` is a Miser extension: a generic high-entropy secret
-/// candidate filtered by [`entropy_valid`], for credentials that do not carry
-/// a label such as `api_key=`.
+/// Built-in detectors use Sentiel's names for dashboard correlation. Miser also
+/// provides `entropy_secret`, filtered by [`entropy_valid`], for credentials
+/// that lack a label such as `api_key=`.
 const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     ("email", r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}"),
-    ("ssn", r"\b\d{3}-\d{2}-\d{4}\b"),
+    ("ssn", r"\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b"),
     ("credit_card", r"\b(?:\d[ -]*?){13,16}\b"),
     (
         "phone",
-        r"(?:\+?1[-. ]?)?(?:\(\d{3}\)[ .-]?|\d{3}[-. ])\d{3}[-. ]\d{4}\b",
+        concat!(
+            r"(?:\+91[ -]?[6-9][0-9]{4}[ -]?[0-9]{5}",
+            r"|\b(?:0[ -]?[6-9][0-9]{4}[ -]?[0-9]{5}|[6-9][0-9]{4}[ -][0-9]{5})",
+            r"|(?:\+?1[-. ]?)?(?:\(\d{3}\)[ .-]?|\d{3}[-. ])\d{3}[-. ]\d{4})\b",
+        ),
     ),
     (
         "api_key",
         r#"(?i)(?:api[_-]?key|apikey|token|secret|password)\s*[:=]\s*['"]?[a-zA-Z0-9_\-]{20,}['"]?"#,
     ),
     ("aws_key", r"AKIA[0-9A-Z]{16}"),
-    ("github_token", r"gh[pousr]_[A-Za-z0-9]{36,}"),
+    (
+        "github_token",
+        r"gh[pousr]_[A-Za-z0-9]{36,}|\bgithub_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{59}\b",
+    ),
     ("slack_token", r"xox[baprs]-[A-Za-z0-9-]{10,}"),
     (
         "private_key",
@@ -51,8 +59,11 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
         r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
     ),
     ("entropy_secret", r"[A-Za-z0-9+/=_-]{32,}"),
-    ("pan_india", r"\b[A-Z]{5}[0-9]{4}[A-Z]\b"),
-    ("aadhaar_india", r"\b[2-9]\d{3}(?:[ -]?\d{4}){2}\b"),
+    (
+        "pan_india",
+        r"\b(?i-u:[a-z]{3}[pchfatbljg][a-z][0-9]{4}[a-z])\b",
+    ),
+    ("aadhaar_india", r"\b[2-9][0-9]{3}(?:[ -]?[0-9]{4}){2}\b"),
     ("ifsc_india", r"\b[A-Z]{4}0[A-Z0-9]{6}\b"),
     (
         "upi_india",
@@ -158,6 +169,14 @@ struct CompiledRule {
     validate_luhn: bool,
     validate_entropy: bool,
     validate_verhoeff: bool,
+    validate_ssn: bool,
+    aadhaar_context: Option<AadhaarContext>,
+}
+
+#[derive(Clone, Copy)]
+enum AadhaarContext {
+    RejectReferences,
+    RequireLabel,
 }
 
 struct CompiledPolicy {
@@ -279,20 +298,26 @@ fn compile_rule(
             ));
         }
     };
-    let validate = rule.validate.as_deref().map(|v| v.to_ascii_lowercase());
-    if let Some(validate) = &validate {
-        if validate != "luhn" && validate != "entropy" && validate != "verhoeff" {
+    let validate = rule.validate.as_deref().map(str::to_ascii_lowercase);
+    let validate = validate.as_deref();
+    if let Some(validate) = validate {
+        if !matches!(
+            validate,
+            "luhn" | "entropy" | "verhoeff" | "aadhaar_context"
+        ) {
             return Err(format!(
                 "DLP rule '{name}' has unknown validator '{validate}'"
             ));
         }
     }
-    let validate_luhn =
-        validate.as_deref() == Some("luhn") || (rule.pattern.is_none() && name == "credit_card");
-    let validate_entropy = validate.as_deref() == Some("entropy")
-        || (rule.pattern.is_none() && name == "entropy_secret");
-    let validate_verhoeff = validate.as_deref() == Some("verhoeff")
-        || (rule.pattern.is_none() && name == "aadhaar_india");
+    let builtin = rule.pattern.is_none();
+    let builtin_aadhaar = builtin && name == "aadhaar_india";
+    let aadhaar_context = match validate {
+        Some("aadhaar_context") => Some(AadhaarContext::RequireLabel),
+        Some("verhoeff") => None,
+        _ if builtin_aadhaar => Some(AadhaarContext::RejectReferences),
+        _ => None,
+    };
     Ok(CompiledRule {
         name: name.to_string(),
         qualified: (policy.qualify_redactions == Some(true))
@@ -302,9 +327,12 @@ fn compile_rule(
         regex,
         contextual,
         nlp_entity,
-        validate_luhn,
-        validate_entropy,
-        validate_verhoeff,
+        validate_luhn: validate == Some("luhn") || (builtin && name == "credit_card"),
+        validate_entropy: validate == Some("entropy") || (builtin && name == "entropy_secret"),
+        validate_verhoeff: matches!(validate, Some("verhoeff" | "aadhaar_context"))
+            || builtin_aadhaar,
+        validate_ssn: builtin && name == "ssn",
+        aadhaar_context,
     })
 }
 
@@ -642,6 +670,7 @@ impl DlpEngine {
                     || rule.validate_luhn
                     || rule.validate_entropy
                     || rule.validate_verhoeff
+                    || rule.validate_ssn
                     || literal.is_empty()
                     || literal.len() > 1024
                     || !literal
@@ -1052,7 +1081,7 @@ fn match_spans<'a>(
     let regex = rule.regex.iter().flat_map(move |regex| {
         regex
             .find_iter(text)
-            .filter(move |matched| validated_match(rule, matched.as_str()))
+            .filter(move |matched| validated_match(rule, text, *matched))
             .map(|matched| matched.range())
     });
     let entities = rule
@@ -1063,21 +1092,64 @@ fn match_spans<'a>(
     regex.chain(entities)
 }
 
-fn validated_match(rule: &CompiledRule, matched: &str) -> bool {
-    if matched.is_empty() {
-        return false;
-    }
-    if rule.validate_luhn && !luhn_valid(matched) {
-        return false;
-    }
-    if rule.validate_entropy && !entropy_valid(matched) {
-        return false;
-    }
-    if rule.validate_verhoeff && !verhoeff_valid(matched) {
-        return false;
-    }
-    true
+fn validated_match(rule: &CompiledRule, text: &str, matched: regex::Match<'_>) -> bool {
+    let value = matched.as_str();
+    !value.is_empty()
+        && (!rule.validate_luhn || luhn_valid(value))
+        && (!rule.validate_entropy || entropy_valid(value))
+        && (!rule.validate_ssn || ssn_valid(value))
+        && (!rule.validate_verhoeff || verhoeff_valid(value))
+        && rule
+            .aadhaar_context
+            .is_none_or(|context| context.accepts(text, matched.start(), matched.end()))
 }
+
+fn ssn_valid(value: &str) -> bool {
+    // The built-in regex supplies three ASCII digit groups in fixed positions.
+    let bytes = value.as_bytes();
+    !matches!(&bytes[..3], b"000" | b"666" | [b'9', ..])
+        && &bytes[4..6] != b"00"
+        && &bytes[7..] != b"0000"
+}
+
+impl AadhaarContext {
+    fn accepts(self, text: &str, start: usize, end: usize) -> bool {
+        // Inspect only the local label, not keywords elsewhere in a message or
+        // on another line. The introducing label beats a trailing annotation.
+        const WINDOW: usize = 96;
+        let mut left = start.saturating_sub(WINDOW);
+        while !text.is_char_boundary(left) {
+            left += 1;
+        }
+        let mut right = end.saturating_add(WINDOW).min(text.len());
+        while !text.is_char_boundary(right) {
+            right -= 1;
+        }
+        let (before, after) = &*AADHAAR_LABELS;
+        let label = before
+            .captures(&text[left..start])
+            .or_else(|| after.captures(&text[end..right]));
+        label.map_or(matches!(self, Self::RejectReferences), |label| {
+            label.name("aadhaar").is_some()
+        })
+    }
+}
+
+static AADHAAR_LABELS: LazyLock<(Regex, Regex)> = LazyLock::new(|| {
+    let label = concat!(
+        r"(?:(?P<aadhaar>aadhaar|aadhar|uidai|uid|आधार|kyc)",
+        r"|utr|booking|order|awb|txn|transaction|ref(?:erence)?|roll|invoice|tracking)",
+    );
+    let before = Regex::new(&format!(
+        r#"(?ix)(?:\b|_){label}(?:[\p{{Zs}}\t_-]*(?:number|num|no\.?|id|card|code|ref(?:erence)?|is|ka|नंबर|संख्या|है))*[\p{{Zs}}\t"'`:=\x23.\-(\[]*\z"#,
+    ))
+    .expect("Aadhaar introducing label regex");
+    let after = Regex::new(&format!(
+        r"(?ix)\A[\p{{Zs}}\t]*(?:\([\p{{Zs}}\t]*|is[\p{{Zs}}\t]+(?:(?:my|the|an?)[\p{{Zs}}\t]+)?){label}\b",
+    ))
+    .expect("Aadhaar trailing annotation regex");
+    (before, after)
+});
 
 fn strip_zero_width(text: &str) -> Option<(String, Vec<usize>)> {
     let mut stripped = String::with_capacity(text.len());
@@ -1166,15 +1238,19 @@ fn verhoeff_valid(value: &str) -> bool {
         [2, 7, 9, 3, 8, 0, 6, 4, 1, 5],
         [7, 0, 4, 6, 9, 1, 3, 2, 5, 8],
     ];
-    let mut digits = Vec::with_capacity(12);
+    let mut digits = [0; 12];
+    let mut count = 0;
     for byte in value.bytes() {
         match byte {
             b' ' | b'-' => continue,
-            b'0'..=b'9' => digits.push(byte - b'0'),
+            b'0'..=b'9' if count < digits.len() => {
+                digits[count] = byte - b'0';
+                count += 1;
+            }
             _ => return false,
         }
     }
-    if digits.len() != 12 || digits.iter().all(|digit| *digit == digits[0]) {
+    if count != digits.len() || digits.iter().all(|digit| *digit == digits[0]) {
         return false;
     }
     let mut checksum = 0u8;
@@ -1257,130 +1333,6 @@ fn luhn_valid(value: &str) -> bool {
         double = !double;
     }
     sum % 10 == 0
-}
-
-fn visit_request_fields(body: &mut Value, visit: &mut dyn FnMut(&str, &mut String)) {
-    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
-        for (index, message) in messages.iter_mut().enumerate() {
-            if let Some(content) = message.get_mut("content") {
-                match content {
-                    Value::String(text) => {
-                        visit(&format!("messages[{index}].content"), text);
-                    }
-                    Value::Array(parts) => {
-                        for (part_index, part) in parts.iter_mut().enumerate() {
-                            let is_text = part
-                                .get("type")
-                                .and_then(Value::as_str)
-                                .is_some_and(|kind| kind == "text");
-                            if !is_text {
-                                continue;
-                            }
-                            if let Some(Value::String(text)) = part.get_mut("text") {
-                                visit(
-                                    &format!("messages[{index}].content[{part_index}].text"),
-                                    text,
-                                );
-                            }
-                        }
-                    }
-                    _ => {
-                        // Non-text content parts (image_url, input_audio, file)
-                        // are deliberately excluded: they are binary/base64
-                        // payloads where regex matching is noise and unbounded.
-                        // See docs/DLP.md coverage boundaries.
-                    }
-                }
-            }
-            visit_message_arguments(message, &format!("messages[{index}]"), visit);
-        }
-    }
-
-    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
-        for (index, tool) in tools.iter_mut().enumerate() {
-            if let Some(Value::String(text)) = tool.pointer_mut("/function/description") {
-                visit(&format!("tools[{index}].function.description"), text);
-            }
-            if let Some(parameters) = tool.pointer_mut("/function/parameters") {
-                walk_strings(
-                    parameters,
-                    &format!("tools[{index}].function.parameters"),
-                    visit,
-                );
-            }
-        }
-    }
-}
-
-fn visit_response_fields(body: &mut Value, visit: &mut dyn FnMut(&str, &mut String)) {
-    if let Some(choices) = body.get_mut("choices").and_then(Value::as_array_mut) {
-        for (index, choice) in choices.iter_mut().enumerate() {
-            if let Some(message) = choice.get_mut("message") {
-                if let Some(Value::String(text)) = message.get_mut("content") {
-                    visit(&format!("choices[{index}].message.content"), text);
-                }
-                for field in ["reasoning", "reasoning_content", "refusal"] {
-                    if let Some(Value::String(text)) = message.get_mut(field) {
-                        visit(&format!("choices[{index}].message.{field}"), text);
-                    }
-                }
-                visit_message_arguments(message, &format!("choices[{index}].message"), visit);
-            }
-            if let Some(Value::String(text)) = choice.get_mut("text") {
-                visit(&format!("choices[{index}].text"), text);
-            }
-        }
-    }
-}
-
-fn visit_message_arguments(
-    message: &mut Value,
-    path: &str,
-    visit: &mut dyn FnMut(&str, &mut String),
-) {
-    if let Some(arguments) = message.pointer_mut("/function_call/arguments") {
-        visit_arguments(arguments, &format!("{path}.function_call.arguments"), visit);
-    }
-    if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
-        for (index, call) in calls.iter_mut().enumerate() {
-            if let Some(arguments) = call.pointer_mut("/function/arguments") {
-                visit_arguments(
-                    arguments,
-                    &format!("{path}.tool_calls[{index}].function.arguments"),
-                    visit,
-                );
-            }
-        }
-    }
-}
-
-/// Visit tool arguments whether they are a JSON string (OpenAI canonical) or an
-/// object/array (some clients and providers accept structured arguments).
-fn visit_arguments(value: &mut Value, path: &str, visit: &mut dyn FnMut(&str, &mut String)) {
-    match value {
-        Value::String(text) => visit(path, text),
-        other => walk_strings(other, path, visit),
-    }
-}
-
-fn walk_strings(value: &mut Value, path: &str, visit: &mut dyn FnMut(&str, &mut String)) {
-    match value {
-        Value::String(text) => visit(path, text),
-        Value::Array(items) => {
-            for (index, item) in items.iter_mut().enumerate() {
-                walk_strings(item, &format!("{path}[{index}]"), visit);
-            }
-        }
-        Value::Object(map) => {
-            // A property name is payload, not metadata. Never export it in
-            // a finding, even if it is unrelated to the matched value.
-            let child_path = format!("{path}.*");
-            for item in map.values_mut() {
-                walk_strings(item, &child_path, visit);
-            }
-        }
-        _ => {}
-    }
 }
 
 #[cfg(test)]
@@ -1828,37 +1780,28 @@ mod tests {
     }
 
     #[test]
-    fn phone_detector_requires_separators_and_ignores_bare_digits() {
+    fn phone_detector_redacts_formatted_numbers_and_ignores_bare_digits() {
         let engine = engine(
             DlpMode::Enforce,
             policy(
                 DlpDirection::Input,
-                json!({"phone": {"action": "tag", "severity": "low"}}),
+                json!({"phone": {"action": "redact", "severity": "low"}}),
             ),
         );
-        let phone = ["555", "-123", "-4567"].concat();
-        let mut formatted =
-            json!({"messages": [{"role": "user", "content": format!("call {phone}")}]});
-        let formatted_outcome = engine.inspect_request("standard", &mut formatted).unwrap();
-        assert!(!formatted_outcome.is_clean());
-        assert_eq!(formatted_outcome.action, DlpAction::Tag);
-
-        let parenthesized = ["(555)", " ", "123-4567"].concat();
-        let mut formatted = json!({"messages": [{"role": "user", "content": parenthesized}]});
-        assert!(
-            !engine
-                .inspect_request("standard", &mut formatted)
-                .unwrap()
-                .is_clean()
-        );
-
-        let bare_digits = ["555", "123", "4567"].concat();
-        let mut bare =
-            json!({"messages": [{"role": "user", "content": format!("order {bare_digits}")}]});
-        let bare_outcome = engine.inspect_request("standard", &mut bare).unwrap();
-        assert!(
-            bare_outcome.is_clean(),
-            "bare 10-digit id must not match phone"
+        let mut text = "Call 555-123-4567 or (555) 123-4567, then +91-9876543210 and 09876543210 about order 9876543210".to_string();
+        let outcome = engine
+            .inspect_text_for(
+                "standard",
+                DlpDirection::Input,
+                DlpDestination::External,
+                "content",
+                &mut text,
+            )
+            .unwrap();
+        assert_eq!(outcome.action, DlpAction::Redact);
+        assert_eq!(
+            text,
+            "Call [REDACTED:phone] or [REDACTED:phone], then [REDACTED:phone] and [REDACTED:phone] about order 9876543210"
         );
     }
 
@@ -1903,7 +1846,8 @@ mod tests {
     #[test]
     fn indian_identifier_detectors_validate_formats_and_aadhaar_checksum() {
         let cases = [
-            ("pan_india", ["ABCDE", "1234", "F"].concat()),
+            ("pan_india", ["ABCPD", "1234", "F"].concat()),
+            ("pan_india", ["abcpd", "1234", "f"].concat()),
             ("ifsc_india", ["HDFC", "0", "001234"].concat()),
             ("upi_india", ["payee", "@", "okhdfcbank"].concat()),
             ("aadhaar_india", ["2341", "2341", "2346"].concat()),
@@ -1949,6 +1893,80 @@ mod tests {
         );
     }
 
+    #[test]
+    fn aadhaar_context_redacts_only_the_locally_labelled_value() {
+        let engine = detector_engine("aadhaar_india");
+        let mut text = "BookingId: 234123412346; आधार: 2341-2341-2346".to_string();
+        engine
+            .inspect_text_for(
+                "standard",
+                DlpDirection::Input,
+                DlpDestination::External,
+                "content",
+                &mut text,
+            )
+            .unwrap();
+        assert_eq!(
+            text,
+            "BookingId: 234123412346; आधार: [REDACTED:aadhaar_india]"
+        );
+    }
+
+    #[test]
+    fn aadhaar_context_can_require_a_label_or_use_explicit_checksum_only() {
+        for (rule, expected) in [
+            (
+                json!({"validate": "aadhaar_context"}),
+                "234123412346; order 234123412346; UID: [REDACTED:aadhaar_india]",
+            ),
+            (
+                json!({"pattern": "[0-9]{12}", "validate": "verhoeff"}),
+                "[REDACTED:aadhaar_india]; order [REDACTED:aadhaar_india]; UID: 2341 2341 2346",
+            ),
+            (
+                json!({"validate": "verhoeff"}),
+                "[REDACTED:aadhaar_india]; order [REDACTED:aadhaar_india]; UID: [REDACTED:aadhaar_india]",
+            ),
+        ] {
+            let engine = engine(
+                DlpMode::Enforce,
+                policy(DlpDirection::Input, json!({"aadhaar_india": rule})),
+            );
+            let mut text = "234123412346; order 234123412346; UID: 2341 2341 2346".to_string();
+            engine
+                .inspect_text_for(
+                    "standard",
+                    DlpDirection::Input,
+                    DlpDestination::External,
+                    "content",
+                    &mut text,
+                )
+                .unwrap();
+            assert_eq!(text, expected);
+        }
+    }
+
+    #[test]
+    fn custom_ssn_pattern_does_not_apply_automatic_builtin_validation() {
+        let engine = engine(
+            DlpMode::Enforce,
+            policy(
+                DlpDirection::Input,
+                json!({"ssn": {"pattern": "[a-z]{3}-[0-9]{4}"}}),
+            ),
+        );
+        let mut text = "employee abc-0000".to_string();
+        engine
+            .inspect_text_for(
+                "standard",
+                DlpDirection::Input,
+                DlpDestination::External,
+                "content",
+                &mut text,
+            )
+            .unwrap();
+        assert_eq!(text, "employee [REDACTED:ssn]");
+    }
     #[test]
     fn per_field_actions_are_independent() {
         let engine = engine(

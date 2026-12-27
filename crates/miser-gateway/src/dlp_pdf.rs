@@ -94,7 +94,7 @@ impl PdfError {
             Self::NoText => (
                 Status::UNPROCESSABLE_ENTITY,
                 "dlp_pdf_no_text",
-                "PDF contains a page without extractable text",
+                "PDF text could not be fully inspected",
             ),
             Self::Unavailable => (
                 Status::SERVICE_UNAVAILABLE,
@@ -165,7 +165,8 @@ impl WorkerSuccess {
                 seen_pages |= bit;
             }
         }
-        if self.text_complete != (seen_pages.count_ones() == self.page_count) {
+        // An unsupported appearance can leave text incomplete even with visible page text.
+        if self.text_complete && seen_pages.count_ones() != self.page_count {
             return Err(PdfError::Unavailable);
         }
         Ok(())
