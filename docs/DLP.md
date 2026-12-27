@@ -966,9 +966,11 @@ committed corpus in CI:
 cargo run -p miser-evals -- --dlp-eval evals/dlp_cases.jsonl
 ```
 
-Extend the corpus with hard negatives when adding detectors; a regression on
-these cases fails the workspace test suite. The curated scores are a
-regression floor, not a claim about precision on production traffic.
+Extend the corpus with hard negatives when adding detectors. If a positive
+fixture needs the shape of a real credential, construct a synthetic value in
+a focused test rather than checking the full string into the corpus. Keep
+repository secret scanning enabled. The curated scores are a regression floor,
+not a claim about precision on production traffic.
 
 The `phone` detector recognizes common `+91` and `0`-prefixed Indian mobile
 numbers and grouped local formats. It deliberately does not treat every bare
@@ -982,7 +984,7 @@ with nearby reference-number labels. Unlabelled checksum-valid numbers can
 still match. Use `validate = "aadhaar_context"` to require a nearby Aadhaar
 label as well, trading away recall for unlabelled numbers. Set
 `validate = "verhoeff"` for checksum-only behavior. Explicit custom patterns
- do not implicitly activate a built-in validator.
+do not implicitly activate a built-in validator.
 
 On the frozen [Obscura India synthetic held-out set](https://github.com/devesh-narang/obscura-india),
 300 documents per detector, the Aadhaar threshold trade-off was:

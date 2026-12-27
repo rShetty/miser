@@ -14,24 +14,36 @@ FFI symbol) and loaded by `miser-classifier`'s `BloodClassifier` backend:
   and classifier cost accounting
 - identical JSON config/result contract to the Rust classifier
 
-Swap engines in `config/miser.toml`:
+To switch from the default Rust engine, configure a trusted native library:
 
 ```toml
 [classifier]
-engine = "blood" # or "rust" (default)
-# blood_lib = "/path/to/libmiser_blood_classifier.dylib"
+engine = "blood"
+blood_lib = "/absolute/path/to/libmiser_blood_classifier.dylib"
 ```
 
-Build the library, then run the parity test and benchmark:
+If `blood_lib` is omitted, set `MISER_BLOOD_CLASSIFIER_LIB` to the absolute
+path. Miser no longer searches the repository or working directory. See the
+[operations runbook](../../docs/OPERATIONS.md#availability-limits) for optional
+integrity pinning, call limits, and when to restart.
+
+From the repository root, build with the Blood version pinned in CI, then run
+parity and the benchmark. Use Rust 1.86 or later.
 
 ```sh
+export PATH="$HOME/.blood/bin:$PATH"
+export BLOOD_TOOLCHAIN=0.0.22
+(cd experiments/blood-classifier && blood pkg fetch)
 sh experiments/blood-classifier/build.sh
-cargo test --ignore-rust-version -p miser-classifier --test blood_parity
-cargo run --ignore-rust-version --release --example bench_engines -p miser-classifier -- 20
+case "$(uname -s)" in
+  Darwin) native_library=libmiser_blood_classifier.dylib ;;
+  MINGW*|MSYS*|CYGWIN*) native_library=miser_blood_classifier.dll ;;
+  *) native_library=libmiser_blood_classifier.so ;;
+esac
+export MISER_BLOOD_CLASSIFIER_LIB="$PWD/experiments/blood-classifier/$native_library"
+cargo test --locked -p miser-classifier --test blood_parity
+cargo run --locked --release -p miser-classifier --example bench_engines -- 20
 ```
-
-Note: `--ignore-rust-version` is only needed when the local rustc (1.85.1)
-predates the locked icu/unrelated deps; the workspace itself targets 1.85.
 
 Current numbers on the 61-case curated corpus (macOS arm64, release):
 
@@ -89,16 +101,10 @@ so each pattern is its own matcher and match-counting loops over them.
 A pattern that fails to compile is silently skipped in `compile_all`
 (Rust `expect`s) — all 90 compiled, verified by matching tiers/scores.
 
-## Run it
+## Standalone Blood checks
 
-CI builds the native library on Linux using the pinned Blood toolchain and
-runs `blood_parity` with the library path set. Scheduled mutation shards use
-that same build so the Rust-to-Blood tests run in every shard. To require the
-real library in a local parity run, run `blood pkg fetch` in this directory
-on a clean checkout, build it with `build.sh`, and set
-`MISER_BLOOD_CLASSIFIER_LIB` to its absolute path before running the test.
-Miser keeps a loaded Blood library until process exit for safe thread
-cleanup. Restart Miser after replacing the native library at the same path.
+CI uses the same Linux library for parity and scheduled mutation shards.
+To run just the Blood package, use these commands from `experiments/blood-classifier/`:
 
 ```sh
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
