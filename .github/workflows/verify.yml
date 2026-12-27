@@ -183,6 +183,34 @@ jobs:
       - name: Check standard latency and paced contextual load through 1 MiB
         run: cargo run --locked --release -p miser-dlp --example bench_dlp -- --check
 
+  dlp-http-load:
+    name: DLP HTTP overflow load budget
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: dlp-http-load
+      - name: Build and exercise the release gateway over HTTP
+        run: |
+          set -euo pipefail
+          bench="$RUNNER_TEMP/dlp-http-load"
+          mkdir -p "$bench"
+          cargo test --locked --release -p miser-gateway --test dlp_e2e --no-run --message-format=json > "$RUNNER_TEMP/dlp-build.jsonl"
+          test_binary=$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "dlp_e2e" and .executable != null) | .executable' "$RUNNER_TEMP/dlp-build.jsonl")
+          install -m 755 target/release/miser-gateway "$bench/miser-gateway"
+          install -m 755 "$test_binary" "$bench/dlp-e2e"
+          MISER_E2E_GATEWAY_BINARY="$bench/miser-gateway" "$bench/dlp-e2e" --ignored --nocapture --exact dlp_http_load_budget
+      - name: Upload benchmark binaries for deployment-hardware checks
+        uses: actions/upload-artifact@v4
+        with:
+          name: dlp-http-load-linux
+          path: ${{ runner.temp }}/dlp-http-load/
+          if-no-files-found: error
+          retention-days: 1
+
   dlp-aadhaar-accuracy:
     name: Aadhaar held-out accuracy floors
     runs-on: ubuntu-latest

@@ -121,9 +121,12 @@ as `block` still blocks, and a `critical` rule configured as `tag` only tags.
 ### `x-miser-dlp` verdict header
 
 `clean`, `tagged`, `redacted`, `blocked`, or `pending` (bounded streaming).
-The header is omitted when DLP is off for the effective policy. `clean` is
-not proof that no PII was found or that the analyzer was available: a shadow
-finding does not change the verdict. Blocked responses carry `blocked`.
+Monitor-mode large input can also report `queued` or `skipped` when an input
+scan was deferred or the overflow queue was full. A synchronous finding or a
+pending bounded stream can take precedence. The header is omitted when DLP
+is off for the effective policy. `clean` is not proof that no PII was found or
+that the analyzer was available: a shadow finding does not change the verdict.
+Blocked responses carry `blocked`.
 
 ### Scanning order and limits
 
@@ -151,7 +154,8 @@ finding does not change the verdict. Blocked responses carry `blocked`.
 - A policy with no rules produces no findings. A custom rule with neither a
   built-in detector name nor an explicit pattern is rejected at configuration time.
 
-For example, to allow up to 256 KiB of contextual scoring on an input policy:
+For example, to scan up to 256 KiB of contextual input and use a separate
+queue for original input text over 64 KiB:
 
 ```toml
 [dlp.policies.long_context]
@@ -160,8 +164,31 @@ direction = "input"
 on_match = "redact"
 experimental_pii = true
 max_context_bytes = 262144
+input_overflow_threshold_bytes = 65536
 rules = ["person_name", "postal_address"]
 ```
+
+`input_overflow_threshold_bytes` is opt-in, must be smaller than
+`max_context_bytes`, and counts original UTF-8 text across request fields.
+Normalization, decoding, global scan limits, and local analyzer limits still
+apply. Only contextual text in input to the completion provider uses the
+queue. Separate scans for external classifiers, PDF attachments, and output
+are unchanged.
+
+- **Enforce:** wait for the full scan, applying redactions or blocks before
+  forwarding. Queue saturation or deadline expiry returns
+  `503 dlp_scan_unavailable`; exceeding the scan budget returns
+  `413 dlp_scan_limit_exceeded`. No unchecked enforce-mode input is forwarded.
+- **Monitor:** forward unchanged without waiting for the text scan. Correlate
+  delayed findings using `x-miser-request-id` and Sentiel; audit events carry
+  finding metadata, not matched values. A queued response is not proof that
+  scanning completed. Full queues skip monitor scans and report `skipped`.
+
+The in-memory queue holds up to four requests per process (one running, three
+waiting). It stores no request bodies on disk. A job waits at most four seconds
+for a worker and has four seconds to scan after dispatch. Monitor jobs are
+not durable across restarts. `miser_dlp_overflow_total` records queue admission,
+saturation, queue timeouts, completed scans, failures and limit hits.
 
 ---
 
@@ -837,13 +864,14 @@ appear in metrics and warning logs.
 | Scan limit exceeded | 413 | `dlp_scan_limit_exceeded` | (error response; no success header) |
 | Malformed SSE/JSON output under output DLP | 502 | `dlp_scan_failed` | (error response) |
 | Required local analyzer unavailable | 503 | `dlp_nlp_unavailable` | (error response) |
+| Required scan cannot enter or complete the overflow queue | 503 | `dlp_scan_unavailable` | (error response) |
 | Unknown policy at scan time | 500 | `dlp_unknown_policy` | (error response) |
 | Key references unknown policy at admin create/update | 400 | `dlp_unknown_policy` | n/a |
 
 Normal admin validation prevents unknown-policy requests; the 500 case is a
 defensive path (for example an unknown policy supplied to admin simulate).
 
-Successful completions can return `x-miser-dlp: clean|tagged|redacted|pending`;
+Successful completions can return `x-miser-dlp: clean|tagged|redacted|pending|queued|skipped`;
 see [verdict semantics](#x-miser-dlp-verdict-header). Use `x-miser-request-id`
 to correlate a response with gateway logs and audit events.
 
@@ -1007,8 +1035,30 @@ applying the thresholds.
 
 These limits measure the full in-process DLP scan without HTTP, gateway
 queueing, parsing, or a local NLP analyzer. They are regression limits, not
-end-to-end gateway latency objectives. Rerun on deployment hardware before
-capacity planning.
+end-to-end gateway latency objectives.
+
+The separate **DLP HTTP overflow load budget** starts a release gateway and a
+mock upstream on loopback. It sends 300 uncached enforce-mode requests through
+HTTP with two clients paced at up to 20 requests/sec total. A run must sustain
+at least 17 requests/sec with no rejected requests; the p99 limits are 75 ms,
+150 ms, and 300 ms for 64 KiB, 256 KiB, and 1 MiB respectively. The larger two
+sizes go through the overflow queue. It does not exercise a real provider,
+attachment parsing or a local NLP analyzer.
+
+```bash
+cargo test --locked --release -p miser-gateway --test dlp_e2e -- --ignored --nocapture --exact dlp_http_load_budget
+```
+
+To repeat the same check on Linux deployment hardware without building there,
+download the `dlp-http-load-linux` artifact from that job, make both files
+executable, and run the test against the included gateway binary:
+
+```bash
+MISER_E2E_GATEWAY_BINARY="$PWD/miser-gateway" ./dlp-e2e --ignored --nocapture --exact dlp_http_load_budget
+```
+
+Use an isolated instance and synthetic data. Treat the result as a gateway
+regression baseline, not a production traffic or provider capacity claim.
 
 ### Labelled detector corpus
 
