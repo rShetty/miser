@@ -65,20 +65,34 @@ Back up the store with restricted permissions; do not commit it.
 
 Keys support an optional `expires_at` (Unix seconds) set at creation time via `POST /admin/keys`; validation rejects expired keys with `403 API key expired`. To rotate a key, call `POST /admin/keys/{id}/rotate` with the admin key: the response contains the new secret exactly once and the previous secret stops working immediately (owner, quotas, tier allowlist and expiry are preserved).
 
-With `price_per_1k_usd` configured, `monthly_budget_usd` is a per-process
-UTC-calendar-month cap. Before each upstream attempt, Miser estimates prompt
-usage and reserves it plus the effective output token limit for every requested
-choice. A configured tier limit clamps a larger client limit. If the projected
-charge (including in-flight reservations) exceeds the remaining budget, Miser
-returns `402` without forwarding. Actual spend can still exceed the estimate.
+`monthly_budget_usd` caps estimated admissions per process and UTC calendar
+month. Configure input and output rates in USD per million tokens, keyed by
+upstream model. The shipped rates are a snapshot of [OpenRouter pricing](https://openrouter.ai/api/v1/models)
+for the shipped pins; review them if you change models or providers. For example:
 
-For streams, Miser requests `stream_options.include_usage = true` for compatible
-backends that need it. [OpenRouter reports usage automatically](https://openrouter.ai/docs/cookbook/administration/usage-accounting).
-Miser uses provider counts when present and estimates either missing side
-independently, including when a stream ends before its usage frame.
+```toml
+[model_prices."openai/gpt-4.1-mini"]
+input_usd_per_million = 0.40
+output_usd_per_million = 1.60
+```
+
+The root `price_per_1k_usd` is an optional, positive blended fallback for models
+without a table entry, including catalog failover models. If no prices are
+configured, the admin API rejects new budget settings. A capped key cannot
+forward to an unpriced model: it receives `503 budget_pricing_unavailable`.
+
+For each attempt, Miser reserves estimated prompt cost plus the cost of the
+effective output limit for every choice. If the projected charge, including
+in-flight reservations, does not fit, Miser returns `402` without forwarding.
+[OpenRouter's `usage.cost`](https://openrouter.ai/docs/cookbook/administration/usage-accounting)
+then sets the charge in both the budget and usage report, including in streams.
+If cost is absent, Miser uses the configured rates and falls back to estimates
+only for missing token counts. Actual charges can exceed the reservation; a
+quality retry reserves and settles separately.
+
 Reservations are refunded on upstream rejection or failure before response
-headers. A restart resets this counter; the persistent usage ledger is for
-reporting, not enforcement. Without a configured price, these caps have no effect.
+headers. A restart resets the cap counter; the persistent usage ledger is for
+reporting, not enforcement. The cap is not a provider-side spending limit.
 
 ## Request extensions
 

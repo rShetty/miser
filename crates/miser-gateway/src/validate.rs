@@ -18,6 +18,22 @@ pub const KNOWN_CLASSIFIER_STAGES: &[&str] = &[
 pub fn validate_config(config: &GatewayConfig) -> Result<(), String> {
     let mut errors: Vec<String> = Vec::new();
 
+    if config
+        .price_per_1k_usd
+        .is_some_and(|price| !price.is_finite() || price <= 0.0)
+    {
+        errors.push("price_per_1k_usd must be finite and greater than zero".into());
+    }
+    for (model, price) in &config.model_prices {
+        let rates = [price.input_usd_per_million, price.output_usd_per_million];
+        if model.trim().is_empty()
+            || rates.iter().any(|rate| !rate.is_finite() || *rate < 0.0)
+            || rates == [0.0, 0.0]
+        {
+            errors.push(format!("model_prices.{model}: model must be non-empty and its rates must be finite and non-negative with at least one positive rate"));
+        }
+    }
+
     // Compile the DLP engine at startup so a bad pattern, an unknown detector,
     // or a missing default policy is reported here rather than per request.
     if let Err(message) = miser_dlp::DlpEngine::compile(&config.dlp) {
@@ -239,6 +255,42 @@ mod tests {
     #[test]
     fn accepts_valid_config() {
         assert_eq!(validate_config(&base_config()), Ok(()));
+    }
+
+    #[test]
+    fn shipped_models_have_usable_prices_and_reject_invalid_blended_rates() {
+        let shipped = include_str!("../../../config/miser.toml");
+        let config: GatewayConfig = toml::from_str(shipped).unwrap();
+        assert_eq!(validate_config(&config), Ok(()));
+        assert!(
+            config
+                .tiers
+                .values()
+                .all(|tier| config.model_prices.contains_key(&tier.model))
+        );
+        for bad in ["0.0", "-0.5", "nan", "inf"] {
+            let config = toml::from_str(&format!("price_per_1k_usd = {bad}\n{shipped}")).unwrap();
+            let error = validate_config(&config).unwrap_err();
+            assert!(
+                error.contains("price_per_1k_usd must be finite and greater than zero"),
+                "{error}"
+            );
+        }
+        for (input, output) in [(0.0, 0.0), (-1.0, 1.0), (1.0, f64::NAN)] {
+            let mut config = base_config();
+            config.model_prices.insert(
+                "test/trivial".into(),
+                miser_types::ModelPrice {
+                    input_usd_per_million: input,
+                    output_usd_per_million: output,
+                },
+            );
+            assert!(
+                validate_config(&config)
+                    .unwrap_err()
+                    .contains("model_prices.test/trivial")
+            );
+        }
     }
 
     #[test]

@@ -9,15 +9,28 @@ api_key = ""
 # completions. Also used as the upstream HTTP client's own timeout.
 # request_timeout_ms = 300000
 
-# Blended USD per 1k tokens, used to convert usage into a dollar figure for
-# per-key `monthly_budget_usd` enforcement and for `cost_usd` in the usage
-# report. Unset (the default) means no price is assumed: budget caps are not
-# enforced and every reported cost is 0.00. Use a conservative blended rate;
-# one price covers all five tiers. Each attempt reserves
-# estimated input plus capped output for all choices. A quality retry is a
-# separate attempt. Rejected calls are refunded, and successful calls are
-# reconciled when usage is available. Caps are per process and reset on restart.
+# Optional positive USD per 1k tokens fallback for models without a price below.
+# Capped keys cannot forward to a model with no estimate. Use a conservative rate.
 # price_per_1k_usd = 0.002
+
+# Published OpenRouter prices for the shipped pins (USD per million tokens).
+# Review when changing models or providers. These rates estimate reservations;
+# if returned, the provider's usage.cost is used for settlement and reporting.
+[model_prices."mistralai/mistral-nemo"]
+input_usd_per_million = 0.029
+output_usd_per_million = 0.030
+
+[model_prices."qwen/qwen3-30b-a3b-instruct-2507"]
+input_usd_per_million = 0.09
+output_usd_per_million = 0.30
+
+[model_prices."openai/gpt-4.1-mini"]
+input_usd_per_million = 0.40
+output_usd_per_million = 1.60
+
+[model_prices."z-ai/glm-5.3"]
+input_usd_per_million = 0.45
+output_usd_per_million = 2.00
 
 [classifier]
 # Which implementation runs classification: "rust" (default) or "blood"
