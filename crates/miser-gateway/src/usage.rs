@@ -1,7 +1,7 @@
-//! Append-only per-request usage ledger and aggregation.
+//! Append-only usage ledger and aggregation.
 //!
-//! Every chat completion (including cache hits) appends one
-//! [`UsageRecord`] line to a JSONL file. Aggregation walks the file and
+//! Every chat completion (including cache hits) and each judge call appends
+//! one [`UsageRecord`] line to a JSONL file. Aggregation walks the file and
 //! buckets by model, tier, key, client and day — the same shape as
 //! OpenRouter's per-key activity view.
 
@@ -12,7 +12,7 @@ use std::io::{self, BufRead as _, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-/// One settled gateway request, attributed to its API key and client.
+/// One settled chat completion or judge call, attributed to its API key and client.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UsageRecord {
     /// Unix timestamp (seconds).
@@ -33,6 +33,9 @@ pub struct UsageRecord {
     pub latency_ms: u64,
     /// True when served from either response cache.
     pub cached: bool,
+    /// Whether this row represents a judge call rather than a chat completion.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub judge_call: bool,
     pub status: u16,
     pub request_id: String,
 }
@@ -41,6 +44,7 @@ pub struct UsageRecord {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct UsageSummary {
     pub requests: u64,
+    pub judge_calls: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub cost_usd: f64,
@@ -48,13 +52,14 @@ pub struct UsageSummary {
     pub by_tier: BTreeMap<String, u64>,
     pub by_key: BTreeMap<String, KeyUsage>,
     pub by_client: BTreeMap<String, ClientUsage>,
-    /// Requests per UTC day (YYYY-MM-DD), oldest first.
+    /// Usage per UTC day (YYYY-MM-DD), oldest first.
     pub by_day: BTreeMap<String, DayUsage>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ModelUsage {
     pub requests: u64,
+    pub judge_calls: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub cost_usd: f64,
@@ -64,6 +69,7 @@ pub struct ModelUsage {
 pub struct KeyUsage {
     pub client: String,
     pub requests: u64,
+    pub judge_calls: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub cost_usd: f64,
@@ -72,6 +78,7 @@ pub struct KeyUsage {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ClientUsage {
     pub requests: u64,
+    pub judge_calls: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub cost_usd: f64,
@@ -80,6 +87,7 @@ pub struct ClientUsage {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct DayUsage {
     pub requests: u64,
+    pub judge_calls: u64,
     pub cost_usd: f64,
 }
 
@@ -99,7 +107,7 @@ impl UsageLedger {
         }
     }
 
-    /// Append one settled request. Never panics; failures are best-effort
+    /// Append one settled completion or judge call. Failures are best-effort
     /// analytics (the response has already been produced).
     pub fn record(&self, record: &UsageRecord) {
         let Ok(line) = serde_json::to_string(record) else {
@@ -163,7 +171,7 @@ impl UsageLedger {
         }
     }
 
-    /// Aggregate every recorded request in the window defined by the
+    /// Aggregate every usage record in the window defined by the
     /// optional filters. `since_ts` filters by time; the other two filter
     /// by attribution.
     pub fn summarize(
@@ -217,7 +225,10 @@ impl UsageLedger {
                     continue;
                 }
             }
-            summary.requests += 1;
+            let requests = u64::from(!record.judge_call);
+            let judge_calls = u64::from(record.judge_call);
+            summary.requests += requests;
+            summary.judge_calls += judge_calls;
             summary.prompt_tokens = summary.prompt_tokens.saturating_add(record.prompt_tokens);
             summary.completion_tokens = summary
                 .completion_tokens
@@ -225,18 +236,22 @@ impl UsageLedger {
             summary.cost_usd += record.cost_usd;
 
             let model = summary.by_model.entry(record.model).or_default();
-            model.requests += 1;
+            model.requests += requests;
+            model.judge_calls += judge_calls;
             model.prompt_tokens = model.prompt_tokens.saturating_add(record.prompt_tokens);
             model.completion_tokens = model
                 .completion_tokens
                 .saturating_add(record.completion_tokens);
             model.cost_usd += record.cost_usd;
 
-            *summary.by_tier.entry(record.tier).or_default() += 1;
+            if !record.judge_call {
+                *summary.by_tier.entry(record.tier).or_default() += 1;
+            }
 
             let key = summary.by_key.entry(record.key_id).or_default();
             key.client = record.client.clone();
-            key.requests += 1;
+            key.requests += requests;
+            key.judge_calls += judge_calls;
             key.prompt_tokens = key.prompt_tokens.saturating_add(record.prompt_tokens);
             key.completion_tokens = key
                 .completion_tokens
@@ -244,7 +259,8 @@ impl UsageLedger {
             key.cost_usd += record.cost_usd;
 
             let client_agg = summary.by_client.entry(record.client).or_default();
-            client_agg.requests += 1;
+            client_agg.requests += requests;
+            client_agg.judge_calls += judge_calls;
             client_agg.prompt_tokens = client_agg
                 .prompt_tokens
                 .saturating_add(record.prompt_tokens);
@@ -255,7 +271,8 @@ impl UsageLedger {
 
             let day = day_of(record.ts).unwrap_or_else(|| "unknown".into());
             let day_agg = summary.by_day.entry(day).or_default();
-            day_agg.requests += 1;
+            day_agg.requests += requests;
+            day_agg.judge_calls += judge_calls;
             day_agg.cost_usd += record.cost_usd;
         }
         // Round costs so JSON output stays readable.
@@ -344,6 +361,7 @@ mod tests {
             cost_usd: cost,
             latency_ms: 10,
             cached: false,
+            judge_call: false,
             status: 200,
             request_id: format!("r-{ts}-{key_id}-{model}"),
         }
@@ -391,6 +409,85 @@ mod tests {
 
         assert_eq!(summary.by_client["cli"].requests, 2);
         assert_eq!(summary.by_client["web"].requests, 1);
+    }
+
+    #[test]
+    fn judge_usage_adds_spend_and_tokens_but_not_completion_requests() {
+        let path = temp_path("judge");
+        fs::write(
+            &path,
+            concat!(
+                r#"{"ts":1,"key_id":"k1","client":"cli","model":"answer","tier":"standard","#,
+                r#""prompt_tokens":10,"completion_tokens":5,"cost_usd":0.0000016,"#,
+                r#""latency_ms":1,"cached":false,"status":200,"request_id":"first"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let ledger = UsageLedger::new(path.clone());
+        let mut cached = record(2, "k1", "cli", "answer", "auto", 0.0);
+        cached.cached = true;
+        cached.prompt_tokens = 0;
+        cached.completion_tokens = 0;
+        ledger.record(&cached);
+
+        let mut judge = record(3, "k1", "cli", "judge", "auto", 0.0000026);
+        judge.judge_call = true;
+        judge.tier = "judge".into();
+        judge.prompt_tokens = 7;
+        judge.completion_tokens = 2;
+        judge.request_id = "first".into();
+        ledger.record(&judge);
+        let other_judge = UsageRecord {
+            ts: 86_400,
+            key_id: "k2".into(),
+            client: "web".into(),
+            request_id: "other".into(),
+            ..judge
+        };
+        ledger.record(&other_judge);
+
+        let all = ledger.summarize(None, None, None);
+        let filtered = ledger.summarize(None, Some("k1"), None);
+        let later = ledger.summarize(Some(86_400), None, Some("web"));
+        fs::remove_file(path).unwrap();
+
+        assert_eq!((all.requests, all.judge_calls), (2, 2));
+        assert_eq!((all.prompt_tokens, all.completion_tokens), (24, 9));
+        assert_eq!(all.cost_usd, 0.000007);
+        assert_eq!(all.by_model["judge"].judge_calls, 2);
+        assert_eq!(all.by_key["k2"].judge_calls, 1);
+        assert_eq!(all.by_client["web"].judge_calls, 1);
+        assert_eq!(all.by_day["1970-01-02"].judge_calls, 1);
+        assert_eq!((later.requests, later.judge_calls), (0, 1));
+        assert_eq!((later.prompt_tokens, later.completion_tokens), (7, 2));
+        assert_eq!(later.cost_usd, 0.000003);
+        assert!(later.by_tier.is_empty());
+
+        assert_eq!((filtered.requests, filtered.judge_calls), (2, 1));
+        assert_eq!(
+            (filtered.prompt_tokens, filtered.completion_tokens),
+            (17, 7)
+        );
+        assert_eq!(filtered.cost_usd, 0.000004);
+        assert_eq!(filtered.by_tier, BTreeMap::from([("standard".into(), 2)]));
+        let answer = &filtered.by_model["answer"];
+        assert_eq!((answer.requests, answer.judge_calls), (2, 0));
+        let judge = &filtered.by_model["judge"];
+        assert_eq!((judge.requests, judge.judge_calls), (0, 1));
+        assert_eq!((judge.prompt_tokens, judge.completion_tokens), (7, 2));
+        assert_eq!(judge.cost_usd, 0.000003);
+        let key = &filtered.by_key["k1"];
+        assert_eq!((key.requests, key.judge_calls), (2, 1));
+        assert_eq!((key.prompt_tokens, key.completion_tokens), (17, 7));
+        assert_eq!(key.cost_usd, 0.000004);
+        let client = &filtered.by_client["cli"];
+        assert_eq!((client.requests, client.judge_calls), (2, 1));
+        assert_eq!((client.prompt_tokens, client.completion_tokens), (17, 7));
+        assert_eq!(client.cost_usd, 0.000004);
+        let day = &filtered.by_day["1970-01-01"];
+        assert_eq!((day.requests, day.judge_calls), (2, 1));
+        assert_eq!(day.cost_usd, 0.000004);
     }
 
     #[test]

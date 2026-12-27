@@ -1,28 +1,15 @@
-//! Jev quality judge over produced responses.
-//!
-//! One typed `score` question against the same Jev endpoint the classifier
-//! uses, asked about the response instead of the prompt. Returns the
-//! probability-weighted level index normalized to 0..=1 so the
-//! `minimum_score` threshold compares like with like.
+//! Prepared Jev quality and semantic cache questions, with a shared transport.
 
-use miser_types::ClassifierEndpointConfig;
-use serde_json::json;
+use std::{borrow::Cow, fmt, time::Duration};
 
-pub struct QualityJudge {
-    http: reqwest::Client,
-    endpoint: ClassifierEndpointConfig,
-    api_key: String,
-}
+use bytes::{Bytes, BytesMut};
+use miser_types::{ChatCompletionRequest, ClassifierEndpointConfig, MessageContent};
+use reqwest::{StatusCode, header::CONTENT_TYPE};
+use serde::Serialize;
+use serde_json::Value;
 
-impl Clone for QualityJudge {
-    fn clone(&self) -> Self {
-        Self {
-            http: self.http.clone(),
-            endpoint: self.endpoint.clone(),
-            api_key: self.api_key.clone(),
-        }
-    }
-}
+const MAX_INPUT_CHARS: usize = 3000;
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
 const CRITERIA: [&str; 5] = [
     "Completely wrong, irrelevant, or empty - fails to address the prompt at all",
@@ -34,176 +21,359 @@ const CRITERIA: [&str; 5] = [
 
 const SCORE_INSTRUCTIONS: &str = "Score this AI response for correctness (factually accurate, no hallucinations), completeness (covers all required concepts and addresses the full prompt), and relevance (directly answers what was asked, no tangents). Weight correctness highest, then completeness, then relevance.";
 
+const EQUIVALENCE_INSTRUCTIONS: &str = "Decide whether both requests ask for the same thing such that one shared response answers both. Requests that differ only in trivial wording, whitespace, or phrasing of the identical task are equivalent. Requests that change the subject, add constraints, request a different artifact, or ask about a different entity are different.";
+
+#[derive(Clone)]
+pub struct QualityJudge {
+    http: Result<reqwest::Client, Failure>,
+    url: String,
+    model: String,
+    api_key: String,
+}
+
+pub(super) struct Query<T> {
+    body: Vec<u8>,
+    parse: fn(&Value) -> Option<T>,
+}
+
+impl<T> Query<T> {
+    pub(super) fn input_tokens_estimate(&self) -> u64 {
+        // Deliberately cautious: count each byte of the outgoing JSON as a token.
+        self.body.len() as u64
+    }
+}
+
+pub(super) struct Reply<T> {
+    pub(super) result: Result<T, Failure>,
+    pub(super) http_status: Option<StatusCode>,
+    pub(super) body: Option<Value>,
+}
+
+impl<T> Reply<T> {
+    fn failed(failure: Failure, http_status: Option<StatusCode>) -> Self {
+        Self {
+            result: Err(failure),
+            http_status,
+            body: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Failure {
+    Timeout,
+    Transport,
+    HttpError,
+    InvalidResponse,
+    ResponseLimit,
+}
+
+impl Failure {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Transport => "transport",
+            Self::HttpError => "http_error",
+            Self::InvalidResponse => "invalid_response",
+            Self::ResponseLimit => "response_limit",
+        }
+    }
+
+    fn from_request_error(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self::Timeout
+        } else {
+            Self::Transport
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Request<'a> {
+    model: &'a str,
+    state: State<'a>,
+    questions: Questions,
+}
+
+#[derive(Serialize)]
+struct State<'a> {
+    request: fmt::Arguments<'a>,
+    tools: [(); 0],
+    tool_history: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Questions {
+    Quality {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        instructions: &'static str,
+        criteria: &'static [&'static str],
+    },
+    Equivalence {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        instructions: &'static str,
+        criteria: EquivalenceCriteria,
+    },
+}
+
+#[derive(Serialize)]
+struct EquivalenceCriteria {
+    equivalent: &'static str,
+    different: &'static str,
+}
+
 impl QualityJudge {
     pub fn new(endpoint: &ClassifierEndpointConfig, api_key: String) -> Self {
         let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_millis(endpoint.timeout_ms))
+            .timeout(Duration::from_millis(endpoint.timeout_ms))
+            // Do not replay judge inputs to an endpoint other than the one configured.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_default();
+            .map_err(Failure::from_request_error);
+        let base_url = endpoint.base_url.trim_end_matches('/');
+        let url = match endpoint.path.as_deref() {
+            Some("") | None => format!("{base_url}/evaluate"),
+            Some(path) if path.starts_with("http://") || path.starts_with("https://") => {
+                path.to_owned()
+            }
+            Some(path) if path.starts_with('/') => format!("{base_url}{path}"),
+            Some(path) => format!("{base_url}/{path}"),
+        };
         Self {
             http,
-            endpoint: endpoint.clone(),
+            url,
+            model: endpoint.model.clone(),
             api_key,
         }
     }
 
-    fn url(&self) -> String {
-        let path = match self.endpoint.path.as_deref() {
-            Some("") | None => "/evaluate",
-            Some(p) if p.starts_with("http://") || p.starts_with("https://") => {
-                return p.to_string();
-            }
-            Some(p) if p.starts_with('/') => p,
-            Some(p) => &format!("/{p}"),
-        };
-        format!("{}{}", self.endpoint.base_url.trim_end_matches('/'), path)
+    pub(super) fn model(&self) -> &str {
+        &self.model
     }
 
-    /// Score one response. `None` on transport or parse failure — callers
-    /// treat it as "judge unavailable" and fall back to deterministic checks.
-    pub async fn score(&self, prompt: &str, response_text: &str) -> Option<f32> {
-        let truncated: String = response_text.chars().take(3000).collect();
-        let body = json!({
-            "model": self.endpoint.model,
-            "state": {
-                "request": format!("Task: {prompt}\n\nResponse (truncated to 3000 chars): {truncated}"),
-                "tools": [],
-                "tool_history": false
-            },
-            "questions": {
-                "quality": {
-                    "type": "score",
-                    "instructions": SCORE_INSTRUCTIONS,
-                    "criteria": CRITERIA,
-                }
-            }
-        });
-        let url = self.url();
-        let payload: serde_json::Value = self
-            .http
-            .post(&url)
-            .json(&body)
-            .bearer_auth(&self.api_key)
-            .send()
-            .await
-            .ok()?
-            .error_for_status()
-            .ok()?
-            .json()
-            .await
-            .ok()?;
-        let answer = &payload["answers"]["quality"];
-        // Two different contracts land in this payload and they must be
-        // normalized differently.
-        //
-        // - TypeSafe direct returns an explicit `score` whose scale is not
-        //   guaranteed, so it needs the `> 1.0` guess.
-        // - The Gateway contract carries only `probabilities`, keyed by 0-4
-        //   level index. A weighted mean of level indices is therefore
-        //   ALWAYS on the 0-4 scale and must ALWAYS be divided by 4.
-        //
-        // Guessing the scale with `raw > 1.0` is undecidable for the second
-        // contract, and it fails in the worst possible direction: 0.0..=1.0
-        // is exactly the range that means "bad response". A level-1 verdict
-        // ("major errors, missing most required concepts, or significant
-        // tangents") scored a perfect 1.0 and therefore never failed
-        // `minimum_score`, so the quality gate silently stopped escalating
-        // precisely the responses it exists to catch.
-        let score = if let Some(explicit) = answer["score"].as_f64() {
-            if !(0.0..=4.0).contains(&explicit) {
-                return None;
-            }
-            if explicit > 1.0 {
-                explicit / 4.0
-            } else {
-                explicit
-            }
-        } else {
-            let probs = answer["probabilities"].as_object()?;
-            let mut total = 0.0;
-            let mut weighted = 0.0;
-            for (level, probability) in probs {
-                let level = match level.as_bytes() {
-                    [digit @ b'0'..=b'4'] => f64::from(*digit - b'0'),
-                    _ => return None,
-                };
-                let probability = probability.as_f64()?;
-                if !(0.0..=1.0).contains(&probability) {
-                    return None;
-                }
-                weighted += level * probability;
-                total += probability;
-            }
-            if total == 0.0 {
-                return None;
-            }
-            weighted / total / 4.0
-        };
-        Some(score as f32)
+    pub(super) fn has_key(&self) -> bool {
+        !self.api_key.is_empty()
     }
 
-    /// Jev equivalence validation for the semantic cache: asks whether the
-    /// same response would satisfy both requests. `None` on transport or
-    /// parse failure — callers treat it as "no hit".
-    pub async fn equivalent(&self, prompt: &str, cached_prompt: &str) -> Option<bool> {
-        // A partial comparison cannot establish equivalence: a constraint
-        // omitted from either tail may be the only material difference.
-        if prompt.chars().nth(3000).is_some() || cached_prompt.chars().nth(3000).is_some() {
+    pub(super) fn score_query(&self, prompt: &str, response: &str) -> Option<Query<f32>> {
+        if overflow_index(prompt).is_some() {
             return None;
         }
-        let body = json!({
-            "model": self.endpoint.model,
-            "state": {
-                "request": format!(
-                    "Cached request: {cached_prompt}\n\nNew request: {prompt}\n\nWould the exact same response fully and correctly satisfy the new request, or does the new request ask for something materially different?"
-                ),
-                "tools": [],
-                "tool_history": false
+        let response = &response[..overflow_index(response).unwrap_or(response.len())];
+        Some(self.prepare(
+            format_args!(
+                "Task: {prompt}\n\nResponse (truncated to {MAX_INPUT_CHARS} chars): {response}"
+            ),
+            Questions::Quality {
+                kind: "score",
+                instructions: SCORE_INSTRUCTIONS,
+                criteria: &CRITERIA,
             },
-            "questions": {
-                "equivalence": {
-                    "type": "choice",
-                    "instructions": "Decide whether both requests ask for the same thing such that one shared response answers both. Requests that differ only in trivial wording, whitespace, or phrasing of the identical task are equivalent. Requests that change the subject, add constraints, request a different artifact, or ask about a different entity are different.",
-                    "criteria": {
-                        "equivalent": "Both requests ask for the same task or question; one response correctly answers both",
-                        "different": "The requests differ in subject, requested artifact, constraints, entities, or any material aspect that changes the correct response"
-                    }
-                }
-            }
-        });
-        let url = self.url();
-        let payload: serde_json::Value = self
-            .http
-            .post(&url)
-            .json(&body)
+            parse_score,
+        ))
+    }
+
+    pub(super) fn equivalence_query(&self, prompt: &str, cached: &str) -> Option<Query<bool>> {
+        // A constraint omitted from either tail can invalidate a cache hit.
+        if overflow_index(prompt).is_some() || overflow_index(cached).is_some() {
+            return None;
+        }
+        Some(self.prepare(
+            format_args!(
+                "Cached request: {cached}\n\nNew request: {prompt}\n\nWould the exact same response fully and correctly satisfy the new request, or does the new request ask for something materially different?"
+            ),
+            Questions::Equivalence {
+                kind: "choice",
+                instructions: EQUIVALENCE_INSTRUCTIONS,
+                criteria: EquivalenceCriteria {
+                    equivalent: "Both requests ask for the same task or question; one response correctly answers both",
+                    different: "The requests differ in subject, requested artifact, constraints, entities, or any material aspect that changes the correct response",
+                },
+            },
+            parse_equivalence,
+        ))
+    }
+
+    fn prepare<T>(
+        &self,
+        request: fmt::Arguments<'_>,
+        questions: Questions,
+        parse: fn(&Value) -> Option<T>,
+    ) -> Query<T> {
+        let body = serde_json::to_vec(&Request {
+            model: self.model(),
+            state: State {
+                request,
+                tools: [],
+                tool_history: false,
+            },
+            questions,
+        })
+        .expect("judge request is serializable as JSON");
+        Query { body, parse }
+    }
+
+    pub(super) async fn send<T>(&self, query: Query<T>) -> Reply<T> {
+        let http = match &self.http {
+            Ok(http) => http,
+            Err(failure) => return Reply::failed(*failure, None),
+        };
+        let response = match http
+            .post(&self.url)
+            .header(CONTENT_TYPE, "application/json")
             .bearer_auth(&self.api_key)
+            .body(query.body)
             .send()
             .await
-            .ok()?
-            .error_for_status()
-            .ok()?
-            .json()
+        {
+            Ok(response) => response,
+            Err(error) => return Reply::failed(Failure::from_request_error(error), None),
+        };
+        let status = response.status();
+        if !status.is_success() {
+            return Reply::failed(Failure::HttpError, Some(status));
+        }
+        let bytes = match read_body(response).await {
+            Ok(bytes) => bytes,
+            Err(failure) => return Reply::failed(failure, Some(status)),
+        };
+        let Ok(body) = serde_json::from_slice(&bytes) else {
+            return Reply::failed(Failure::InvalidResponse, Some(status));
+        };
+        Reply {
+            result: (query.parse)(&body).ok_or(Failure::InvalidResponse),
+            http_status: Some(status),
+            body: Some(body),
+        }
+    }
+}
+
+fn overflow_index(text: &str) -> Option<usize> {
+    if text.len() <= MAX_INPUT_CHARS {
+        return None;
+    }
+    text.char_indices()
+        .nth(MAX_INPUT_CHARS)
+        .map(|(index, _)| index)
+}
+
+async fn read_body(mut response: reqwest::Response) -> Result<Bytes, Failure> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
+    {
+        return Err(Failure::ResponseLimit);
+    }
+    let first = response
+        .chunk()
+        .await
+        .map_err(Failure::from_request_error)?
+        .ok_or(Failure::InvalidResponse)?;
+    if first.len() > MAX_RESPONSE_BYTES {
+        return Err(Failure::ResponseLimit);
+    }
+    let Some(mut chunk) = response
+        .chunk()
+        .await
+        .map_err(Failure::from_request_error)?
+    else {
+        return Ok(first);
+    };
+    let mut bytes = BytesMut::from(first);
+    loop {
+        if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
+            return Err(Failure::ResponseLimit);
+        }
+        bytes.extend_from_slice(&chunk);
+        match response
+            .chunk()
             .await
-            .ok()?;
-        Some(payload["answers"]["equivalence"]["choice"].as_str()? == "equivalent")
+            .map_err(Failure::from_request_error)?
+        {
+            Some(next) => chunk = next,
+            None => return Ok(bytes.freeze()),
+        }
+    }
+}
+
+fn parse_score(body: &Value) -> Option<f32> {
+    let answer = &body["answers"]["quality"];
+    // Direct TypeSafe scores can already be normalized. Gateway probabilities
+    // are keyed by level indices on the 0..=4 scale, even when the mean is <= 1.
+    if let Some(explicit) = answer["score"].as_f64() {
+        if !(0.0..=4.0).contains(&explicit) {
+            return None;
+        }
+        let normalized = if explicit > 1.0 {
+            explicit / 4.0
+        } else {
+            explicit
+        };
+        return Some(normalized as f32);
+    }
+
+    let mut total = 0.0;
+    let mut weighted = 0.0;
+    for (level, probability) in answer["probabilities"].as_object()? {
+        let level = match level.as_bytes() {
+            [digit @ b'0'..=b'4'] => f64::from(*digit - b'0'),
+            _ => return None,
+        };
+        let probability = probability.as_f64()?;
+        if !(0.0..=1.0).contains(&probability) {
+            return None;
+        }
+        weighted += level * probability;
+        total += probability;
+    }
+    if total == 0.0 {
+        return None;
+    }
+    Some((weighted / total / 4.0) as f32)
+}
+
+fn parse_equivalence(body: &Value) -> Option<bool> {
+    match body["answers"]["equivalence"]["choice"].as_str()? {
+        "equivalent" => Some(true),
+        "different" => Some(false),
+        _ => None,
     }
 }
 
 /// Last user message text, for the judge's task description.
-pub fn last_user_text(request: &miser_types::ChatCompletionRequest) -> String {
-    request
+pub fn last_user_text(request: &ChatCompletionRequest) -> Cow<'_, str> {
+    match request
         .messages
         .iter()
-        .rev()
-        .find(|m| m.role == "user")
-        .map(|m| m.content.to_text())
-        .unwrap_or_default()
+        .rfind(|m| m.role == "user")
+        .map(|m| &m.content)
+    {
+        Some(MessageContent::Text(text)) => Cow::Borrowed(text),
+        Some(content @ MessageContent::Parts(_)) => Cow::Owned(content.to_text()),
+        _ => Cow::Borrowed(""),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use miser_types::ChatCompletionRequest;
+    use serde_json::json;
+
+    fn judge() -> QualityJudge {
+        let endpoint = ClassifierEndpointConfig {
+            enabled: true,
+            model: "jev-latest".into(),
+            base_url: "http://127.0.0.1".into(),
+            api_key: None,
+            path: None,
+            timeout_ms: 2000,
+            extra: Default::default(),
+        };
+        QualityJudge::new(&endpoint, "test-key".into())
+    }
 
     #[test]
     fn last_user_text_prefers_the_final_user_message() {
@@ -218,185 +388,83 @@ mod tests {
         .unwrap();
         assert_eq!(last_user_text(&request), "second");
     }
-}
 
-#[cfg(test)]
-mod equivalence_tests {
-    use super::*;
-    use miser_types::ClassifierEndpointConfig;
-
-    fn judge_for(base_url: &str) -> QualityJudge {
-        let endpoint = ClassifierEndpointConfig {
-            enabled: true,
-            model: "jev-latest".into(),
-            base_url: base_url.to_string(),
-            api_key: Some("test-key".into()),
-            path: Some("/evaluate".into()),
-            timeout_ms: 2000,
-            extra: Default::default(),
-        };
-        QualityJudge::new(&endpoint, "test-key".into())
-    }
-
-    /// One-connection mock Jev server answering with the given equivalence
-    /// choice; returns the base URL.
-    async fn spawn_mock(choice: &'static str) -> String {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 8192];
-            let mut data = Vec::new();
-            loop {
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    break;
-                }
-                data.extend_from_slice(&buf[..n]);
-                if data.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let payload = format!(
-                r#"{{"answers": {{"equivalence": {{"choice": "{}"}}}}}}"#,
-                choice
-            );
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                payload.len(),
-                payload
-            );
-            let _ = sock.write_all(response.as_bytes()).await;
-        });
-        format!("http://{}", addr)
-    }
-
-    #[tokio::test]
-    async fn equivalent_choice_maps_to_true() {
-        let base = spawn_mock("equivalent").await;
-        assert_eq!(judge_for(&base).equivalent("a", "b").await, Some(true));
-    }
-
-    #[tokio::test]
-    async fn different_choice_maps_to_false() {
-        let base = spawn_mock("different").await;
-        assert_eq!(judge_for(&base).equivalent("a", "b").await, Some(false));
-    }
-
-    #[tokio::test]
-    async fn transport_failure_is_none_not_error() {
-        // Port 1 refuses connections; the judge must degrade to None so the
-        // caller treats it as "no semantic hit" rather than an error.
+    #[test]
+    fn score_query_keeps_the_full_prompt_and_truncates_on_a_char_boundary() {
+        let judge = judge();
+        let prompt = "é".repeat(MAX_INPUT_CHARS);
+        let full_response = format!("{prompt}尾");
+        let query = judge.score_query(&prompt, &full_response).unwrap();
+        let body: Value = serde_json::from_slice(&query.body).unwrap();
         assert_eq!(
-            judge_for("http://127.0.0.1:1").equivalent("a", "b").await,
-            None
+            body["state"]["request"],
+            format!("Task: {prompt}\n\nResponse (truncated to {MAX_INPUT_CHARS} chars): {prompt}")
         );
-    }
-}
-
-#[cfg(test)]
-mod score_scale_tests {
-    use super::*;
-    use miser_types::ClassifierEndpointConfig;
-
-    fn judge_for(base_url: &str) -> QualityJudge {
-        let endpoint = ClassifierEndpointConfig {
-            enabled: true,
-            model: "jev-latest".into(),
-            base_url: base_url.to_owned(),
-            api_key: Some("test-key".into()),
-            path: Some("/evaluate".into()),
-            timeout_ms: 2000,
-            extra: Default::default(),
-        };
-        QualityJudge::new(&endpoint, "test-key".into())
+        assert_eq!(body["questions"]["quality"]["type"], "score");
+        assert_eq!(query.input_tokens_estimate(), query.body.len() as u64);
+        assert!(judge.score_query(&full_response, "response").is_none());
     }
 
-    /// Mock Jev returning a `score`-question answer with only `probabilities`
-    /// (the Gateway contract), keyed by 0-4 level index.
-    async fn spawn_score_mock(body: &'static str) -> String {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 8192];
-            let mut data = Vec::new();
-            loop {
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    break;
-                }
-                data.extend_from_slice(&buf[..n]);
-                if data.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = sock.write_all(response.as_bytes()).await;
-        });
-        format!("http://{}", addr)
+    #[test]
+    fn equivalence_query_never_compares_partial_prompts() {
+        let judge = judge();
+        let prompt = "é".repeat(MAX_INPUT_CHARS);
+        let over_limit = format!("{prompt}尾");
+        assert!(judge.equivalence_query(&over_limit, &prompt).is_none());
+        assert!(judge.equivalence_query(&prompt, &over_limit).is_none());
+        let query = judge.equivalence_query(&prompt, "cached").unwrap();
+        let body: Value = serde_json::from_slice(&query.body).unwrap();
+        assert!(
+            body["state"]["request"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!(
+                    "Cached request: cached\n\nNew request: {prompt}\n\n"
+                ))
+        );
+        assert_eq!(body["questions"]["equivalence"]["type"], "choice");
     }
 
-    /// `probabilities` are keyed by 0-4 level index, so the weighted mean is
-    /// ALWAYS on the 0-4 scale and must always be divided by 4. Guessing the
-    /// scale with `if raw > 1.0` silently leaves every raw score in 0..=1.0
-    /// un-normalized, which is exactly the range that means "bad response".
-    #[tokio::test]
-    async fn level_one_probabilities_normalize_to_the_bottom_of_the_scale() {
-        let base = spawn_score_mock(r#"{"answers":{"quality":{"probabilities":{"1":1.0}}}}"#).await;
-        // Level 1 == "Major errors, missing most required concepts" => 1/4.
-        assert_eq!(judge_for(&base).score("p", "r").await, Some(0.25));
-    }
-
-    #[tokio::test]
-    async fn level_one_dominant_mixture_normalizes_to_the_bottom_of_the_scale() {
-        let base =
-            spawn_score_mock(r#"{"answers":{"quality":{"probabilities":{"1":0.8,"0":0.2}}}}"#)
-                .await;
-        // 0.8*1 + 0.2*0 = 0.8 on the 0-4 scale => 0.2 normalized.
-        assert_eq!(judge_for(&base).score("p", "r").await, Some(0.2));
-    }
-
-    #[tokio::test]
-    async fn invalid_levels_do_not_turn_into_a_quality_verdict() {
-        let base =
-            spawn_score_mock(r#"{"answers":{"quality":{"probabilities":{"4":0.5,"NaN":0.5}}}}"#)
-                .await;
-        assert_eq!(judge_for(&base).score("p", "r").await, None);
-    }
-
-    /// The levels that already exceed 1.0 were normalized correctly; guard
-    /// against a regression in the other direction.
-    #[tokio::test]
-    async fn higher_levels_still_normalize_by_four() {
-        for (body, expected) in [
-            (
-                r#"{"answers":{"quality":{"probabilities":{"4":1.0}}}}"#,
-                1.0,
-            ),
-            (
-                r#"{"answers":{"quality":{"probabilities":{"3":1.0}}}}"#,
-                0.75,
-            ),
-            (
-                r#"{"answers":{"quality":{"probabilities":{"2":1.0}}}}"#,
-                0.5,
-            ),
-            (
-                r#"{"answers":{"quality":{"probabilities":{"0":1.0}}}}"#,
-                0.0,
-            ),
+    #[test]
+    fn equivalence_requires_an_explicit_choice() {
+        for (choice, expected) in [
+            (json!("equivalent"), Some(true)),
+            (json!("different"), Some(false)),
+            (json!("undecided"), None),
+            (json!(null), None),
         ] {
-            let base = spawn_score_mock(body).await;
-            assert_eq!(judge_for(&base).score("p", "r").await, Some(expected));
+            let body = json!({"answers": {"equivalence": {"choice": choice}}});
+            assert_eq!(parse_equivalence(&body), expected);
+        }
+    }
+
+    #[test]
+    fn scores_normalize_according_to_each_wire_contract() {
+        for (answer, expected) in [
+            (json!({"score": 1.0}), 1.0),
+            (json!({"score": 3.0}), 0.75),
+            (json!({"probabilities": {"0": 1.0}}), 0.0),
+            (json!({"probabilities": {"1": 1.0}}), 0.25),
+            (json!({"probabilities": {"0": 0.2, "1": 0.8}}), 0.2),
+            (json!({"probabilities": {"2": 1.0}}), 0.5),
+            (json!({"probabilities": {"3": 1.0}}), 0.75),
+            (json!({"probabilities": {"4": 1.0}}), 1.0),
+        ] {
+            let body = json!({"answers": {"quality": answer}});
+            assert_eq!(parse_score(&body), Some(expected));
+        }
+    }
+
+    #[test]
+    fn invalid_scores_do_not_turn_into_a_quality_verdict() {
+        for answer in [
+            json!({"score": 4.1}),
+            json!({"probabilities": {"4": 0.5, "NaN": 0.5}}),
+            json!({"probabilities": {"2": 1.1}}),
+            json!({"probabilities": {"1": 0.0}}),
+        ] {
+            let body = json!({"answers": {"quality": answer}});
+            assert_eq!(parse_score(&body), None);
         }
     }
 }

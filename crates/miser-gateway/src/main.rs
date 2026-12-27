@@ -7,6 +7,7 @@ mod dlp_approval;
 mod dlp_nlp;
 mod dlp_pdf;
 mod judge;
+mod judge_runtime;
 mod metrics;
 #[cfg(test)]
 mod properties;
@@ -263,11 +264,16 @@ async fn main() -> anyhow::Result<()> {
             let api_key = judge
                 .api_key
                 .clone()
-                .filter(|key| !key.is_empty())
+                .filter(|key| !key.trim().is_empty())
                 .or_else(|| classifier_config.jev.api_key.clone())
                 .unwrap_or_default();
             judge::QualityJudge::new(judge, api_key)
         });
+    if quality_judge.as_ref().is_some_and(|judge| !judge.has_key()) {
+        tracing::warn!(
+            "quality judge configured without a credential; remote judging is unavailable"
+        );
+    }
     let state = AppState {
         config_path: Some(config_path),
         classifier: create_classifier(classifier_config)?,
@@ -648,20 +654,24 @@ impl AppState {
         classification: &miser_types::ClassificationResult,
         payload: &[u8],
         allow_remote_judge: bool,
+        judge: &mut judge_runtime::RequestJudge<'_>,
     ) -> QualityScore {
         let body = serde_json::from_slice::<Value>(payload).unwrap_or(Value::Null);
         let message = &body["choices"][0]["message"];
         let content = message["content"].as_str().unwrap_or_default();
         // Tool-only or empty turns have no prose for the judge to score.
         if allow_remote_judge && !content.trim().is_empty() {
-            if let Some(judge) = &self.quality_judge {
-                if let Some(score) = judge.score(&judge::last_user_text(request), content).await {
-                    return QualityScore {
-                        score,
-                        passed: score >= self.config.quality.minimum_score,
-                        reason: "jev-judge",
-                    };
-                }
+            if let Some(score) = judge
+                .evaluate("quality", |judge| {
+                    judge.score_query(&judge::last_user_text(request), content)
+                })
+                .await
+            {
+                return QualityScore {
+                    score,
+                    passed: score >= self.config.quality.minimum_score,
+                    reason: "jev-judge",
+                };
             }
         }
         deterministic_quality(request, &body, classification, &self.config.quality)
@@ -1361,6 +1371,12 @@ async fn completions(
             let embedding = semantic_cache::embed_prompt(prompt);
             (prompt, partition, embedding)
         });
+    let mut judge = judge_runtime::RequestJudge::new(
+        &state,
+        authenticated_key.as_ref().expect("completion identity"),
+        &requested_model,
+        &request_id,
+    );
     if let Some((prompt, partition, embedding)) = &semantic_request {
         if let Some(hit) = state
             .semantic_cache
@@ -1369,19 +1385,20 @@ async fn completions(
                 cached_tier_permitted(authenticated_key.as_ref(), &hit.tier, session_floor)
             })
         {
-            let validated = match state
-                .quality_judge
-                .as_ref()
-                .filter(|_| destination == DlpDestination::External)
-            {
-                Some(judge) => judge.equivalent(prompt, &hit.prompt_text).await == Some(true),
-                None => {
+            let validated =
+                if destination == DlpDestination::External && state.quality_judge.is_some() {
+                    judge
+                        .evaluate("equivalence", |judge| {
+                            judge.equivalence_query(prompt, &hit.prompt_text)
+                        })
+                        .await
+                        == Some(true)
+                } else {
                     hit.similarity >= state.config.cache.similarity_threshold
                         && prompt
                             .split_whitespace()
                             .eq(hit.prompt_text.split_whitespace())
-                }
-            };
+                };
             if validated {
                 state.metrics.semantic_hits_total.inc();
                 let semantic_ctx = DlpEventContext::output(
@@ -1422,6 +1439,9 @@ async fn completions(
                 }
                 if dlp_enabled {
                     response = response.header("x-miser-dlp", dlp_verdict.as_str());
+                }
+                if let Some(outcome) = judge.header() {
+                    response = response.header("x-miser-judge", outcome);
                 }
                 return response
                     .header(
@@ -1626,7 +1646,13 @@ async fn completions(
             // Internal completion text must not be forwarded to a remote judge.
             let allow_remote_judge = destination == DlpDestination::External;
             let check = state
-                .score_completion(&request, &classification, &payload, allow_remote_judge)
+                .score_completion(
+                    &request,
+                    &classification,
+                    &payload,
+                    allow_remote_judge,
+                    &mut judge,
+                )
                 .await;
             if !check.passed && state.config.quality.escalate_on_failure {
                 if let Some(escalated_tier) = state.policy.escalated_tier(&request, &classification)
@@ -1690,6 +1716,7 @@ async fn completions(
                                                         &classification,
                                                         &scan.payload,
                                                         allow_remote_judge,
+                                                        &mut judge,
                                                     )
                                                     .await
                                                     .score
@@ -1814,6 +1841,9 @@ async fn completions(
         }
         if dlp_enabled {
             response = response.header("x-miser-dlp", dlp_verdict.as_str());
+        }
+        if let Some(outcome) = judge.header() {
+            response = response.header("x-miser-judge", outcome);
         }
         return classification_headers(response, &classification, classified_tier, tier_floor)
             .header(
@@ -2253,6 +2283,7 @@ fn record_usage(
         cached,
         status,
         request_id: request_id.to_string(),
+        judge_call: false,
     });
 }
 
@@ -4621,6 +4652,236 @@ mod integration_tests {
             upstream.requests().await.len(),
             1,
             "the rewrite must not have reached the upstream"
+        );
+    }
+
+    fn attach_mock_judge(state: &mut AppState, remote: &MockUpstream, credential: &str) {
+        let config = miser_types::ClassifierEndpointConfig {
+            enabled: true,
+            model: "test/judge".into(),
+            base_url: remote.base_url.clone(),
+            api_key: None,
+            path: Some("/chat/completions".into()),
+            timeout_ms: 1000,
+            extra: Default::default(),
+        };
+        state.quality_judge = Some(judge::QualityJudge::new(&config, credential.into()));
+        state.config.model_prices.insert(
+            config.model,
+            miser_types::ModelPrice {
+                input_usd_per_million: 0.1,
+                output_usd_per_million: 0.0,
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn judge_outage_is_reported_and_an_oversized_prompt_stays_local() {
+        let upstream =
+            spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
+        let remote = spawn_mock_upstream(
+            Duration::ZERO,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "application/json",
+            None,
+        )
+        .await;
+        for credential in ["fixture-judge-key", ""] {
+            let mut state =
+                test_state_with(TEST_COMPLETION_ADMIN, upstream.base_url.clone(), |config| {
+                    config.cache.enabled = false;
+                    config.quality.enabled = true;
+                    config.quality.escalate_on_failure = false;
+                });
+            attach_mock_judge(&mut state, &remote, credential);
+            let app = build_router(state);
+            let prompts = if credential.is_empty() {
+                vec!["hello".to_owned()]
+            } else {
+                vec!["hello".to_owned(), "é".repeat(3001)]
+            };
+            for prompt in prompts {
+                let (status, headers, _) = send_raw(
+                    app.clone(),
+                    "POST",
+                    "/v1/chat/completions",
+                    Some(TEST_COMPLETION_ADMIN),
+                    Some(user_prompt(&prompt)),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(response_header(&headers, "x-miser-judge"), Some("degraded"));
+            }
+            let (status, _, counters) =
+                send_text(app.clone(), "GET", "/metrics", TEST_COMPLETION_ADMIN).await;
+            assert_eq!(status, StatusCode::OK);
+            let (expected_calls, skips) = if credential.is_empty() {
+                (0, "missing_key")
+            } else {
+                (1, "input_limit")
+            };
+            assert!(
+                counters.contains(&format!(
+                    "miser_judge_skips_total{{kind=\"quality\",outcome=\"{skips}\"}} 1"
+                )),
+                "{counters}"
+            );
+            if expected_calls == 1 {
+                assert!(
+                    counters.contains(
+                        "miser_judge_calls_total{kind=\"quality\",outcome=\"http_error\"} 1"
+                    ),
+                    "{counters}"
+                );
+            }
+            let (status, summary) = send(
+                app,
+                "GET",
+                "/admin/usage/summary",
+                Some(TEST_COMPLETION_ADMIN),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(summary["judge_calls"], expected_calls);
+        }
+        let calls = remote.requests().await;
+        assert_eq!(calls.len(), 1);
+        assert!(
+            calls[0]["state"]["request"]
+                .as_str()
+                .unwrap()
+                .starts_with("Task: hello")
+        );
+    }
+
+    #[tokio::test]
+    async fn semantic_judge_charges_its_key_even_on_a_cache_hit_and_respects_the_remaining_budget()
+    {
+        let upstream =
+            spawn_mock_upstream(Duration::ZERO, StatusCode::OK, "application/json", None).await;
+        let result = json!({"answers":{"equivalence":{"choice":"equivalent"}}, "usage":{"input_tokens":30,"output_tokens":2,"cost":0.00095}});
+        let remote = spawn_mock_upstream(
+            Duration::ZERO,
+            StatusCode::OK,
+            "application/json",
+            Some(result.to_string()),
+        )
+        .await;
+        let mut state =
+            test_state_with(TEST_COMPLETION_ADMIN, upstream.base_url.clone(), |config| {
+                config.cache.enabled = true;
+                config.cache.semantic_enabled = true;
+                config.quality.enabled = false;
+                config.price_per_1k_usd = Some(0.001);
+            });
+        attach_mock_judge(&mut state, &remote, "fixture-judge-key");
+        let (id, key) = state
+            .auth
+            .create_key_full("tenant", "cli", vec![], None, Some(0.001), None)
+            .unwrap();
+        let app = build_router(state);
+        for (separator, cache, judge) in [
+            (" ", "miss", None),
+            ("  ", "hit-semantic", Some("judged")),
+            ("   ", "miss", Some("degraded")),
+        ] {
+            let mut request =
+                user_prompt(&["what", "is", "the", "weather", "in", "paris"].join(separator));
+            request["max_tokens"] = json!(8);
+            let (status, headers, body) = send_raw(
+                app.clone(),
+                "POST",
+                "/v1/chat/completions",
+                Some(&key),
+                Some(request),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            assert_eq!(response_header(&headers, "x-miser-cache"), Some(cache));
+            assert_eq!(response_header(&headers, "x-miser-judge"), judge);
+        }
+        assert_eq!(upstream.requests().await.len(), 2);
+        assert_eq!(remote.requests().await.len(), 1);
+        let (status, summary) = send(
+            app,
+            "GET",
+            "/admin/usage/summary",
+            Some(TEST_COMPLETION_ADMIN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(summary["requests"], 3);
+        assert_eq!(summary["judge_calls"], 1);
+        assert_eq!(summary["by_key"][id.as_str()]["judge_calls"], 1);
+        let judge = &summary["by_model"]["test/judge"];
+        assert_eq!(judge["requests"], 0);
+        assert_eq!(judge["cost_usd"], 0.00095);
+        assert_eq!(judge["prompt_tokens"], 30);
+        assert_eq!(judge["completion_tokens"], 2);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_dispatched_judge_keeps_its_reservation_and_records_it() {
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let server = Router::new().route(
+            "/evaluate",
+            post({
+                let arrived = Arc::clone(&arrived);
+                move |Json(_): Json<Value>| {
+                    let arrived = Arc::clone(&arrived);
+                    async move {
+                        arrived.notify_one();
+                        std::future::pending::<StatusCode>().await
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let mut state = test_state(TEST_COMPLETION_ADMIN);
+        state.config.price_per_1k_usd = Some(0.001);
+        let endpoint = miser_types::ClassifierEndpointConfig {
+            enabled: true,
+            model: "test/judge".into(),
+            base_url: format!("http://{address}"),
+            api_key: None,
+            path: None,
+            timeout_ms: 10_000,
+            extra: Default::default(),
+        };
+        state.quality_judge = Some(judge::QualityJudge::new(
+            &endpoint,
+            "fixture-judge-key".into(),
+        ));
+        let (_, raw) = state
+            .auth
+            .create_key_full("tenant", "cli", vec![], None, Some(1.0), None)
+            .unwrap();
+        let key = state.auth.validate(&raw).unwrap();
+        let mut judge =
+            judge_runtime::RequestJudge::new(&state, &key, "auto", "judge-cancellation");
+        {
+            let call = judge.evaluate("quality", |judge| judge.score_query("question", "answer"));
+            tokio::pin!(call);
+            tokio::select! {
+                result = tokio::time::timeout(Duration::from_secs(2), arrived.notified()) => result.expect("judge received the request"),
+                _ = &mut call => panic!("judge returned before cancellation"),
+            }
+        }
+        server.abort();
+        let summary = state.usage.summarize(None, Some(&key.id), None);
+        assert_eq!((summary.requests, summary.judge_calls), (0, 1));
+        assert!(summary.cost_usd > 0.0);
+        assert!(!state.quotas.check_budget(&key.id, summary.cost_usd / 2.0));
+        assert!(
+            state
+                .metrics
+                .render()
+                .unwrap()
+                .contains("miser_judge_calls_total{kind=\"quality\",outcome=\"cancelled\"} 1")
         );
     }
 
@@ -7353,6 +7614,7 @@ mod integration_tests {
             cached: false,
             status: 200,
             request_id: "r1".into(),
+            judge_call: false,
         });
         let app = build_router((*state).clone());
 

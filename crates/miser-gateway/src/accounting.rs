@@ -36,10 +36,9 @@ impl Estimate {
             .map(|(input, output)| prompt as f64 * input + completion as f64 * output)
     }
 
-    fn reported_usage(self, body: &Value) -> Option<Usage> {
+    fn reported_usage(self, body: &Value, token_fields: [&str; 2]) -> Option<Usage> {
         let usage = body.get("usage")?;
-        let prompt = usage.get("prompt_tokens").and_then(Value::as_u64);
-        let completion = usage.get("completion_tokens").and_then(Value::as_u64);
+        let [prompt, completion] = token_fields.map(|name| usage.get(name).and_then(Value::as_u64));
         let cost = usage
             .get("cost")
             .and_then(Value::as_f64)
@@ -57,7 +56,7 @@ impl Estimate {
         })
     }
 
-    fn estimated_usage(self) -> Usage {
+    pub(super) fn estimated_usage(self) -> Usage {
         Usage {
             tokens: self.tokens,
             cost_usd: self.projected_cost().unwrap_or_default(),
@@ -67,7 +66,12 @@ impl Estimate {
     pub(super) fn read_json(self, payload: &[u8]) -> Usage {
         serde_json::from_slice(payload)
             .ok()
-            .and_then(|value| self.reported_usage(&value))
+            .and_then(|value| self.reported_usage(&value, ["prompt_tokens", "completion_tokens"]))
+            .unwrap_or_else(|| self.estimated_usage())
+    }
+
+    pub(super) fn read_evaluation(self, body: Option<&Value>) -> Usage {
+        body.and_then(|body| self.reported_usage(body, ["input_tokens", "output_tokens"]))
             .unwrap_or_else(|| self.estimated_usage())
     }
 
@@ -88,7 +92,8 @@ impl Estimate {
             let Ok(value) = serde_json::from_slice::<Value>(payload) else {
                 continue;
             };
-            if let Some(usage) = self.reported_usage(&value) {
+            if let Some(usage) = self.reported_usage(&value, ["prompt_tokens", "completion_tokens"])
+            {
                 return usage;
             }
         }
