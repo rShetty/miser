@@ -942,12 +942,14 @@ async fn pdf_attachments_enforce_or_observe_without_rewriting() {
     );
     let credential = ["api_key=", "synthetic_pdf_31c679b43d025ee79"].concat();
     let aadhaar = ["2341", "2341", "2346"].join(" ");
+    let labelled_aadhaar = format!("Aadhaar number: {aadhaar}");
+    let unlabelled_pdf = pdf_part(&pdf_fixture(&aadhaar, None, None, 1, false), false);
     for part in [
         &email_pdf,
         &metadata,
         &annotation,
         &pdf_part(&pdf_fixture(&credential, None, None, 1, false), false),
-        &pdf_part(&pdf_fixture(&aadhaar, None, None, 1, false), false),
+        &pdf_part(&pdf_fixture(&labelled_aadhaar, None, None, 1, false), false),
     ] {
         let reply = h.pdf_chat(&block, part).await;
         assert_eq!(reply.status(), StatusCode::FORBIDDEN);
@@ -969,6 +971,7 @@ async fn pdf_attachments_enforce_or_observe_without_rewriting() {
     assert_eq!(h.upstream_count().await, 0);
     for (key, part, verdict) in [
         (&block, &clean, "clean"),
+        (&block, &unlabelled_pdf, "clean"),
         (&monitor, &email_pdf, "tagged"),
         (&shadow, &metadata, "clean"),
         (&off, &email_pdf, "clean"),
