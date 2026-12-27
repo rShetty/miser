@@ -1,5 +1,6 @@
+use crate::cache::{DEFAULT_MAX_BYTES, header_bytes};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -19,10 +20,33 @@ pub struct SemanticHit {
 }
 
 pub struct SemanticCache {
-    entries: Mutex<Vec<SemanticEntry>>,
+    entries: Mutex<SemanticEntries>,
     max_entries: usize,
+    max_bytes: usize,
     ttl: Duration,
     candidate_threshold: f32,
+}
+
+#[derive(Default)]
+struct SemanticEntries {
+    oldest_first: VecDeque<SemanticEntry>,
+    retained_bytes: usize,
+}
+
+impl SemanticEntries {
+    fn expire(&mut self, now: Instant, ttl: Duration) {
+        while self
+            .oldest_first
+            .front()
+            .is_some_and(|oldest| now.duration_since(oldest.inserted) >= ttl)
+        {
+            self.evict_oldest();
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        self.retained_bytes -= self.oldest_first.pop_front().unwrap().charge;
+    }
 }
 
 struct SemanticEntry {
@@ -36,6 +60,7 @@ struct SemanticEntry {
     /// The API key, DLP scope, and exact request context for this entry.
     tenant: String,
     inserted: Instant,
+    charge: usize,
 }
 
 /// Everything a stored entry carries besides its embedding.
@@ -58,9 +83,24 @@ pub struct StoredResponse {
 
 impl SemanticCache {
     pub fn new(max_entries: usize, ttl_seconds: u64, candidate_threshold: f32) -> Self {
-        Self {
-            entries: Mutex::new(Vec::new()),
+        Self::with_max_bytes(
             max_entries,
+            ttl_seconds,
+            candidate_threshold,
+            DEFAULT_MAX_BYTES,
+        )
+    }
+
+    fn with_max_bytes(
+        max_entries: usize,
+        ttl_seconds: u64,
+        candidate_threshold: f32,
+        max_bytes: usize,
+    ) -> Self {
+        Self {
+            entries: Mutex::new(SemanticEntries::default()),
+            max_entries,
+            max_bytes,
             ttl: Duration::from_secs(ttl_seconds),
             candidate_threshold,
         }
@@ -71,9 +111,9 @@ impl SemanticCache {
     pub fn lookup(&self, embedding: &[f32], tenant: &str) -> Option<SemanticHit> {
         let mut entries = self.entries.lock().ok()?;
         let now = Instant::now();
-        entries.retain(|e| now.duration_since(e.inserted) < self.ttl);
+        entries.expire(now, self.ttl);
         let mut best: Option<(f32, &SemanticEntry)> = None;
-        for entry in entries.iter() {
+        for entry in &entries.oldest_first {
             if entry.tenant != tenant {
                 continue;
             }
@@ -106,13 +146,26 @@ impl SemanticCache {
             model,
             tenant,
         } = stored;
+        let charge = size_of::<SemanticEntry>()
+            .saturating_add(body.len())
+            .saturating_add(header_bytes(&headers))
+            .saturating_add(tier.capacity())
+            .saturating_add(model.capacity())
+            .saturating_add(prompt_text.capacity())
+            .saturating_add(tenant.capacity())
+            .saturating_add(embedding.capacity().saturating_mul(size_of::<f32>()));
+        if charge > self.max_bytes {
+            return;
+        }
         if let Ok(mut entries) = self.entries.lock() {
-            // Entries are appended in insertion order, and lookup retains
-            // that order when expiring them.
-            if entries.len() >= self.max_entries {
-                entries.remove(0);
+            let now = Instant::now();
+            entries.expire(now, self.ttl);
+            while entries.oldest_first.len() >= self.max_entries
+                || entries.retained_bytes > self.max_bytes - charge
+            {
+                entries.evict_oldest();
             }
-            entries.push(SemanticEntry {
+            entries.oldest_first.push_back(SemanticEntry {
                 embedding,
                 prompt_text,
                 body,
@@ -121,14 +174,20 @@ impl SemanticCache {
                 tier,
                 model,
                 tenant,
-                inserted: Instant::now(),
+                inserted: now,
+                charge,
             });
+            entries.retained_bytes += charge;
         }
     }
 
     #[allow(dead_code)]
     pub fn stats(&self) -> (usize, usize) {
-        let entries = self.entries.lock().map(|e| e.len()).unwrap_or(0);
+        let entries = self
+            .entries
+            .lock()
+            .map(|e| e.oldest_first.len())
+            .unwrap_or(0);
         (entries, self.max_entries)
     }
 }
@@ -301,7 +360,7 @@ mod tests {
     }
 
     #[test]
-    fn entries_expire_after_ttl() {
+    fn zero_ttl_disables_storage() {
         let cache = SemanticCache::new(10, 0, 0.75);
         cache.store(
             embed_prompt("hello world example"),
@@ -430,7 +489,6 @@ mod tests {
             axum::http::StatusCode::OK,
             &axum::http::HeaderMap::new(),
         );
-        std::thread::sleep(std::time::Duration::from_millis(2));
         store_entry(
             &cache,
             embed_prompt("second prompt"),
@@ -438,7 +496,6 @@ mod tests {
             axum::http::StatusCode::OK,
             &axum::http::HeaderMap::new(),
         );
-        std::thread::sleep(std::time::Duration::from_millis(2));
         store_entry(
             &cache,
             embed_prompt("third prompt"),
@@ -463,6 +520,74 @@ mod tests {
                 .is_some()
         );
         assert_eq!(cache.stats().0, 2);
+    }
+
+    #[test]
+    fn byte_pressure_evicts_multiple_entries_in_insertion_order() {
+        let entry = size_of::<SemanticEntry>()
+            + 4 * size_of::<f32>()
+            + "acme".len()
+            + "trivial".len()
+            + "provider/model".len();
+        let cache = SemanticCache::with_max_bytes(10, 300, 0.75, 3 * entry + 15);
+        let first = [1.0, 0.0, 0.0, 0.0];
+        let second = [0.0, 1.0, 0.0, 0.0];
+        let third = [0.0, 0.0, 1.0, 0.0];
+        let fourth = [0.0, 0.0, 0.0, 1.0];
+        for (embedding, prompt) in [(first, "aaaa"), (second, "bbbbb"), (third, "cccccc")] {
+            cache.store(embedding.to_vec(), stored(prompt, b""));
+        }
+        assert!(cache.lookup(&first, "acme").is_some());
+
+        let prompt = "d".repeat(entry + 6);
+        cache.store(fourth.to_vec(), stored(&prompt, b""));
+        assert!(cache.lookup(&first, "acme").is_none());
+        assert!(cache.lookup(&second, "acme").is_none());
+        assert!(cache.lookup(&third, "acme").is_some());
+        assert_eq!(cache.lookup(&fourth, "acme").unwrap().prompt_text, prompt);
+    }
+
+    #[test]
+    fn oversized_prompt_tenant_or_embedding_does_not_displace_an_existing_hit() {
+        let cache = SemanticCache::with_max_bytes(10, 300, 0.75, size_of::<SemanticEntry>() + 256);
+        cache.store(vec![1.0, 0.0], stored("original", b"answer"));
+
+        let oversize = "x".repeat(257);
+        let mut tenant_response = stored("new", b"");
+        tenant_response.tenant.clone_from(&oversize);
+        let mut embedding = vec![0.0; 65];
+        embedding[1] = 1.0;
+        for (embedding, response) in [
+            (vec![0.0, 1.0], stored(&oversize, b"")),
+            (vec![0.0, 1.0], tenant_response),
+            (embedding, stored("new", b"")),
+        ] {
+            let tenant = response.tenant.clone();
+            cache.store(embedding, response);
+            assert!(cache.lookup(&[0.0, 1.0], &tenant).is_none());
+            assert_eq!(
+                cache.lookup(&[1.0, 0.0], "acme").unwrap().prompt_text,
+                "original"
+            );
+        }
+    }
+
+    #[test]
+    fn expired_lookup_releases_bytes_for_the_next_store() {
+        let entry = size_of::<SemanticEntry>()
+            + 2 * size_of::<f32>()
+            + "acme".len()
+            + "trivial".len()
+            + "provider/model".len();
+        let cache = SemanticCache::with_max_bytes(10, 300, 0.75, 2 * entry + 10);
+        cache.store(vec![1.0, 0.0], stored("first", b""));
+        cache.store(vec![0.0, 1.0], stored("other", b""));
+        cache.entries.lock().unwrap().oldest_first[0].inserted = Instant::now() - cache.ttl;
+        assert!(cache.lookup(&[1.0, 0.0], "acme").is_none());
+
+        cache.store(vec![-1.0, 0.0], stored("third", b""));
+        assert!(cache.lookup(&[0.0, 1.0], "acme").is_some());
+        assert!(cache.lookup(&[-1.0, 0.0], "acme").is_some());
     }
 
     #[test]

@@ -38,14 +38,19 @@ fn built_blood_classifier() -> Option<Arc<dyn ClassifierBackend>> {
         std::env::consts::DLL_PREFIX,
         std::env::consts::DLL_SUFFIX
     );
-    let artifact_exists = ["experiments/blood-classifier", "target/blood"]
-        .iter()
-        .any(|dir| root.join(dir).join(&filename).is_file());
-    if !artifact_exists && std::env::var_os("MISER_BLOOD_CLASSIFIER_LIB").is_none() {
-        eprintln!("skipping: Blood classifier library has not been built");
-        return None;
+    let mut config = config("blood");
+    if std::env::var_os("MISER_BLOOD_CLASSIFIER_LIB").is_none() {
+        let artifact = ["experiments/blood-classifier", "target/blood"]
+            .into_iter()
+            .map(|dir| root.join(dir).join(&filename))
+            .find(|path| path.is_file());
+        let Some(artifact) = artifact else {
+            eprintln!("skipping: Blood classifier library has not been built");
+            return None;
+        };
+        config.blood_lib = Some(artifact.to_str().expect("UTF-8 artifact path").to_owned());
     }
-    Some(create_classifier(config("blood")).expect("load the built Blood classifier"))
+    Some(create_classifier(config).expect("load the built Blood classifier"))
 }
 
 #[tokio::test]

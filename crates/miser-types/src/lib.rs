@@ -526,9 +526,8 @@ pub struct ClassifierConfig {
     /// config change only.
     #[serde(default)]
     pub engine: ClassifierEngine,
-    /// Path to the Blood classifier shared library. Falls back to
-    /// `MISER_BLOOD_CLASSIFIER_LIB`, then the repository's
-    /// `experiments/blood-classifier/` directory.
+    /// Absolute path to a trusted Blood classifier shared library. When
+    /// absent, `MISER_BLOOD_CLASSIFIER_LIB` must supply the path instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blood_lib: Option<String>,
     #[serde(default = "default_classifier_mode")]
@@ -1001,6 +1000,10 @@ pub struct GatewayConfig {
     pub host: String,
     #[serde(default = "default_port")]
     pub port: u16,
+    #[serde(default = "default_max_streams_per_key")]
+    pub max_streams_per_key: usize,
+    #[serde(default = "default_buffered_response_bytes")]
+    pub max_buffered_response_bytes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
     pub classifier: ClassifierConfig,
@@ -1236,6 +1239,14 @@ pub struct CatalogSnapshot {
     /// Models that failed the candidate filters (still present in
     /// `model_tiers`, never routed to).
     pub unranked_models: usize,
+}
+
+fn default_max_streams_per_key() -> usize {
+    4
+}
+
+fn default_buffered_response_bytes() -> usize {
+    4 * 1024 * 1024
 }
 
 fn default_host() -> String {

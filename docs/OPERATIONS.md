@@ -115,6 +115,42 @@ miss. The header is absent when no remote verdict was needed. Prompts over
 to distinguish provider failures from local limits. If a dispatched call is
 cancelled or its outcome is unknown, its estimate remains charged.
 
+## Availability limits
+
+The gateway holds a global `concurrency_limit` slot (default 64) until a live
+response stream finishes or the client disconnects. Streaming requests also
+hold a per-key `max_streams_per_key` slot (default four); additional streams for
+that key receive `429`. Global admission queues within `request_timeout_ms`.
+Authentication is checked first, and public health endpoints do not need a slot.
+
+`max_buffered_response_bytes` defaults to 4 MiB for completion and upstream
+error bodies and applies even when DLP is off. The gateway returns
+`502 upstream_response_too_large` when a body exceeds that cap; a lower DLP wire
+limit keeps its existing DLP error. Exact and semantic caches each retain at
+most 32 MiB of charged contents plus their existing entry count and TTL limits.
+Entries larger than a cache's budget are not stored.
+
+Client `model` and `user` labels longer than 256 UTF-8 bytes return `400`.
+Session identities are fixed-size and scoped to the authenticated key. Usage
+keeps the active `MISER_USAGE_FILE` and one `.1` sibling, 32 MiB each. Reports
+such as `window=all` include retained history, not lifetime history. Export
+larger existing ledgers before upgrading if you need their older records.
+
+When the Sentiel audit sink is enabled, its canonical spool retains up to
+4 MiB of newline-delimited events (64 KiB per record); replay may temporarily
+use another 4 MiB. Live delivery proceeds during replay. Overflow drops the
+new record rather than discarding retained backlog, and increments
+`miser_dlp_events_dropped_total`. A restart during replay can resend records
+that were already acknowledged.
+
+The opt-in Blood classifier requires an absolute `classifier.blood_lib` path
+or, when omitted, `MISER_BLOOD_CLASSIFIER_LIB`. Miser does not search working
+or source directories. The optional `classifier.blood_lib_sha256` pins the
+file contents; restart when changing the library or its pin. Keep the library
+and parent directories under trusted operator control: it runs native code
+in process. Calls use four process-wide native slots; a timeout does not
+free a slot until the native call returns.
+
 ## Request extensions
 
 The selected tier model and `[provider.provider_preferences]` are operator

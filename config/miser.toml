@@ -1,8 +1,12 @@
 host = "0.0.0.0"
 port = 8787
 api_key = ""
-# Global cap on in-flight requests (default: 64).
+# Global cap on in-flight requests, including live streams (default: 64).
 # concurrency_limit = 64
+# Live streams allowed per authenticated key (default: 4).
+# max_streams_per_key = 4
+# Limit for a buffered upstream completion or error body (default: 4 MiB).
+# max_buffered_response_bytes = 4194304
 # Per-request timeout in milliseconds, including time spent waiting for a
 # concurrency permit (default: 300000). Lower it only if your slowest
 # tier's generation time is comfortably under it; too low 408s real

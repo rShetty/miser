@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use miser_types::DlpRestoreConfig;
@@ -16,18 +17,18 @@ type TokenId = [u8; 16];
 
 /// Each instance owns its tokens and is bound to the exchange that created it.
 /// Intentionally has no `Debug`, `Clone`, or serialization implementation.
-pub struct RequestVault<'a> {
-    config: &'a DlpRestoreConfig,
+pub struct RequestVault {
+    config: Arc<DlpRestoreConfig>,
     started: Instant,
     entries: HashMap<TokenId, String>,
 }
 
-impl<'a> RequestVault<'a> {
-    pub fn new(config: &'a DlpRestoreConfig) -> Self {
+impl RequestVault {
+    pub fn new(config: Arc<DlpRestoreConfig>) -> Self {
         Self::new_at(config, Instant::now())
     }
 
-    fn new_at(config: &'a DlpRestoreConfig, started: Instant) -> Self {
+    fn new_at(config: Arc<DlpRestoreConfig>, started: Instant) -> Self {
         Self {
             config,
             started,
@@ -441,20 +442,20 @@ mod tests {
     const DESTINATION: &str = "/choices/0/message/tool_calls/0/function/arguments/address";
     const FIXTURE: &str = "synthetic \"quoted\" value\nsecond line";
 
-    fn config(fields: &[&str]) -> DlpRestoreConfig {
-        DlpRestoreConfig {
+    fn config(fields: &[&str]) -> Arc<DlpRestoreConfig> {
+        Arc::new(DlpRestoreConfig {
             capacity: 2,
             ttl_ms: 50,
             trusted_key_ids: vec!["fixture-key".into()],
             fields: fields.iter().map(|field| (*field).to_owned()).collect(),
-        }
+        })
     }
 
     fn response(arguments: Value) -> Value {
         json!({"choices": [{"message": {"tool_calls": [{"function": {"arguments": arguments}}]}}]})
     }
 
-    fn issue(vault: &mut RequestVault<'_>, at: Instant) -> String {
+    fn issue(vault: &mut RequestVault, at: Instant) -> String {
         vault.tokenize_at(FIXTURE, at).unwrap()
     }
 
@@ -462,7 +463,7 @@ mod tests {
     fn restores_one_owned_token_and_reencodes_tool_json() {
         let now = Instant::now();
         let config = config(&[DESTINATION]);
-        let mut vault = RequestVault::new_at(&config, now);
+        let mut vault = RequestVault::new_at(config, now);
         let token = issue(&mut vault, now);
         assert!(!token.contains(FIXTURE));
         let args = format!(
@@ -490,7 +491,7 @@ mod tests {
     fn capacity_has_no_eviction_and_ttl_expires_at_boundary() {
         let now = Instant::now();
         let config = config(&[DESTINATION]);
-        let mut vault = RequestVault::new_at(&config, now);
+        let mut vault = RequestVault::new_at(config, now);
         let first = issue(&mut vault, now);
         let second = issue(&mut vault, now);
         assert_eq!(
@@ -524,8 +525,8 @@ mod tests {
         let now = Instant::now();
         let second_destination = "/choices/0/message/tool_calls/0/function/arguments/other";
         let config = config(&[DESTINATION, second_destination]);
-        let mut owner = RequestVault::new_at(&config, now);
-        let mut foreign = RequestVault::new_at(&config, now);
+        let mut owner = RequestVault::new_at(Arc::clone(&config), now);
+        let mut foreign = RequestVault::new_at(config, now);
         let token = issue(&mut owner, now);
         let valid = response(json!({"address": &token}));
         let mut wrong_choice_shape = valid.clone();

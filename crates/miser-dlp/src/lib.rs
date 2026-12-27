@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use miser_types::{
     DlpAction, DlpConfig, DlpDestination, DlpDirection, DlpMode, DlpPolicyConfig, DlpRestoreConfig,
@@ -75,6 +75,8 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
 pub enum DlpError {
     UnknownPolicy(String),
     TooLarge,
+    WorkLimit,
+    ScanUnavailable,
     MalformedStream,
     NlpUnavailable,
     RestoreFailed,
@@ -85,6 +87,8 @@ impl fmt::Display for DlpError {
         match self {
             DlpError::UnknownPolicy(name) => write!(f, "unknown DLP policy '{name}'"),
             DlpError::TooLarge => write!(f, "content exceeds the DLP scan limit"),
+            DlpError::WorkLimit => write!(f, "content exceeds the DLP work limit"),
+            DlpError::ScanUnavailable => write!(f, "DLP scan worker unavailable"),
             DlpError::MalformedStream => {
                 write!(f, "streaming response could not be scanned by DLP")
             }
@@ -129,6 +133,55 @@ pub struct ShadowFinding {
 }
 
 pub type Redactor<'a> = dyn FnMut(&str, &str, &str) -> Result<String, DlpError> + 'a;
+
+/// Per-policy aggregate limits, shared across all fields in an inspection.
+#[derive(Default)]
+struct ScanWork {
+    bytes: usize,
+    rule_bytes: usize,
+    context_bytes: usize,
+    decoded_bytes: usize,
+    base64_tokens: usize,
+    hits: usize,
+    stopped: bool,
+}
+
+impl ScanWork {
+    fn charge(counter: &mut usize, amount: usize, max: usize) -> Result<(), DlpError> {
+        *counter = counter.saturating_add(amount);
+        if *counter > max {
+            Err(DlpError::WorkLimit)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn scan(&mut self, policy: &CompiledPolicy, bytes: usize) -> Result<(), DlpError> {
+        Self::charge(
+            &mut self.rule_bytes,
+            bytes.saturating_mul(policy.rules.len()),
+            64 * 1024 * 1024,
+        )?;
+        if policy.has_entities {
+            Self::charge(&mut self.context_bytes, bytes, 64 * 1024)?;
+        }
+        Ok(())
+    }
+
+    fn hit(&mut self) -> Result<(), DlpError> {
+        Self::charge(&mut self.hits, 1, 4096)
+    }
+}
+
+fn work_limit_finding(field: &str) -> Finding {
+    Finding {
+        rule: "dlp_scan_limit_exceeded".into(),
+        severity: DlpSeverity::Medium,
+        field: field.into(),
+        count: 1,
+        spans: Vec::new(),
+    }
+}
 
 impl Outcome {
     pub fn is_blocked(&self) -> bool {
@@ -210,7 +263,7 @@ struct PolicyRoutes {
     bounded_stream: bool,
     pdf_attachments: bool,
     pdf_ocr: bool,
-    restore: Option<DlpRestoreConfig>,
+    restore: Option<Arc<DlpRestoreConfig>>,
 }
 
 impl PolicyRoutes {
@@ -503,7 +556,7 @@ fn policy_routes(
         bounded_stream: policy.bounded_stream == Some(true),
         pdf_attachments: policy.pdf_attachments,
         pdf_ocr: policy.pdf_ocr,
-        restore: policy.restore.clone(),
+        restore: policy.restore.clone().map(Arc::new),
     })
 }
 
@@ -615,6 +668,13 @@ impl DlpEngine {
             .is_some_and(|p| p.pick(DlpDirection::Output, destination).is_some())
     }
 
+    pub fn enforces_input_for(&self, policy: &str, destination: DlpDestination) -> bool {
+        self.policies.get(policy).is_some_and(|policy| {
+            policy.mode == DlpMode::Enforce
+                && policy.pick(DlpDirection::Input, destination).is_some()
+        })
+    }
+
     pub fn enforces_output_for(&self, policy: &str, destination: DlpDestination) -> bool {
         self.policy_mode(policy) == DlpMode::Enforce
             && self.has_primary_output_for(policy, destination)
@@ -636,7 +696,7 @@ impl DlpEngine {
             .is_some_and(|route| std::ptr::eq(route, cache))
     }
 
-    pub fn restore_config(&self, policy: &str) -> Option<&DlpRestoreConfig> {
+    pub fn restore_config(&self, policy: &str) -> Option<&Arc<DlpRestoreConfig>> {
         self.policies
             .get(policy)
             .filter(|p| p.mode == DlpMode::Enforce)?
@@ -787,11 +847,11 @@ impl DlpEngine {
             .iter()
             .filter_map(|name| {
                 let route = self.policies[name].pick_scoped(direction, destination, pdf)?;
-                Some((name, route, Outcome::default(), 0usize))
+                Some((name, route, Outcome::default(), ScanWork::default()))
             })
             .collect();
         let mut outcome = Outcome::default();
-        let mut scanned = 0;
+        let mut work = ScanWork::default();
         let mut error = None;
         let mut annotations = annotations.into_iter().flatten();
         if primary.is_some() || !shadows.is_empty() {
@@ -802,25 +862,30 @@ impl DlpEngine {
                 let spans = annotations.next().map_or(&[][..], Vec::as_slice);
                 // Shadows inspect the input to this stage, never its redacted
                 // replacement, and cannot change the primary verdict or limit.
-                for (_, route, observed, bytes) in &mut shadows {
-                    if *bytes <= self.max_scan_bytes {
+                for (_, route, observed, shadow_work) in &mut shadows {
+                    if !shadow_work.stopped {
                         let result = self.process_field(
                             route,
                             DlpMode::Monitor,
                             field,
                             text,
                             observed,
-                            bytes,
+                            shadow_work,
                             &mut None,
                             spans,
                             pdf.is_some(),
                         );
-                        if let (Err(_), Some(scope)) = (result, pdf) {
-                            observed.findings.push(pdf_failure_finding(field, scope));
+                        if let Err(failure) = result {
+                            shadow_work.stopped = true;
+                            if let Some(scope) = pdf {
+                                observed.findings.push(pdf_failure_finding(field, scope));
+                            } else if failure == DlpError::WorkLimit {
+                                observed.findings.push(work_limit_finding(field));
+                            }
                         }
                     }
                 }
-                if let Some(route) = primary {
+                if let Some(route) = primary.filter(|_| !work.stopped) {
                     error = self
                         .process_field(
                             route,
@@ -828,12 +893,18 @@ impl DlpEngine {
                             field,
                             text,
                             &mut outcome,
-                            &mut scanned,
+                            &mut work,
                             &mut redactor,
                             spans,
                             pdf.is_some(),
                         )
                         .err();
+                    if selected.mode == DlpMode::Monitor && error == Some(DlpError::WorkLimit) {
+                        work.stopped = true;
+                        error = None;
+                        outcome.action = DlpAction::Tag;
+                        outcome.findings.push(work_limit_finding(field));
+                    }
                 }
             });
         }
@@ -859,7 +930,7 @@ impl DlpEngine {
         field: &str,
         text: &mut String,
         outcome: &mut Outcome,
-        scanned: &mut usize,
+        work: &mut ScanWork,
         redactor: &mut Option<&mut Redactor<'_>>,
         annotations: &[NlpSpan],
         pdf: bool,
@@ -867,8 +938,8 @@ impl DlpEngine {
         if text.is_empty() {
             return Ok(());
         }
-        *scanned = scanned.saturating_add(text.len());
-        if *scanned > self.max_scan_bytes {
+        work.bytes = work.bytes.saturating_add(text.len());
+        if work.bytes > self.max_scan_bytes {
             return Err(DlpError::TooLarge);
         }
         let has_zero_width = text.chars().any(is_zero_width);
@@ -889,8 +960,10 @@ impl DlpEngine {
         }
 
         let mut hits: Vec<Hit> = Vec::new();
+        work.scan(policy, text.len())?;
         for (index, rule) in policy.rules.iter().enumerate() {
             for span in match_spans(rule, text) {
+                work.hit()?;
                 hits.push(Hit {
                     start: span.start,
                     end: span.end,
@@ -903,8 +976,10 @@ impl DlpEngine {
         // so redaction also removes the zero-width bytes.
         if has_zero_width {
             if let Some((stripped, index_map)) = strip_zero_width(text) {
+                work.scan(policy, stripped.len())?;
                 for (index, rule) in policy.rules.iter().enumerate() {
                     for span in match_spans(rule, &stripped) {
+                        work.hit()?;
                         if is_allowlisted(&policy.allowlist, &stripped[span.clone()]) {
                             continue;
                         }
@@ -925,10 +1000,21 @@ impl DlpEngine {
         // decoded UTF-8 text; a match redacts the whole encoded token.
         if has_base64 {
             for token in BASE64.find_iter(text) {
+                ScanWork::charge(&mut work.base64_tokens, 1, 1024)?;
+                ScanWork::charge(
+                    &mut work.decoded_bytes,
+                    token.len().div_ceil(4) * 3,
+                    256 * 1024,
+                )?;
                 if let Some(decoded) = decode_base64(token.as_str()) {
                     if let Ok(decoded_text) = std::str::from_utf8(&decoded) {
+                        if !policy.has_entities && !policy.prefilter.is_match(decoded_text) {
+                            continue;
+                        }
+                        work.scan(policy, decoded_text.len())?;
                         for (index, rule) in policy.rules.iter().enumerate() {
                             if match_spans(rule, decoded_text).next().is_some() {
+                                work.hit()?;
                                 hits.push(Hit {
                                     start: token.start(),
                                     end: token.end(),
@@ -955,6 +1041,7 @@ impl DlpEngine {
         if !annotations.is_empty() && !policy.nlp_entities.is_empty() {
             let deterministic = hits.len();
             for span in annotations {
+                work.hit()?;
                 let Some(rule) = policy
                     .rules
                     .iter()
@@ -1359,6 +1446,31 @@ mod tests {
             policies: policies.into_iter().collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn match_work_budget_is_shared_between_fields_and_monitor_stays_observational() {
+        let config = policy(
+            DlpDirection::Input,
+            json!({"fixture":{"pattern":"review-marker","action":"block"}}),
+        );
+        let mut request = json!({"messages":[{"content":"review-marker ".repeat(2500)},{"content":"review-marker ".repeat(2500)}]});
+        assert_eq!(
+            engine(DlpMode::Enforce, config.clone()).inspect_request("standard", &mut request),
+            Err(DlpError::WorkLimit)
+        );
+        let expected = request.clone();
+        let monitored = engine(DlpMode::Monitor, config)
+            .inspect_request("standard", &mut request)
+            .unwrap();
+        assert_eq!(monitored.action, DlpAction::Tag);
+        assert_eq!(request, expected);
+        assert!(
+            monitored
+                .findings
+                .iter()
+                .any(|finding| finding.rule == "dlp_scan_limit_exceeded")
+        );
     }
 
     #[test]

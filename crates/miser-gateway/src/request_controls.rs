@@ -4,14 +4,26 @@ use miser_types::{
 use serde_json::Value;
 
 const MAX_CHOICES: u64 = 4;
+pub(super) const MAX_LABEL_BYTES: usize = 256;
 
-/// Remove fields outside the supported Chat Completions contract before DLP,
-/// routing, caching, or forwarding. Returns the validated number of outputs.
+/// Validate request limits and remove fields outside the supported Chat
+/// Completions contract before DLP, routing, caching, or forwarding. Returns
+/// the validated number of outputs.
 pub(super) fn constrain(
     request: &mut ChatCompletionRequest,
     extensions: &[ClientRequestExtension],
     budgeted: bool,
 ) -> Result<u64, &'static str> {
+    if request.model.len() > MAX_LABEL_BYTES {
+        return Err("model must not exceed 256 UTF-8 bytes");
+    }
+    if request
+        .user
+        .as_ref()
+        .is_some_and(|user| user.len() > MAX_LABEL_BYTES)
+    {
+        return Err("user must not exceed 256 UTF-8 bytes");
+    }
     if request.max_tokens == Some(0) || request.max_completion_tokens == Some(0) {
         return Err("the output token limit must be positive");
     }
@@ -128,5 +140,39 @@ fn estimated_bytes(value: &Value) -> u64 {
         }
         Value::Bool(_) | Value::Null => 5,
         Value::Number(_) => 16,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn model_and_user_limits_are_utf8_bytes() {
+        let at_limit = "é".repeat(128);
+        for (field, error) in [
+            ("model", "model must not exceed 256 UTF-8 bytes"),
+            ("user", "user must not exceed 256 UTF-8 bytes"),
+        ] {
+            let mut payload = json!({
+                "model": "auto",
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            payload[field] = json!(&at_limit);
+            let mut request: ChatCompletionRequest =
+                serde_json::from_value(payload.clone()).unwrap();
+            assert_eq!(constrain(&mut request, &[], false), Ok(1));
+            let accepted = if field == "model" {
+                request.model.as_str()
+            } else {
+                request.user.as_deref().unwrap()
+            };
+            assert_eq!(accepted, at_limit);
+
+            payload[field] = json!(format!("{at_limit}a"));
+            let mut request = serde_json::from_value(payload).unwrap();
+            assert_eq!(constrain(&mut request, &[], false), Err(error));
+        }
     }
 }

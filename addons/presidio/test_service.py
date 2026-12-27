@@ -1,5 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPResponse
 from importlib.util import find_spec
 from io import StringIO
 import json
@@ -7,7 +8,7 @@ from pathlib import Path
 import socket
 import stat
 import tempfile
-from threading import Thread
+from threading import Event, Thread
 import unittest
 
 from service import (
@@ -26,13 +27,13 @@ from service import (
 class LocalConnection(HTTPConnection):
     def connect(self):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(3)
+        self.sock.settimeout(self.timeout)
         self.sock.connect(self.host)
 
 
 class SyntheticAnalyzer:
-    def __init__(self):
-        self.calls = []
+    def __init__(self, calls=None):
+        self.calls = [] if calls is None else calls
 
     def analyze(self, text, labels):
         self.calls.append((text, labels))
@@ -53,17 +54,18 @@ class ServiceTests(unittest.TestCase):
     def setUp(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="miser-presidio-")))
         self.path = directory / "analyzer.sock"
-        self.analyzer = SyntheticAnalyzer()
-        self.server = self.enterContext(open_server(self.path, self.analyzer))
+        self.calls = []
+        self.analyzers = (SyntheticAnalyzer(self.calls), SyntheticAnalyzer(self.calls))
+        self.server = self.enterContext(open_server(self.path, self.analyzers))
         self.thread = Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01})
         self.thread.start()
         self.addCleanup(self.thread.join)
         self.addCleanup(self.server.shutdown)
 
-    def post(self, fields=None, *, body=None, headers=None, path="/analyze"):
+    def post(self, fields=None, *, body=None, headers=None, path="/analyze", timeout=3):
         if body is None:
             body = json.dumps({"fields": fields}).encode("utf-8")
-        conn = LocalConnection(str(self.path))
+        conn = LocalConnection(str(self.path), timeout=timeout)
         try:
             conn.request("POST", path, body=body, headers=headers or {})
             response = conn.getresponse()
@@ -77,7 +79,7 @@ class ServiceTests(unittest.TestCase):
             field("do not analyze this"), field(text, "phone", "person_name"), field("", "person_name"),
         ])
         self.assertEqual(status, 200)
-        self.assertEqual(self.analyzer.calls, [(text, {"person_name", "phone"})])
+        self.assertEqual(self.calls, [(text, {"person_name", "phone"})])
         self.assertEqual(result["fields"], [[], expected(text, (
             ("person_name", "Núria Vidal"), ("phone", "+442079460958"), ("person_name", "Avery Reed"),
         )), []])
@@ -88,7 +90,7 @@ class ServiceTests(unittest.TestCase):
         ])
         self.assertEqual(status, 422)
         self.assertIn("unsupported entity", result["error"])
-        self.assertEqual(self.analyzer.calls, [])
+        self.assertEqual(self.calls, [])
 
     def test_input_bounds_apply_before_inference(self):
         for fields in ([field("")] * (MAX_FIELDS + 1),
@@ -96,12 +98,12 @@ class ServiceTests(unittest.TestCase):
                        [field("é" * (MAX_TEXT_BYTES // 2), "person_name"), field("x", "person_name")]):
             with self.subTest(count=len(fields)):
                 self.assertEqual(self.post(fields)[0], 413)
-        self.assertEqual(self.analyzer.calls, [])
+        self.assertEqual(self.calls, [])
 
     def test_body_and_finding_bounds_return_no_partial_results(self):
         status, _ = self.post(body=b"", headers={"Content-Length": str(MAX_BODY_BYTES + 1)})
         self.assertEqual(status, 413)
-        self.assertEqual(self.analyzer.calls, [])
+        self.assertEqual(self.calls, [])
         status, result = self.post([field("Núria Vidal", "person_name"), field("x", "person_name")])
         self.assertEqual(status, 413)
         self.assertNotIn("fields", result)
@@ -118,7 +120,7 @@ class ServiceTests(unittest.TestCase):
         ):
             with self.subTest(body=body):
                 self.assertEqual(self.post(body=body), (400, {"error": "invalid request"}))
-        self.assertEqual(self.analyzer.calls, [])
+        self.assertEqual(self.calls, [])
 
     def test_protocol_errors_do_not_echo_or_log_request_details(self):
         stderr = StringIO()
@@ -136,9 +138,39 @@ class ServiceTests(unittest.TestCase):
     def test_socket_is_private_and_an_existing_listener_is_not_replaced(self):
         self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
         with self.assertRaises(OSError):
-            with open_server(self.path, self.analyzer):
+            with open_server(self.path, self.analyzers):
                 self.fail("a second service replaced the bound socket")
         self.assertEqual(self.post([]), (200, {"fields": []}))
+
+    def test_load_sheds_before_reading_when_both_analyzers_are_busy(self):
+        first_entered, second_entered, release = Event(), Event(), Event()
+
+        def pause(entered):
+            entered.set()
+            if not release.wait(8):
+                raise RuntimeError("synthetic work was not released")
+            return []
+
+        self.analyzers[0].analyze = lambda *_: pause(first_entered)
+        self.analyzers[1].analyze = lambda *_: pause(second_entered)
+        with ThreadPoolExecutor(max_workers=2) as clients:
+            first = clients.submit(self.post, [field("synthetic work A", "person_name")], timeout=8)
+            try:
+                self.assertTrue(first_entered.wait(2))
+                second = clients.submit(self.post, [field("synthetic work B", "person_name")], timeout=8)
+                self.assertTrue(second_entered.wait(2))
+                # No request bytes: overload must be reported before reading a body.
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                    client.settimeout(2)
+                    client.connect(str(self.path))
+                    with HTTPResponse(client) as response:
+                        response.begin()
+                        self.assertEqual(response.status, 503)
+                        self.assertEqual(json.loads(response.read()), {"error": "analyzer busy"})
+            finally:
+                release.set()
+            for accepted in (first, second):
+                self.assertEqual(accepted.result(), (200, {"fields": [[]]}))
 
 
 def expected(text, mentions):
@@ -188,13 +220,14 @@ class SocketPathTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="miser-presidio-") as directory:
             directory = Path(directory)
             path = directory / "analyzer.sock"
+            analyzers = (SyntheticAnalyzer(), SyntheticAnalyzer())
             directory.chmod(0o750)
             with self.assertRaises(PermissionError):
-                with open_server(path, SyntheticAnalyzer()):
+                with open_server(path, analyzers):
                     self.fail("service listened in a shared directory")
             self.assertFalse(path.exists())
             directory.chmod(0o700)
-            with open_server(path, SyntheticAnalyzer()):
+            with open_server(path, analyzers):
                 self.assertTrue(path.is_socket())
             self.assertFalse(path.exists())
 

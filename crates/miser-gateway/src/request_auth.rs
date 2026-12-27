@@ -114,14 +114,24 @@ impl Window {
 }
 
 pub(super) async fn require(
-    State((state, access)): State<(Arc<AppState>, Access)>,
+    State((state, access, limits)): State<(
+        Arc<AppState>,
+        Access,
+        Arc<crate::request_limits::RequestLimits>,
+    )>,
     mut request: Request,
     next: Next,
 ) -> Response {
     let started = Instant::now();
     let response = match rejection(&state, access, &mut request) {
         Some(response) => response,
-        None => next.run(request).await,
+        None => {
+            let permit = limits.enter().await;
+            if access == Access::Completion {
+                request.extensions_mut().insert(limits);
+            }
+            crate::request_limits::hold_response(next.run(request).await, permit)
+        }
     };
     if access == Access::Completion {
         state
