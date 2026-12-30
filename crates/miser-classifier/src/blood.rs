@@ -431,6 +431,163 @@ mod tests {
         assert!(routed.cloud_llm.api_key.is_none());
     }
 
+    #[test]
+    fn pin_requires_both_exact_length_and_hex_digits() {
+        // Verify #260: `&&` -> `||` in parse_pin survived because the only
+        // invalid pin tested was wrong in both ways at once. Each condition
+        // must independently reject.
+        let non_hex_64 = "g".repeat(64);
+        assert!(
+            parse_pin(serde_json::json!(non_hex_64)).is_err(),
+            "64 chars but not hex must be rejected"
+        );
+        assert!(
+            parse_pin(serde_json::json!("abcd")).is_err(),
+            "hex but not 64 chars must be rejected"
+        );
+        assert!(parse_pin(serde_json::json!(42)).is_err());
+        // Uppercase hex is accepted and normalised to lowercase.
+        assert_eq!(
+            parse_pin(serde_json::json!("A".repeat(64))).unwrap(),
+            "a".repeat(64)
+        );
+    }
+
+    /// Compile a minimal Blood ABI stub so load/classify paths run against
+    /// a real shared library without the Blood toolchain.
+    fn stub_library(name: &str) -> PathBuf {
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "miser-blood-stub-{name}-{}-{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("stub.rs");
+        std::fs::write(
+            &source,
+            r##"
+#[no_mangle]
+pub extern "C" fn miser_blood_classify(
+    _input: *const u8,
+    _input_len: usize,
+    out: *mut u8,
+    out_len: usize,
+) -> i64 {
+    let body = br#"{"tier":"simple","confidence":0.9,"reasons":[],"classifier":"heuristic","latency_ms":0}"#;
+    if out_len < body.len() {
+        return -4;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), out, body.len()) };
+    body.len() as i64
+}
+"##,
+        )
+        .unwrap();
+        let library = dir.join("libstub.so");
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+        let status = std::process::Command::new(rustc)
+            .args(["--edition=2021", "--crate-type", "cdylib", "-o"])
+            .arg(&library)
+            .arg(&source)
+            .status()
+            .expect("run rustc for Blood stub");
+        assert!(status.success(), "stub library must compile");
+        library.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn resident_library_pin_rules() {
+        // Verify #260: `pin.is_some() && pin != verified_pin` -> `||`
+        // survived. With `||`, reloading a resident library *without* a
+        // pin would error (None != Some(verified)); it must succeed. A
+        // *different* pin must still be refused, and the same pin allowed.
+        let library = stub_library("pin");
+        let pin = format!("{:x}", Sha256::digest(std::fs::read(&library).unwrap()));
+        load_library(library.clone(), Some(pin.clone())).expect("first load with the correct pin");
+        load_library(library.clone(), None).expect("resident reload without a pin is allowed");
+        load_library(library.clone(), Some(pin))
+            .expect("resident reload with the same pin is allowed");
+        let err = load_library(library, Some("0".repeat(64)))
+            .expect_err("resident reload with a different pin is refused");
+        assert!(
+            matches!(err, ClassifierError::Backend(ref message) if message.contains("restart")),
+            "got {err:?}"
+        );
+    }
+
+    #[derive(Default)]
+    struct RecordingMeter {
+        events: Vec<String>,
+    }
+
+    impl JevMeter for RecordingMeter {
+        fn skip(&mut self, kind: &'static str, reason: &'static str) {
+            self.events.push(format!("skip:{kind}:{reason}"));
+        }
+        fn reserve(&mut self, kind: &'static str, _input_tokens: u64) -> bool {
+            self.events.push(format!("reserve:{kind}"));
+            true
+        }
+        fn finish(
+            &mut self,
+            outcome: &'static str,
+            _status: Option<reqwest::StatusCode>,
+            _body: Option<&serde_json::Value>,
+        ) {
+            self.events.push(format!("finish:{outcome}"));
+        }
+        fn cancel(&mut self) {
+            self.events.push("cancel".into());
+        }
+    }
+
+    #[tokio::test]
+    async fn blood_metered_classify_rejects_jev_mode_only() {
+        // Verify #260: `mode == Jev` -> `!=` survived. In Jev mode with the
+        // endpoint enabled, metered classification must refuse (gateway
+        // metering needs the Rust engine); the mutant would classify
+        // natively instead. Outside Jev mode it must classify.
+        let library = stub_library("metered");
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "auto",
+            "messages": [{"role": "user", "content": "Explain DNS"}]
+        }))
+        .unwrap();
+        let config = |mode: &str, cascade: bool| -> ClassifierConfig {
+            serde_json::from_value(serde_json::json!({
+                "mode": mode,
+                "blood_lib": library.to_str().unwrap(),
+                "jev": {"enabled": true, "model": "jev-latest",
+                        "base_url": "http://127.0.0.1:9", "api_key": "test-key"},
+                "cascade": {"enabled": cascade}
+            }))
+            .unwrap()
+        };
+
+        let jev = BloodClassifier::new(config("jev", false)).unwrap();
+        let mut meter = RecordingMeter::default();
+        let err = jev
+            .classify_metered(&request, &mut meter)
+            .await
+            .expect_err("Jev mode must refuse unmetered native Jev calls");
+        assert!(
+            matches!(err, ClassifierError::Backend(ref message) if message.contains("metering")),
+            "got {err:?}"
+        );
+
+        let heuristic = BloodClassifier::new(config("heuristic", false)).unwrap();
+        let mut meter = RecordingMeter::default();
+        let result = heuristic
+            .classify_metered(&request, &mut meter)
+            .await
+            .expect("heuristic mode classifies natively");
+        assert_eq!(result.tier, miser_types::ComplexityTier::Simple);
+        assert_eq!(result.confidence, 0.9);
+    }
+
     #[tokio::test]
     async fn cancelling_the_waiter_does_not_release_a_running_native_call() {
         static PERMITS: Semaphore = Semaphore::const_new(1);

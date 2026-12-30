@@ -1776,6 +1776,13 @@ mod tests {
         .unwrap();
         assert_eq!(config.host, "127.0.0.1");
         assert_eq!(config.port, 8787);
+        // Exact admission/buffering defaults: Verify #260 mutation shards
+        // survived replacing these with 0/1 (and `4 * 1024 * 1024` with
+        // `+`/`/` variants) because nothing asserted the real values. A
+        // default of 0 streams would reject every stream; a shrunken buffer
+        // cap would 413 ordinary upstream responses.
+        assert_eq!(config.max_streams_per_key, 4);
+        assert_eq!(config.max_buffered_response_bytes, 4 * 1024 * 1024);
         assert_eq!(config.routing.mode, RoutingMode::Fixed);
         assert!(config.tiers.is_empty());
     }

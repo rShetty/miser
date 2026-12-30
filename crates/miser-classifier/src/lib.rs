@@ -2377,6 +2377,177 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[derive(Default)]
+    struct MeterLog {
+        admit: bool,
+        events: Vec<String>,
+    }
+
+    impl JevMeter for MeterLog {
+        fn skip(&mut self, kind: &'static str, reason: &'static str) {
+            self.events.push(format!("skip:{kind}:{reason}"));
+        }
+        fn reserve(&mut self, kind: &'static str, input_tokens: u64) -> bool {
+            assert!(input_tokens > 0, "reserve bound must be positive");
+            self.events.push(format!("reserve:{kind}"));
+            self.admit
+        }
+        fn finish(
+            &mut self,
+            outcome: &'static str,
+            status: Option<reqwest::StatusCode>,
+            body: Option<&Value>,
+        ) {
+            let tier = body
+                .and_then(|body| body["answers"]["tier"]["choice"].as_str())
+                .unwrap_or("-");
+            self.events.push(format!(
+                "finish:{outcome}:{}:{tier}",
+                status.map(|status| status.as_u16()).unwrap_or(0)
+            ));
+        }
+        fn cancel(&mut self) {
+            self.events.push("cancel".into());
+        }
+    }
+
+    #[test]
+    fn jev_call_finish_and_drop_each_settle_exactly_once() {
+        // Verify #260: JevCall::finish -> () and Drop -> () survived.
+        // Finishing must report the outcome and suppress the cancel;
+        // dropping unfinished must cancel so the reservation is released.
+        let mut meter = MeterLog {
+            admit: true,
+            events: Vec::new(),
+        };
+        JevCall(Some(&mut meter)).finish(
+            "ok",
+            Some(reqwest::StatusCode::OK),
+            Some(&jev_answer("simple", 0.9)),
+        );
+        assert_eq!(meter.events, ["finish:ok:200:simple"]);
+
+        let mut meter = MeterLog {
+            admit: true,
+            events: Vec::new(),
+        };
+        drop(JevCall(Some(&mut meter)));
+        assert_eq!(meter.events, ["cancel"]);
+    }
+
+    #[tokio::test]
+    async fn classify_metered_actually_classifies() {
+        // Verify #260: classify_metered -> Ok(Default::default()) survived.
+        let mut config: ClassifierConfig = serde_json::from_str("{}").unwrap();
+        config.mode = ClassifierMode::Heuristic;
+        let classifier = Classifier::new(config).unwrap();
+        let mut meter = MeterLog {
+            admit: true,
+            events: Vec::new(),
+        };
+        let result =
+            ClassifierBackend::classify_metered(&classifier, &request("Explain DNS"), &mut meter)
+                .await
+                .unwrap();
+        assert_eq!(result.tier, ComplexityTier::Simple);
+        assert_eq!(result.classifier, "heuristic");
+        assert!(result.confidence > 0.0);
+        assert!(meter.events.is_empty(), "heuristic mode makes no Jev call");
+    }
+
+    #[tokio::test]
+    async fn evaluate_jev_admission_and_outcome_labelling_are_exact() {
+        // Verify #260 survivors in evaluate_jev: deleting the `!` on the
+        // reserve check and on the HTTP-status check, and weakening the
+        // security-answer guard (`&&` -> `||`, guard -> true/false). Each
+        // scenario below pins one branch of the metered outcome.
+        let mut with_security = jev_answer("simple", 0.9);
+        with_security["answers"]["security"] = json!({"type": "noul", "noul": 0.1});
+        let (base_url, seen, server) = spawn_mock(vec![
+            MockHttpResponse {
+                status: 200,
+                body: jev_answer("simple", 0.9),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 200,
+                body: jev_answer("simple", 0.9),
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 200,
+                body: with_security,
+                delay_ms: 0,
+            },
+            MockHttpResponse {
+                status: 500,
+                body: json!({"error": "boom"}),
+                delay_ms: 0,
+            },
+        ])
+        .await;
+        let mut classifier = Classifier::new(jev_config(&base_url, ClassifierMode::Jev)).unwrap();
+        // Reserve refused: no HTTP call, not admitted, nothing to settle.
+        let mut meter = MeterLog::default();
+        let mut meter_ref: Option<&mut dyn JevMeter> = Some(&mut meter);
+        let err = classifier
+            .evaluate_jev("classification", &mut meter_ref, || json!({}), |_| Ok(42))
+            .await
+            .expect_err("refused reservation must not evaluate");
+        assert!(matches!(err, ClassifierError::EvaluationNotAdmitted));
+        assert_eq!(seen.lock().await.len(), 0, "no call may be made");
+
+        meter.admit = true;
+        // Security screen off, no security answer: a clean ok.
+        classifier.config.security.enabled = false;
+        let mut meter_ref: Option<&mut dyn JevMeter> = Some(&mut meter);
+        let value = classifier
+            .evaluate_jev("classification", &mut meter_ref, || json!({}), |_| Ok(42))
+            .await
+            .unwrap();
+        assert_eq!(value, 42);
+
+        // Security screen on, answer missing: invalid_response, even
+        // though parsing succeeded.
+        classifier.config.security.enabled = true;
+        let mut meter_ref: Option<&mut dyn JevMeter> = Some(&mut meter);
+        classifier
+            .evaluate_jev("classification", &mut meter_ref, || json!({}), |_| Ok(42))
+            .await
+            .unwrap();
+
+        // Security screen on, answer present: ok again.
+        let mut meter_ref: Option<&mut dyn JevMeter> = Some(&mut meter);
+        classifier
+            .evaluate_jev("classification", &mut meter_ref, || json!({}), |_| Ok(42))
+            .await
+            .unwrap();
+
+        // HTTP failure is labelled http_error, not invalid_response.
+        let mut meter_ref: Option<&mut dyn JevMeter> = Some(&mut meter);
+        let err = classifier
+            .evaluate_jev("classification", &mut meter_ref, || json!({}), |_| Ok(42))
+            .await
+            .expect_err("HTTP 500 must fail");
+        assert!(matches!(err, ClassifierError::Backend(_)));
+
+        assert_eq!(
+            meter.events,
+            [
+                "reserve:classification",
+                "reserve:classification",
+                "finish:ok:200:simple",
+                "reserve:classification",
+                "finish:invalid_response:200:simple",
+                "reserve:classification",
+                "finish:ok:200:simple",
+                "reserve:classification",
+                "finish:http_error:500:-",
+            ]
+        );
+        server.await.unwrap();
+    }
+
     /// Word matching, not substring matching, for the keyword sets.
     #[test]
     fn keyword_matching_is_word_anchored() {

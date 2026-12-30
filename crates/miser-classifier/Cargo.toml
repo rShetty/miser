@@ -20,4 +20,6 @@ tracing.workspace = true
 miser-types = { path = "../miser-types" }
 
 [dev-dependencies]
+futures-util.workspace = true
+http.workspace = true
 proptest = "1"
